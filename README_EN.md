@@ -90,6 +90,10 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 - Copy playlists between services with per-track smart matching
 - Listening history, recent plays and daily picks sync with your accounts
 
+**Bring your own sources**
+- Import LX-compatible third-party source scripts (local file or URL): when a native backend can't provide a playable link, Auralis falls back to them automatically
+- Quality follows your setting, stepping down to the highest tier the source declares; sources can be enabled, updated or removed, and the app bundles no third-party scripts
+
 ---
 
 ## Supported sources
@@ -106,6 +110,7 @@ Switch in **Settings → Playback backends & sources**:
 | **Spotify** | Recommendations, playlists, albums, artist pages and live lyrics |
 | **Apple Music (native)** | Works with the Microsoft Store Apple Music app, lossless included; built-in diagnostics |
 | **External SMTC takeover** | Takes over other players' system media sessions and applies Auralis lyrics and visuals |
+| **Custom sources** | Import LX-compatible third-party source scripts under Settings → Music Services · Source Management, as fallback resolution for the native backends; no scripts are bundled |
 
 > Cross-source library upload and the Spotify backend are still being polished and may hit bugs or rate limits. Reports are welcome.
 
@@ -113,9 +118,9 @@ Switch in **Settings → Playback backends & sources**:
 
 ## Download & install
 
-Grab the latest installer (e.g. `Auralis-Setup-v0.1.0-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
+Grab the latest installer (e.g. `Auralis-Setup-v0.1.1-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
 
-- Silent install: `Auralis-Setup-v0.1.0-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- Silent install: `Auralis-Setup-v0.1.1-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - Uninstall: Windows "Installed apps", or `Uninstall-Auralis.exe` in the install folder
 
 **Requirements**: Windows 10 / 11 (64-bit); a Direct3D 11 capable GPU (software fallback included).

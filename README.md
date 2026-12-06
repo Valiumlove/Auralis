@@ -90,6 +90,10 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 - 不同平台的歌单可以逐首智能匹配、一键复制到另一个平台
 - 听歌记录、最近播放、每日推荐等个人内容随账号同步
 
+**音源不够，自己加**
+- 支持导入 LX 兼容的第三方自定义音源（本地文件或 URL）：原生后端拿不到播放链接时，自动替补解析
+- 音质按你的设置取址，源不支持时回退到它声明的最高档；源可启停、更新、删除，软件本身不内置任何第三方脚本
+
 ---
 
 ## 支持的音源
@@ -106,6 +110,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 | **Spotify** | 推荐、歌单、专辑、艺人页与实时歌词 |
 | **Apple Music 原生** | 配合微软商店版 Apple Music 使用，支持无损；内置故障诊断 |
 | **外置 SMTC 接管** | 接管其他播放器的系统媒体会话，套用 Auralis 的歌词与可视化 |
+| **自定义音源** | 在「设置 → 音乐服务 · 音源管理」导入 LX 兼容的第三方音源脚本，作为原生后端的备用解析；软件不内置任何脚本 |
 
 > 多源上传至 Apple Music 资料库、Spotify 等功能仍在完善中，可能有 Bug 或限流，欢迎反馈。
 
@@ -113,9 +118,9 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.0-x64.exe`），双击安装即可。
+前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.1-x64.exe`），双击安装即可。
 
-- 静默安装：`Auralis-Setup-v0.1.0-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- 静默安装：`Auralis-Setup-v0.1.1-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - 卸载：Windows「已安装的应用」，或安装目录下的 `Uninstall-Auralis.exe`
 
 **环境要求**：Windows 10 / 11（64 位）；支持 Direct3D 11 的显卡（无硬件加速时自动软件回退）。
