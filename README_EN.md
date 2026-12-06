@@ -158,6 +158,7 @@ The app lands at `target/release/Auralis.exe`, the installer at `installer/targe
 
 ## Community & Feedback
 
+- **Telegram Group**: [AuralisPlayer](https://t.me/AuralisPlayer)
 - **Bug Reports & Feature Requests**: [GitHub Issues](https://github.com/Valiumlove/Auralis/issues)
 
 ---

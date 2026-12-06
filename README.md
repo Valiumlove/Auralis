@@ -158,6 +158,7 @@ cargo build --locked --release --manifest-path installer\Cargo.toml --bin Aurali
 
 ## 交流与反馈
 
+- **Telegram 交流群**：[AuralisPlayer](https://t.me/AuralisPlayer)
 - **问题反馈 / 功能建议**：[GitHub Issues](https://github.com/Valiumlove/Auralis/issues)
 
 ---
