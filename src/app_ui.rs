@@ -3,6 +3,9 @@
 #[cfg(test)]
 mod kugou_tests;
 
+mod source_management;
+use source_management::{SourceUiAction, SourceUiState};
+
 use crate::am_agent::{
     self, format_artwork_template, format_audio_traits_badge, parse_track_from_am_json,
     AgentStatus, AgentTrackInput, AudioPrefs, CachedTrackMeta, PlaybackMismatchEvent,
@@ -68,6 +71,17 @@ pub const WM_APP_TRAY_RESTORE_WINDOW: u32 = 0x801F;
 
 static ACTIVE_PLAYBACK_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ACTIVE_PLAYING_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+// Playback workers read a small snapshot of the existing Audio quality control;
+// they never query the Apple Music agent or access UI objects to choose a tier.
+static ACTIVE_SOURCE_QUALITY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(crate::sources::SourceQuality::Flac24bit as u8);
+
+fn sync_source_audio_quality(prefs: &AudioPrefs) {
+    let tier = crate::sources::SourceQuality::from_audio_preferences(
+        prefs.lossless_enabled, prefs.streaming_audio_quality,
+    );
+    ACTIVE_SOURCE_QUALITY.store(tier as u8, std::sync::atomic::Ordering::Release);
+}
 static ACTIVE_AM_PENDING_PATHS: once_cell::sync::Lazy<std::sync::RwLock<HashMap<String, PathBuf>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(HashMap::new()));
 static ACTIVE_NE_COOKIE: once_cell::sync::Lazy<std::sync::RwLock<String>> =
@@ -215,14 +229,29 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
     match tag {
         "qqmusic" => PlaybackBackend::QQMusic,
         "kugou" => PlaybackBackend::KuGou,
-        "local" | "am-pending" => PlaybackBackend::Local,
+        "local" | "am-pending" | "plugin" => PlaybackBackend::Local,
         "bilibili" => PlaybackBackend::Bilibili,
         _ => PlaybackBackend::NetEase,
     }
 }
 
+fn playback_state_backend_matches(backend: PlaybackBackend, mode: &str) -> bool {
+    match backend {
+        PlaybackBackend::AppleMusicNative => matches!(mode, "agent" | "smtc" | ""),
+        PlaybackBackend::AppleMusicWeb => mode == "web-am",
+        PlaybackBackend::NetEase => mode == "netease",
+        PlaybackBackend::QQMusic => mode == "qqmusic",
+        PlaybackBackend::KuGou => mode == "kugou",
+        PlaybackBackend::Local => matches!(mode, "local" | "am-pending" | "plugin"),
+        PlaybackBackend::Bilibili => mode == "bilibili",
+        PlaybackBackend::Spotify => mode == "spotify",
+        PlaybackBackend::ExternalSmtc => matches!(mode, "smtc" | ""),
+    }
+}
+
 pub fn track_playback_backend(tr: &AgentTrackInput, fallback: PlaybackBackend) -> PlaybackBackend {
-    if tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX)
+    if tr.id.starts_with("plugin:")
+        || tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX)
         || tr.id.starts_with("local:")
         || tr.id.starts_with("webdav:")
         || tr.id.starts_with("subsonic:")
@@ -1934,6 +1963,7 @@ pub enum UiAction {
     RevealDownload(String),
     DeleteDownload(String),
     // Settings actions
+    SourceManagement(SourceUiAction),
     SetAppLanguage(AppLanguage),
     SetPlaybackBackend(PlaybackBackend),
     StartWebAmLogin,
@@ -2364,6 +2394,7 @@ fn apply_qq_account_verification(
 
 pub struct AppUi {
     pub settings: AppSettings,
+    source_ui: SourceUiState,
     pub rt: ManagedRuntime,
     pub tx: Sender<AsyncMsg>,
     pub rx: Receiver<AsyncMsg>,
@@ -3475,6 +3506,7 @@ impl AppUi {
         web_am_player::set_seed_user_token(&settings.user_token);
         let mut ui = Self {
             settings,
+            source_ui: SourceUiState::default(),
             rt,
             tx,
             rx,
@@ -5316,6 +5348,7 @@ impl AppUi {
         self.shuffle_on.hash(&mut h);
         self.repeat_on.hash(&mut h);
         self.search_focused.hash(&mut h);
+        self.source_ui.revision.hash(&mut h);
         self.search_query.hash(&mut h);
         self.search_cursor.hash(&mut h);
         self.search_sel_anchor.hash(&mut h);
@@ -7038,6 +7071,9 @@ impl AppUi {
         if self.route == PageRoute::Settings && self.token_box_rect.contains(lx, ly) {
             return true;
         }
+        if self.source_url_hit(lx, ly) {
+            return true;
+        }
         if self.route == PageRoute::Settings
             && self.nas_editor.open
             && self.nas_editor.field_rects.iter().any(|r| r.contains(lx, ly))
@@ -7068,6 +7104,9 @@ impl AppUi {
             || self.show_output_device_popover
         {
             return false;
+        }
+        if self.source_url_hit(lx, ly) {
+            return true;
         }
         if self.route == PageRoute::Settings
             && self.nas_editor.open
@@ -7143,7 +7182,7 @@ impl AppUi {
     }
 
     pub fn drain_messages(&mut self, renderer: &mut D2DRenderer) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_source_ui();
 
         let playing_be = self.effective_playing_backend();
 
@@ -8321,7 +8360,7 @@ impl AppUi {
                     // the live authoritative `native_player` state!
                     if matches!(
                         st.backend_mode.as_str(),
-                        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "bilibili"
+                        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "plugin" | "bilibili"
                     ) && native_player::is_active()
                     {
                         let cur_seq = native_player::state_seq();
@@ -8412,6 +8451,7 @@ impl AppUi {
                     self.agent_status = st;
                 }
                 AsyncMsg::AudioPrefsLoaded(p) => {
+                    sync_source_audio_quality(&p);
                     let tier_changed = self.audio_prefs.lossless_enabled != p.lossless_enabled
                         || self.audio_prefs.streaming_audio_quality != p.streaming_audio_quality
                         || self.audio_prefs.dolby_atmos_setting != p.dolby_atmos_setting;
@@ -9705,21 +9745,7 @@ impl AppUi {
         // so playing NetEase/Local inline under Apple Music OR switching browse source never drops updates!
         let active_be = self.effective_playing_backend();
         if !st.backend_mode.is_empty() {
-            let mode_matches = match active_be {
-                PlaybackBackend::AppleMusicNative => {
-                    matches!(st.backend_mode.as_str(), "agent" | "smtc" | "")
-                }
-                PlaybackBackend::AppleMusicWeb => st.backend_mode == "web-am",
-                PlaybackBackend::NetEase => st.backend_mode == "netease",
-                PlaybackBackend::QQMusic => st.backend_mode == "qqmusic",
-                PlaybackBackend::KuGou => st.backend_mode == "kugou",
-                PlaybackBackend::Local => matches!(st.backend_mode.as_str(), "local" | "am-pending"),
-                PlaybackBackend::Bilibili => st.backend_mode == "bilibili",
-                PlaybackBackend::Spotify => st.backend_mode == "spotify",
-                PlaybackBackend::ExternalSmtc => {
-                    matches!(st.backend_mode.as_str(), "smtc" | "")
-                }
-            };
+            let mode_matches = playback_state_backend_matches(active_be, &st.backend_mode);
             if !mode_matches {
                 return;
             }
@@ -9783,7 +9809,7 @@ impl AppUi {
                     || (epoch_resolved && st.backend_mode == "agent")
                     || (matches!(
                         st.backend_mode.as_str(),
-                        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "bilibili" | "web-am" | "spotify"
+                        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "plugin" | "bilibili" | "web-am" | "spotify"
                     )
                         && st.status == "Playing");
                 if got_match
@@ -9934,6 +9960,7 @@ impl AppUi {
                 | "kugou"
                 | "local"
                 | "am-pending"
+                | "plugin"
                 | "bilibili"
                 | "web-am"
                 | "spotify"
@@ -10855,6 +10882,28 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
+            // Preserve the existing parser, cache, sequence fence and lyric renderer.
+            // Script execution is isolated behind a blocking worker boundary.
+            if pref == lyrics::LyricsSourcePref::Auto
+                && adam_id.as_deref().is_some_and(|id| id.starts_with("plugin:"))
+            {
+                let track = AgentTrackInput {
+                    id: adam_id.clone().unwrap_or_default(), name: title.clone(),
+                    artist_name: artist.clone(), album_name: album.clone(), duration_sec,
+                    ..Default::default()
+                };
+                if let Ok(Ok(Some(parsed))) = tokio::task::spawn_blocking(move ||
+                    crate::sources::SourceAdapter::lyrics_for_track(&track)).await
+                {
+                    lyrics::put_custom_lyrics_in_cache(&scoped_cache_key, parsed.clone());
+                    let _ = tx.send(AsyncMsg::LyricsFetched {
+                        key: cache_key, seq: req_seq, lyrics: Some(parsed),
+                    });
+                    Self::post_ui_wake(hwnd);
+                    return;
+                }
+                // Missing/failed plugin lyrics degrade to the existing title/artist lookup.
+            }
             let res = lyrics::fetch_lyrics_with_pref_ex(
                 pref,
                 adam_id,
@@ -11004,13 +11053,17 @@ impl AppUi {
                 let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
                 return;
             }
-            match am_api::fetch_artwork_bytes_if_current(
-                &target_url,
-                hero,
-                (!hero).then_some((epoch_arc.as_ref(), req_epoch)),
-            )
-            .await
-            {
+            let fetched = if target_url.starts_with("plugin-art://") || target_url.starts_with("plugin-cover://") {
+                tokio::task::spawn_blocking(move ||
+                    crate::sources::SourceAdapter::fetch_cover_bytes(&target_url))
+                    .await.map_err(|e| format!("音源封面任务失败: {e}")).and_then(|result| result)
+            } else {
+                am_api::fetch_artwork_bytes_if_current(
+                    &target_url, hero,
+                    (!hero).then_some((epoch_arc.as_ref(), req_epoch)),
+                ).await
+            };
+            match fetched {
                 Ok(bytes) => {
                     if !hero && epoch_arc.load(std::sync::atomic::Ordering::Acquire) != req_epoch {
                         let _ = tx.send(AsyncMsg::ArtworkCancelled { req_key });
@@ -12442,12 +12495,16 @@ impl AppUi {
     const SEARCH_CACHE_MAX_ENTRIES: usize = 48;
 
     fn search_cache_key(&self, query: &str) -> String {
-        format!(
+        let source_scope = crate::sources::SourceManager::global().ok().and_then(|manager| {
+            manager.active().ok().flatten().and_then(|id| manager.get(&id).ok())
+        }).map(|source| format!("{}:{}", source.id, source.revision)).unwrap_or_default();
+        let key = format!(
             "{:?}:{}:{}",
             self.settings.playback_backend,
             self.settings.storefront.trim().to_ascii_lowercase(),
             query.trim().to_ascii_lowercase()
-        )
+        );
+        if source_scope.is_empty() { key } else { format!("{}:{}", key, source_scope) }
     }
 
     pub fn cancel_in_flight_search(&mut self) {
@@ -12681,6 +12738,26 @@ impl AppUi {
         let backend = self.settings.playback_backend;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+
+        let selected_source = crate::sources::SourceManager::global().ok()
+            .and_then(|manager| manager.active().ok().flatten());
+        if let Some(source_id) = selected_source {
+            let handle = self.rt.spawn(async move {
+                let search_query = q.clone();
+                let res = tokio::task::spawn_blocking(move ||
+                    crate::sources::SourceAdapter::search(&source_id, &search_query))
+                    .await.map_err(|e| format!("音源搜索任务失败: {e}"))
+                    .and_then(|result| result).map(|songs| SearchCatalogPayload {
+                        songs, ..Default::default()
+                    });
+                let _ = tx.send(AsyncMsg::SearchCompleted {
+                    seq: req_seq, backend, cache_key, query: q, res,
+                });
+                Self::post_ui_wake(hwnd);
+            });
+            self.search_task_abort = Some(handle.abort_handle());
+            return;
+        }
 
         match backend {
             PlaybackBackend::KuGou => {
@@ -16084,6 +16161,9 @@ impl AppUi {
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.source_char_input(ch) {
+            return true;
+        }
         if self.has_nas_editor_focus() {
             if ch == '\u{1b}' {
                 self.nas_editor.focused_field = None;
@@ -16215,6 +16295,9 @@ impl AppUi {
 
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
+        if self.source_paste_input(pasted) {
+            return true;
+        }
         if self.listen_together.modal_open && !self.listen_together.in_room {
             if self.join_listen_together_from_text(pasted) {
                 return true;
@@ -16495,6 +16578,7 @@ impl AppUi {
         let was_search = self.search_focused;
         let was_tok = self.token_box_focused;
         let was_nas = self.nas_editor.focused_field;
+        let source_focus_changed = self.focus_source_url_at(x, y);
         let in_search = self.search_box_rect.contains(x, y);
         let in_search_clear = in_search
             && !self.search_query.is_empty()
@@ -16533,6 +16617,7 @@ impl AppUi {
             self.search_sel_anchor = None;
         }
         was_search != self.search_focused
+            || source_focus_changed
             || was_tok != self.token_box_focused
             || was_nas != self.nas_editor.focused_field
     }
@@ -17097,6 +17182,7 @@ impl AppUi {
         crate::watchdog::record_ui_action(ui_action_label(&act));
         let _busy_action = crate::watchdog::begin_ui_busy(crate::watchdog::UiStage::Action, 0);
         match act {
+            UiAction::SourceManagement(action) => self.execute_source_action(action),
             UiAction::SwallowClick => {}
             UiAction::WindowMinimize => {
                 if self.wake_hwnd != 0 {
@@ -22801,6 +22887,7 @@ impl AppUi {
     }
 
     fn save_audio_prefs_async(&mut self, prefs: AudioPrefs) {
+        sync_source_audio_quality(&prefs);
         self.audio_prefs = prefs.clone();
         self.smtc_catalog_cache.clear();
         self.enriched_adam_ids.retain(|k| !k.starts_with("smtc:"));
@@ -28788,8 +28875,10 @@ impl AppUi {
         };
         let sub_owned: String;
         let playing_be = self.effective_playing_backend();
+        let plugin_source_label = self.plugin_playback_source_label();
+        let playing_label = plugin_source_label.as_deref().unwrap_or(playing_be.short_label());
         let show_cross_source_tag =
-            !self.smtc.title.is_empty() && playing_be != self.settings.playback_backend;
+            !self.smtc.title.is_empty() && (plugin_source_label.is_some() || playing_be != self.settings.playback_backend);
         let sub_str: &str = if self.playback_loading {
             if self.smtc.artist.is_empty() {
                 "正在缓冲音频流…"
@@ -28799,13 +28888,13 @@ impl AppUi {
             }
         } else if self.smtc.artist.is_empty() {
             if show_cross_source_tag {
-                sub_owned = playing_be.short_label().to_string();
+                sub_owned = playing_label.to_string();
                 &sub_owned
             } else {
                 "选择任意歌曲即可开始播放"
             }
         } else if show_cross_source_tag {
-            sub_owned = format!("{} · {}", self.smtc.artist, playing_be.short_label());
+            sub_owned = format!("{} · {}", self.smtc.artist, playing_label);
             &sub_owned
         } else {
             &self.smtc.artist
@@ -36820,6 +36909,7 @@ impl AppUi {
         // --------------------------------------------------------------------
         // Section 2: Backend-Adaptive Account & Engine Card
         // --------------------------------------------------------------------
+        y = self.draw_source_management(r, cx, y, cw);
         match active_be {
             PlaybackBackend::KuGou => {
                 let has_qr = self.kugou_qr.visible();
@@ -40674,8 +40764,11 @@ impl AppUi {
         };
         let pushed_pop_clip = open_t < 0.992;
         let playing_be = self.effective_playing_backend();
+        let plugin_source_label = self.plugin_playback_source_label();
         let queue_hdr = if self.hybrid_queue_active {
             format!("待播清单（混合队列 · {}）", q.len())
+        } else if let Some(label) = plugin_source_label {
+            format!("待播清单 ({}) · {}", q.len(), label)
         } else if playing_be != self.settings.playback_backend {
             format!("待播清单 ({}) · {}", q.len(), playing_be.short_label())
         } else {
@@ -46151,6 +46244,28 @@ async fn resolve_and_start_native_track(
             return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
         }
     }
+    if track.id.starts_with("plugin:") {
+        let quality = crate::sources::SourceQuality::from_runtime_tier(
+            ACTIVE_SOURCE_QUALITY.load(std::sync::atomic::Ordering::Acquire),
+        );
+        let requested = track.clone();
+        let stream = tokio::task::spawn_blocking(move ||
+            crate::sources::SourceAdapter::resolve_track_with_quality(&requested, quality))
+            .await.map_err(|e| format!("音源解析任务失败: {e}"))??;
+        if expected_gen.is_some_and(|gen| native_player::current_session_gen() != gen) {
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+        let cache_track = track.clone();
+        let cache_stream = stream.clone();
+        let path = tokio::task::spawn_blocking(move ||
+            crate::sources::SourceAdapter::cache_audio_with_quality(&cache_track, &cache_stream, quality))
+            .await.map_err(|e| format!("音源媒体缓存任务失败: {e}"))??;
+        return tokio::task::spawn_blocking(move || {
+            native_player::start_playback_file_for_gen(
+                "plugin", queue_replace, jump_index, stream, path, expected_gen,
+            )
+        }).await.map_err(|e| e.to_string())?;
+    }
     if let Some(entry_id) = track.id.strip_prefix(am_import::AM_PENDING_ID_PREFIX) {
         let cached_opt = ACTIVE_AM_PENDING_PATHS
             .read()
@@ -47438,6 +47553,60 @@ fn build_bili_radio_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_native_playback_snapshots_are_accepted_by_local_engine() {
+        assert_eq!(native_tag_to_backend("plugin"), PlaybackBackend::Local);
+        for mode in ["local", "am-pending", "plugin"] {
+            assert!(playback_state_backend_matches(PlaybackBackend::Local, mode));
+        }
+        for (backend, mode) in [
+            (PlaybackBackend::AppleMusicNative, "agent"),
+            (PlaybackBackend::AppleMusicWeb, "web-am"),
+            (PlaybackBackend::NetEase, "netease"),
+            (PlaybackBackend::QQMusic, "qqmusic"),
+            (PlaybackBackend::KuGou, "kugou"),
+            (PlaybackBackend::Bilibili, "bilibili"),
+            (PlaybackBackend::Spotify, "spotify"),
+            (PlaybackBackend::ExternalSmtc, "smtc"),
+        ] {
+            assert!(playback_state_backend_matches(backend, mode));
+            assert!(!playback_state_backend_matches(backend, "plugin"));
+            assert!(!playback_state_backend_matches(PlaybackBackend::Local, mode));
+        }
+    }
+
+    #[test]
+    fn plugin_playing_snapshot_finishes_loading_without_external_smtc_extrapolation() {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.smtc.title = "Plugin Song".into();
+        ui.smtc.artist = "Plugin Artist".into();
+        ui.smtc.status = "Paused".into();
+        ui.playback_loading = true;
+        ui.playback_loading_started = Some(Instant::now());
+        ui.playback_loading_track_id = Some("plugin:old-pending-id".into());
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            title: "Plugin Song".into(),
+            artist: "Plugin Artist".into(),
+            status: "Playing".into(),
+            backend_mode: "plugin".into(),
+            adam_id: Some("plugin:resolved-id".into()),
+            position_sec: 12.0,
+            duration_sec: 200.0,
+            position_is_calibrated: true,
+            sampled_at: Some(Instant::now() - std::time::Duration::from_secs(1)),
+            ..Default::default()
+        });
+        assert_eq!(ui.smtc.status, "Playing");
+        assert_eq!(ui.smtc.backend_mode, "plugin");
+        assert!(!ui.playback_loading);
+        assert!(ui.playback_loading_track_id.is_none());
+        assert!((ui.smtc.position_sec - 12.0).abs() < 0.001, "native plugin snapshots must not receive external SMTC sample-age extrapolation");
+        assert!(ui.smtc.sampled_at.is_none());
+    }
 
     fn qq_qr_fixture(id: &str) -> NetEaseQrState {
         NetEaseQrState {

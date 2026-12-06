@@ -57,3 +57,9 @@
 **/music_paths.local.*
 **/nas_sources.local.*
 **/paths.local.*
+
+# Untrusted user-installed source code, per-source config and test/runtime data
+**/sources/registry.json
+**/sources/revisions/
+**/source_media/
+**/source_plugins.local/

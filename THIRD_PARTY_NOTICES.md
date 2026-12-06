@@ -114,3 +114,58 @@ SOFTWARE.
 ## Clean-Room Statement
 
 AM Light's Spotify and QQ Music backends are independent clean-room pure-Rust implementations built solely against observed public platform HTTP/wire protocols. No source code, scripts, parsers, or binary assets from any copyleft (GPL/AGPL/LGPL) or proprietary project are incorporated into AM Light.
+
+
+---
+
+## 5. Auralis source-plugin runtime and integrity dependencies
+
+The following entries apply to the native third-party source-plugin system added
+to Auralis. They supplement the original notices above without changing their
+wording or the project LICENSE. Unlike the existing native Rust UI and music
+backends, this isolated JavaScript worker links the C-based QuickJS-NG engine
+through the rquickjs bindings. Third-party music scripts are user-provided and
+are not relicensed or bundled by this dependency notice.
+
+### rquickjs and QuickJS-NG
+
+- Rust bindings: rquickjs, rquickjs-core and rquickjs-sys **0.15.0**, MIT.
+- rquickjs copyright: Copyright (c) 2020 Mees Delzenne; Copyright (c) 2025 Rquickjs Contributors.
+- Binding repository: <https://github.com/DelSkayn/rquickjs>.
+- Embedded engine: QuickJS-NG **0.18.0**, identified from the actual packaged quickjs.h version macros.
+- Engine repository: <https://github.com/quickjs-ng/quickjs>.
+- Engine license: [MIT license and engine copyright notices](docs/licenses/source-plugins/quickjs-ng-0.18.0-LICENSE.txt).
+- Additional engine source copyright and permission notices, including the C atomics
+  definitions by Marcin Kolny, are retained in
+  [QuickJS source notices](docs/licenses/source-plugins/quickjs-ng-0.18.0-SOURCE-NOTICES.txt).
+- The compiled Unicode tables include Unicode data, Copyright (c) 1991-2026 Unicode, Inc.,
+  licensed under [Unicode License V3](docs/licenses/source-plugins/quickjs-ng-0.18.0-UNICODE-LICENSE-V3.txt).
+
+### SHA-256 and additional locked dependencies
+
+sha2 **0.10.9** is provided by the RustCrypto Developers under MIT OR Apache-2.0.
+Auralis uses it for source revision/integrity digests and cache identifiers. Its
+original license files retain the copyright notices for Graydon Hoare, Mozilla
+Foundation and Artyom Pavlov. Repository: <https://github.com/RustCrypto/hashes>.
+
+The table lists all newly introduced registry packages in this feature's Cargo.lock
+diff. License files are copied from the exact local Cargo registry packages used
+for this build. Where a component offers MIT OR Apache-2.0, both supplied texts
+are retained. Build-only dependencies are included for completeness.
+
+| Component | Locked version | License declaration | Original license text |
+| --- | --- | --- | --- |
+| allocator-api2 | 0.2.22 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/allocator-api2-0.2.22-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/allocator-api2-0.2.22-LICENSE-MIT.txt) |
+| block-buffer | 0.10.4 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/block-buffer-0.10.4-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/block-buffer-0.10.4-LICENSE-MIT.txt) |
+| cpufeatures | 0.2.17 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/cpufeatures-0.2.17-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/cpufeatures-0.2.17-LICENSE-MIT.txt) |
+| crypto-common | 0.1.7 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/crypto-common-0.1.7-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/crypto-common-0.1.7-LICENSE-MIT.txt) |
+| digest | 0.10.7 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/digest-0.10.7-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/digest-0.10.7-LICENSE-MIT.txt) |
+| foldhash | 0.2.0 | Zlib | [LICENSE](docs/licenses/source-plugins/foldhash-0.2.0-LICENSE.txt) |
+| generic-array | 0.14.7 | MIT | [LICENSE](docs/licenses/source-plugins/generic-array-0.14.7-LICENSE.txt) |
+| relative-path | 2.0.4 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/relative-path-2.0.4-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/relative-path-2.0.4-LICENSE-MIT.txt) |
+| rquickjs | 0.15.0 | MIT | [LICENSE](docs/licenses/source-plugins/rquickjs-0.15.0-LICENSE.txt) |
+| rquickjs-core | 0.15.0 | MIT | [shared rquickjs MIT license](docs/licenses/source-plugins/rquickjs-0.15.0-LICENSE.txt) |
+| rquickjs-sys | 0.15.0 | MIT | [shared rquickjs MIT license](docs/licenses/source-plugins/rquickjs-0.15.0-LICENSE.txt) |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/sha2-0.10.9-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/sha2-0.10.9-LICENSE-MIT.txt) |
+| typenum | 1.20.1 | MIT OR Apache-2.0 | [LICENSE](docs/licenses/source-plugins/typenum-1.20.1-LICENSE.txt), [LICENSE-APACHE](docs/licenses/source-plugins/typenum-1.20.1-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/typenum-1.20.1-LICENSE-MIT.txt) |
+| version_check | 0.9.5 | MIT/Apache-2.0 | [LICENSE-APACHE](docs/licenses/source-plugins/version_check-0.9.5-LICENSE-APACHE.txt), [LICENSE-MIT](docs/licenses/source-plugins/version_check-0.9.5-LICENSE-MIT.txt) |

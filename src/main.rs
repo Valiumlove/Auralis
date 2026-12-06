@@ -1,6 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if std::env::args().nth(1).as_deref() == Some("--auralis-source-diagnose") {
+        if let Err(error) = am_light_lib::sources::diagnostics::command_line() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Dispatch before logger, updater, COM or UI initialization. The worker has no
+    // application state and waits for its parent's sandbox and protocol input.
+    if std::env::args().nth(1).as_deref() == Some("--auralis-source-worker") {
+        am_light_lib::sources::worker_main();
+        return;
+    }
     am_light_lib::logger::init();
     if am_light_lib::updater::try_launch_pending_silent_update_on_startup(env!(
         "CARGO_PKG_VERSION"

@@ -21,6 +21,7 @@ pub mod perf_policy;
 pub mod qq_api;
 pub mod smtc;
 pub mod spotify_api;
+pub mod sources;
 pub mod sync_guard;
 pub mod theme;
 pub mod updater;
