@@ -37,7 +37,7 @@ Auralis is a desktop music player for Windows, built around one simple idea: you
 NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, and Apple Music all share one interface and one playback queue. Switch the source in Settings, and your playlists can even be copied across services. Auralis is written in Rust and draws its interface directly with Direct2D — no embedded web views — so it starts fast, stays light, and keeps up with high-refresh-rate displays.
 
 > [!WARNING]
-> This is v0.1.0, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
+> This is v0.1.1, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
 
 ---
 
