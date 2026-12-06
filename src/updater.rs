@@ -1208,6 +1208,13 @@ pub fn launch_installer_silent_now(
 pub fn embedded_changelog_summary(version: &str) -> String {
     let ver = normalize_version(version);
     match ver.as_str() {
+        "0.1.1" => format!(
+            "Auralis v{ver} 更新概要 / What's New:\n\
+             • 新增原生自定义音源管理与 LX Music 兼容支持\n\
+             • 修复 MD5、utils 兼容与受控重定向，保留沙箱限制\n\
+             • 保存各平台音质声明，按设置取址并自动回退至最高支持档\n\
+             • 音源列表显示各平台最高音质，缓存按音质隔离"
+        ),
         "0.1.0" => format!(
             "Auralis v{ver} 更新概要 / What's New:\n\
              【新增内容】\n\
@@ -1357,6 +1364,24 @@ mod tests {
             }
         }
         assert_eq!(app_settings_paths(), expected_settings);
+    }
+
+    #[test]
+    fn release_v011_versions_resources_and_upgrade_are_consistent() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.1");
+        assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(!is_newer_version("0.1.1", "v0.1.1"));
+        let summary = embedded_changelog_summary("v0.1.1");
+        assert!(summary.contains("v0.1.1"));
+        assert!(summary.contains("音质"));
+        for rc in [include_str!("../app.rc"), include_str!("../installer/installer.rc")] {
+            assert!(rc.contains("FILEVERSION 0,1,1,0"));
+            assert!(rc.contains("PRODUCTVERSION 0,1,1,0"));
+            assert!(!rc.contains("0.1.0.0"));
+        }
+        for manifest in [include_str!("../app.manifest"), include_str!("../installer/installer.manifest")] {
+            assert!(manifest.contains("version=\"0.1.1.0\""));
+        }
     }
 
     #[test]
