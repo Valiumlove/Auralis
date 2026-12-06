@@ -1,0 +1,2734 @@
+pub mod am_agent;
+pub mod am_api;
+pub mod am_import;
+pub mod amp_compat;
+pub mod audio_viz;
+pub mod backends;
+pub mod bilibili_api;
+pub mod binaural_dsp;
+pub mod bplist;
+pub mod downloads;
+pub mod drm_fix;
+pub mod i18n;
+pub mod kugou_api;
+pub mod listen_together;
+pub mod local_media;
+pub mod logger;
+pub mod lyrics;
+pub mod motion_art;
+pub mod netease_api;
+pub mod perf_policy;
+pub mod qq_api;
+pub mod smtc;
+pub mod spotify_api;
+pub mod sync_guard;
+pub mod theme;
+pub mod updater;
+pub mod watchdog;
+
+#[cfg(target_os = "windows")]
+pub mod app_ui;
+#[cfg(target_os = "windows")]
+pub mod d2d_renderer;
+#[cfg(target_os = "windows")]
+pub mod lyrics_view;
+#[cfg(target_os = "windows")]
+pub mod native_player;
+#[cfg(target_os = "windows")]
+pub mod spotify_player;
+#[cfg(target_os = "windows")]
+pub mod visualizers;
+#[cfg(target_os = "windows")]
+pub mod web_am_player;
+
+/// Windows 11 EcoQoS / background timer-resolution power throttling mode for the UI process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcoQosState {
+    /// Restores OS default power throttling & timer coalescing (`ControlMask = 0, StateMask = 0`).
+    OsDefault,
+    /// Disables EcoQoS execution-speed throttling & background timer-resolution coalescing
+    /// (`ControlMask = EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, StateMask = 0`).
+    HighResponsiveness,
+}
+
+/// Pure decision function for EcoQoS / timer-resolution guard:
+/// - Window visible (`!is_minimized`) AND animating -> `HighResponsiveness` (prevents Windows 11
+///   background EcoQoS 15.6-32ms timer coalescing & small-core throttling while Lyrics/UI animates)
+/// - Minimized OR idle -> `OsDefault` immediately to preserve battery/power saving!
+#[inline]
+pub fn desired_eco_qos_state(is_minimized: bool, is_animating: bool) -> EcoQosState {
+    if !is_minimized && is_animating {
+        EcoQosState::HighResponsiveness
+    } else {
+        EcoQosState::OsDefault
+    }
+}
+
+/// Caches the last applied EcoQoS state so `SetProcessInformation(ProcessPowerThrottling)`
+/// is invoked strictly on state transitions (zero per-frame syscall overhead).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcoQosGuard {
+    last_applied: Option<EcoQosState>,
+    transition_count: u64,
+}
+
+impl EcoQosGuard {
+    pub const fn new() -> Self {
+        Self {
+            last_applied: None,
+            transition_count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn last_applied(&self) -> Option<EcoQosState> {
+        self.last_applied
+    }
+
+    #[inline]
+    pub fn transition_count(&self) -> u64 {
+        self.transition_count
+    }
+
+    /// Evaluates the next state; returns `Some(state)` ONLY when a transition occurs.
+    pub fn check_transition(
+        &mut self,
+        is_minimized: bool,
+        is_animating: bool,
+    ) -> Option<EcoQosState> {
+        let desired = desired_eco_qos_state(is_minimized, is_animating);
+        if self.last_applied == Some(desired) {
+            None
+        } else {
+            self.last_applied = Some(desired);
+            self.transition_count = self.transition_count.saturating_add(1);
+            Some(desired)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn apply(&mut self, is_minimized: bool, is_animating: bool) -> bool {
+        let Some(next) = self.check_transition(is_minimized, is_animating) else {
+            return false;
+        };
+        apply_process_power_throttling(next);
+        true
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_process_power_throttling(state: EcoQosState) {
+    use std::ffi::c_void;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    };
+    let mask =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let info = match state {
+        EcoQosState::HighResponsiveness => PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        },
+        EcoQosState::OsDefault => PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &info as *const PROCESS_POWER_THROTTLING_STATE as *const c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Computes the remaining wait duration (in nanoseconds) against a single monotonic deadline grid
+/// for `sync_interval = 0` software-paced frames (e.g. unfocused visible Lyrics page), eliminating
+/// `Present(1, 0)` + `hr_timer` beat-frequency jitter and cumulative wakeup drift.
+pub fn compute_monotonic_sw_wait_ns(
+    now: std::time::Instant,
+    frame_start: std::time::Instant,
+    period_ns: u64,
+    next_deadline: &mut Option<std::time::Instant>,
+) -> u64 {
+    let period = std::time::Duration::from_nanos(period_ns.max(1_000_000));
+    let deadline = match *next_deadline {
+        Some(prev) => {
+            let candidate = prev + period;
+            if candidate > now {
+                // Re-anchor cleanly if target refresh rate increased sharply so we never over-sleep
+                let max_future = frame_start + period + (period / 2);
+                if candidate > max_future {
+                    frame_start + period
+                } else {
+                    candidate
+                }
+            } else {
+                // Frame overran its budget: advance cleanly from current frame without burst catch-up
+                frame_start + period
+            }
+        }
+        None => frame_start + period,
+    };
+    *next_deadline = Some(deadline);
+    deadline.saturating_duration_since(now).as_nanos() as u64
+}
+
+/// Formats the Windows notification-area tooltip for the current playing track.
+pub fn format_tray_tooltip(track_title: &str) -> String {
+    let trimmed = track_title.trim();
+    if trimmed.is_empty() {
+        "Auralis".to_string()
+    } else {
+        format!("Auralis - {trimmed}")
+    }
+}
+
+/// Encodes UTF-8 text into a fixed-size UTF-16 buffer `[u16; N]`, safely truncated to at most
+/// `N - 1` UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    if N == 0 {
+        return buf;
+    }
+    let max_units = N - 1;
+    let mut len = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut tmp);
+        if len + units.len() > max_units {
+            break;
+        }
+        for &u in units.iter() {
+            buf[len] = u;
+            len += 1;
+        }
+    }
+    buf[len] = 0;
+    buf
+}
+
+/// Encodes a tray tooltip into `NOTIFYICONDATAW.szTip` (`[u16; 128]`), safely truncated to at most
+/// 127 UTF-16 code units without ever splitting a surrogate pair, and always NUL-terminated.
+pub fn encode_tray_tip_utf16(text: &str) -> [u16; 128] {
+    encode_utf16_fixed::<128>(text)
+}
+
+/// Encodes a tray balloon title into `NOTIFYICONDATAW.szInfoTitle` (`[u16; 64]`), safely truncated
+/// to at most 63 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+pub fn encode_tray_info_title_utf16(text: &str) -> [u16; 64] {
+    encode_utf16_fixed::<64>(text)
+}
+
+/// Encodes a tray balloon body into `NOTIFYICONDATAW.szInfo` (`[u16; 256]`), safely truncated
+/// to at most 255 UTF-16 code units without splitting surrogate pairs, and always NUL-terminated.
+pub fn encode_tray_info_body_utf16(text: &str) -> [u16; 256] {
+    encode_utf16_fixed::<256>(text)
+}
+
+/// Extracts physical monitor pixel dimensions `(width, height)` from a Win32 `MONITORINFO.rcMonitor`
+/// rectangle (which is unaffected by DPI scaling under Per-Monitor-V2 DPI awareness).
+/// Falls back to `(1920, 1080)` if either dimension is non-positive.
+#[inline]
+pub fn physical_size_from_monitor_rect(left: i32, top: i32, right: i32, bottom: i32) -> (u32, u32) {
+    let w = (right as i64) - (left as i64);
+    let h = (bottom as i64) - (top as i64);
+    if w > 0 && h > 0 && w <= u32::MAX as i64 && h <= u32::MAX as i64 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// Returns `true` when a `WM_XBUTTONUP` `wParam` identifies mouse side-back button `XBUTTON1` (`1`).
+#[inline]
+pub fn is_xbutton1_wparam(wparam_val: usize) -> bool {
+    ((wparam_val >> 16) & 0xFFFF) as u16 == 1
+}
+
+/// Returns `true` for the bare `Alt+Left` back-navigation shortcut (excluding `Ctrl`/`Shift` chords).
+#[inline]
+pub fn is_alt_left_back_shortcut(
+    vk: u16,
+    alt_down: bool,
+    ctrl_down: bool,
+    shift_down: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    let vk_left = windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT.0;
+    #[cfg(not(target_os = "windows"))]
+    let vk_left: u16 = 0x25;
+    vk == vk_left && alt_down && !ctrl_down && !shift_down
+}
+
+#[cfg(target_os = "windows")]
+mod win_app {
+    use crate::am_agent;
+    use crate::app_ui::{
+        AppUi, CloseWindowAction, PageRoute, UiAction, WM_APP_SYNC_MINIMAL_WINDOW,
+        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
+        WM_APP_TRAY_UPDATE_TOOLTIP,
+    };
+    use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
+    use crate::binaural_dsp;
+    use crate::d2d_renderer::D2DRenderer;
+    use crate::watchdog::{self, UiStage};
+
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    use windows::core::{PCWSTR, w};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+        ValidateRect, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+    use windows::Win32::UI::Input::Ime::{
+        ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+        TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
+        MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+        LR_SHARED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
+        PM_REMOVE, QS_INPUT, QS_POSTMESSAGE, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_ACTIVATE,
+        WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
+        WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
+        WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
+        WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
+        WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
+    };
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const WM_TRAYICON: u32 = WM_APP + 42;
+    const TRAY_ICON_UID: u32 = 1;
+    const IDM_TRAY_SHOW: usize = 40001;
+    const IDM_TRAY_PLAY_PAUSE: usize = 40002;
+    const IDM_TRAY_PREV: usize = 40003;
+    const IDM_TRAY_NEXT: usize = 40004;
+    const IDM_TRAY_EXIT: usize = 40005;
+
+    const SIZEMOVE_TIMER_ID: usize = 0xA117;
+    const MARQUEE_WAKE_TIMER_ID: usize = 0xA118;
+
+    struct WindowContext {
+        renderer: D2DRenderer,
+        ui: AppUi,
+        dirty: bool,
+        in_sizemove: bool,
+        last_modal_render: Instant,
+        high_surrogate: Option<u16>,
+        cached_hmon: isize,
+        last_mon_poll: Instant,
+        monitor_hz: u32,
+        monitor_phys_size: (u32, u32),
+        force_mon_refresh: bool,
+        /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
+        saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
+        /// Set true when exiting via Tray menu "退出 Auralis" or confirmed close exit.
+        force_exit: bool,
+        tray_added: bool,
+        tray_icon: HICON,
+        taskbar_created_msg: u32,
+        last_tray_tooltip: String,
+        tray_hint_shown: bool,
+    }
+
+    thread_local! {
+        static WIN_CTX: RefCell<Option<WindowContext>> = const { RefCell::new(None) };
+    }
+
+    fn encode_wide_nul(text: &str) -> Vec<u16> {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        wide
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: hicon,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if ok {
+            crate::logger::info(
+                "tray",
+                &format!(
+                    "NIM_ADD succeeded (hicon_valid={}, uid={})",
+                    !hicon.is_invalid(),
+                    TRAY_ICON_UID
+                ),
+            );
+        } else {
+            crate::logger::warn(
+                "tray",
+                &format!(
+                    "NIM_ADD failed (hicon_valid={}, uid={})",
+                    !hicon.is_invalid(),
+                    TRAY_ICON_UID
+                ),
+            );
+        }
+        ok
+    }
+
+    unsafe fn refresh_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: hicon,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, tooltip: &str) -> bool {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_TIP,
+            szTip: crate::encode_tray_tip_utf16(tooltip),
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    }
+
+    unsafe fn show_tray_minimized_balloon(hwnd: HWND) -> bool {
+        let title = crate::i18n::translate_ui_text("Auralis 已最小化到系统托盘");
+        let body = crate::i18n::translate_ui_text(
+            "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口",
+        );
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_INFO,
+            szInfo: crate::encode_tray_info_body_utf16(&body),
+            szInfoTitle: crate::encode_tray_info_title_utf16(&title),
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn hide_window_to_tray(hwnd: HWND) {
+        let mut snapshot: Option<(bool, HICON, String, bool)> = None;
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    let tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                    ctx.last_tray_tooltip = tip.clone();
+                    snapshot = Some((ctx.tray_added, ctx.tray_icon, tip, ctx.tray_hint_shown));
+                }
+            }
+        });
+        let Some((was_added, hicon, tooltip, hint_shown)) = snapshot else {
+            crate::logger::warn("tray", "WIN_CTX unavailable during hide_window_to_tray; minimizing instead");
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        };
+
+        let mut tray_ok = refresh_tray_icon(hwnd, hicon, &tooltip);
+        if !tray_ok {
+            crate::logger::info(
+                "tray",
+                &format!("Tray icon absent or stale (was_added={was_added}); re-adding before hide"),
+            );
+            tray_ok = add_tray_icon(hwnd, hicon, &tooltip);
+        }
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.tray_added = tray_ok;
+                }
+            }
+        });
+
+        if tray_ok {
+            crate::logger::info("tray", "Hiding main window to system tray (SW_HIDE)");
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            if !hint_shown {
+                let balloon_ok = show_tray_minimized_balloon(hwnd);
+                crate::logger::info(
+                    "tray",
+                    &format!("One-time minimize-to-tray balloon posted (ok={balloon_ok})"),
+                );
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.tray_hint_shown = true;
+                        }
+                    }
+                });
+            }
+        } else {
+            crate::logger::warn(
+                "tray",
+                "Tray icon registration failed; falling back to SW_MINIMIZE instead of SW_HIDE",
+            );
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            WIN_CTX.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    if let Some(ctx) = borrow.as_mut() {
+                        ctx.ui.set_banner(
+                            "系统托盘图标注册失败，已改为最小化到任务栏".to_string(),
+                            true,
+                        );
+                        ctx.dirty = true;
+                    }
+                }
+            });
+        }
+    }
+
+    unsafe fn restore_and_focus_window(hwnd: HWND) {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        WIN_CTX.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ctx) = borrow.as_mut() {
+                    ctx.ui.resume_from_minimize();
+                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                    ctx.dirty = true;
+                }
+            }
+        });
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    unsafe fn show_tray_context_menu(hwnd: HWND) {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let lbl_show = encode_wide_nul(&crate::i18n::translate_ui_text("显示主窗口"));
+        let lbl_play = encode_wide_nul(&crate::i18n::translate_ui_text("播放 / 暂停"));
+        let lbl_prev = encode_wide_nul(&crate::i18n::translate_ui_text("上一首"));
+        let lbl_next = encode_wide_nul(&crate::i18n::translate_ui_text("下一首"));
+        let lbl_exit = encode_wide_nul(&crate::i18n::translate_ui_text("退出 Auralis"));
+
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_SHOW, PCWSTR(lbl_show.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PLAY_PAUSE, PCWSTR(lbl_play.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_PREV, PCWSTR(lbl_prev.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_NEXT, PCWSTR(lbl_next.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_EXIT, PCWSTR(lbl_exit.as_ptr()));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = {
+            let _modal = watchdog::enter_modal_pause();
+            TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                Some(0),
+                hwnd,
+                None,
+            )
+            .0 as usize
+        };
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        match chosen {
+            IDM_TRAY_SHOW => restore_and_focus_window(hwnd),
+            IDM_TRAY_PLAY_PAUSE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::TogglePlayPause);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_PREV => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::PrevTrack);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_NEXT => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.execute_action(UiAction::NextTrack);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+            }
+            IDM_TRAY_EXIT => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_exit = true;
+                        }
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    fn dpi_scale_for_hwnd(hwnd: HWND) -> f32 {
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi > 0 {
+                (dpi as f32) / 96.0
+            } else {
+                1.0
+            }
+        }
+    }
+
+    unsafe fn query_window_monitor_hz(
+        hwnd: HWND,
+        cached_mon: &mut isize,
+        last_query: &mut Instant,
+        cur_hz: &mut u32,
+        cur_phys_size: &mut (u32, u32),
+        force: bool,
+    ) {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let hmon_val = hmon.0 as isize;
+        if !force && hmon_val == *cached_mon && last_query.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        *cached_mon = hmon_val;
+        *last_query = Instant::now();
+        let mut mi_ex = MONITORINFOEXW::default();
+        mi_ex.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi_ex as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let rc = mi_ex.monitorInfo.rcMonitor;
+            *cur_phys_size =
+                crate::physical_size_from_monitor_rect(rc.left, rc.top, rc.right, rc.bottom);
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(
+                PCWSTR(mi_ex.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool()
+                && (30..=500).contains(&dm.dmDisplayFrequency)
+            {
+                *cur_hz = dm.dmDisplayFrequency;
+            }
+        }
+    }
+
+    unsafe fn refresh_window_monitor_metrics(hwnd: HWND, ctx: &mut WindowContext, force: bool) {
+        query_window_monitor_hz(
+            hwnd,
+            &mut ctx.cached_hmon,
+            &mut ctx.last_mon_poll,
+            &mut ctx.monitor_hz,
+            &mut ctx.monitor_phys_size,
+            force,
+        );
+        ctx.ui.current_monitor_hz = ctx.monitor_hz;
+        ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
+    }
+
+    unsafe fn sync_window_geometry_if_needed(hwnd: HWND, ctx: &mut WindowContext) -> bool {
+        if IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let w_px = (rc.right - rc.left).max(0) as u32;
+        let h_px = (rc.bottom - rc.top).max(0) as u32;
+        if w_px == 0 || h_px == 0 {
+            return false;
+        }
+        let maximized = IsZoomed(hwnd).as_bool();
+        let scale = dpi_scale_for_hwnd(hwnd);
+        let prev_max = ctx.ui.is_window_maximized;
+        let max_changed = maximized != prev_max;
+        let changed = w_px != ctx.renderer.width_px
+            || h_px != ctx.renderer.height_px
+            || ctx.renderer.target_bitmap.is_none()
+            || (scale - ctx.renderer.dpi_scale).abs() > 0.005
+            || max_changed;
+        if changed {
+            ctx.ui.is_window_maximized = maximized;
+            if max_changed {
+                ctx.ui.on_window_maximize_toggled(maximized);
+            }
+            ctx.renderer.resize(w_px, h_px, scale);
+            ctx.ui.lyrics_view.on_viewport_changed();
+            ctx.dirty = true;
+        }
+        changed
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+
+            // Remove OS titlebar & non-client frame completely for custom rounded Liquid Glass window!
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 {
+                    if IsZoomed(hwnd).as_bool() {
+                        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            params.rgrc[0] = mi.rcWork;
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            // Custom frameless resize borders + Immersive Top Drag Bar (`HTCAPTION` outside buttons!)
+            WM_NCHITTEST => {
+                let sx = (lparam.0 as i16) as i32;
+                let sy = ((lparam.0 >> 16) as i16) as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let w_px = (rc.right - rc.left).max(1);
+                let h_px = (rc.bottom - rc.top).max(1);
+                if pt.x < 0 || pt.y < 0 || pt.x >= w_px || pt.y >= h_px {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+
+                let scale = dpi_scale_for_hwnd(hwnd);
+                let lx = (pt.x as f32) / scale;
+                let ly = (pt.y as f32) / scale;
+                let win_w = (w_px as f32) / scale;
+                let win_h = (h_px as f32) / scale;
+
+                if !IsZoomed(hwnd).as_bool() {
+                    let edge = 6.0f32;
+                    let corner = 12.0f32;
+                    let on_l = lx < edge;
+                    let on_r = lx >= win_w - edge;
+                    let on_t = ly < edge;
+                    let on_b = ly >= win_h - edge;
+
+                    if (on_t && lx < corner) || (on_l && ly < corner) {
+                        return LRESULT(HTTOPLEFT as isize);
+                    }
+                    if (on_t && lx >= win_w - corner) || (on_r && ly < corner) {
+                        return LRESULT(HTTOPRIGHT as isize);
+                    }
+                    if (on_b && lx < corner) || (on_l && ly >= win_h - corner) {
+                        return LRESULT(HTBOTTOMLEFT as isize);
+                    }
+                    if (on_b && lx >= win_w - corner) || (on_r && ly >= win_h - corner) {
+                        return LRESULT(HTBOTTOMRIGHT as isize);
+                    }
+                    if on_l {
+                        return LRESULT(HTLEFT as isize);
+                    }
+                    if on_r {
+                        return LRESULT(HTRIGHT as isize);
+                    }
+                    if on_t {
+                        return LRESULT(HTTOP as isize);
+                    }
+                    if on_b {
+                        return LRESULT(HTBOTTOM as isize);
+                    }
+                }
+
+                let mut interactive = false;
+                let mut in_minimal = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            interactive = ctx.ui.is_interactive_at(lx, ly);
+                            in_minimal = ctx.ui.minimal_mode;
+                        }
+                    }
+                });
+
+                if interactive {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                let drag_h = if in_minimal {
+                    42.0
+                } else {
+                    crate::app_ui::TOP_BAR_GUARD_H
+                };
+                if ly < drag_h {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                LRESULT(HTCLIENT as isize)
+            }
+
+            WM_NCMOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let sx = (lparam.0 as i16) as i32;
+                let sy = ((lparam.0 >> 16) as i16) as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let scale = dpi_scale_for_hwnd(hwnd);
+                let lx = (pt.x as f32) / scale;
+                let ly = (pt.y as f32) / scale;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ((ctx.ui.mouse_pos.0 - lx).abs() > 0.5
+                                || (ctx.ui.mouse_pos.1 - ly).abs() > 0.5)
+                                && ctx.ui.on_mouse_move(lx, ly)
+                            {
+                                ctx.dirty = true;
+                            }
+                        }
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_MOUSELEAVE_MSG | WM_NCMOUSELEAVE => {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                let still_inside = GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                    && GetClientRect(hwnd, &mut rc).is_ok()
+                    && pt.x >= rc.left
+                    && pt.x < rc.right
+                    && pt.y >= rc.top
+                    && pt.y < rc.bottom;
+                if !still_inside {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.mouse_pos.0 >= 0.0
+                                    && ctx.ui.on_mouse_move(-1000.0, -1000.0)
+                                {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+
+            WM_SETCURSOR => {
+                let hit = (lparam.0 & 0xFFFF) as u32;
+                if hit == HTCLIENT {
+                    let mut over_text = false;
+                    let mut over_btn = false;
+                    WIN_CTX.with(|cell| {
+                        if let Ok(borrow) = cell.try_borrow() {
+                            if let Some(ctx) = borrow.as_ref() {
+                                let (lx, ly) = ctx.ui.mouse_pos;
+                                over_text = ctx.ui.is_text_cursor_at(lx, ly);
+                                over_btn = !over_text && ctx.ui.is_interactive_at(lx, ly);
+                            }
+                        }
+                    });
+                    let cur_id = if over_text {
+                        IDC_IBEAM
+                    } else if over_btn {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    if let Ok(cur) = LoadCursorW(None, cur_id) {
+                        let _ = SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                let scale = dpi_scale_for_hwnd(hwnd);
+                let mut in_minimal = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            in_minimal = ctx.ui.minimal_mode;
+                        }
+                    }
+                });
+                if in_minimal {
+                    let sq = (crate::theme::Theme::MINIMAL_MODE_SIZE * scale).round() as i32;
+                    mmi.ptMinTrackSize.x = sq;
+                    mmi.ptMinTrackSize.y = sq;
+                } else {
+                    mmi.ptMinTrackSize.x = (780.0 * scale) as i32;
+                    mmi.ptMinTrackSize.y = (540.0 * scale) as i32;
+                }
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                    mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                    mmi.ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left).max(mmi.ptMinTrackSize.x);
+                    mmi.ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top).max(mmi.ptMinTrackSize.y);
+                }
+                LRESULT(0)
+            }
+
+            WM_ENTERSIZEMOVE => {
+                watchdog::set_modal_sizemove(true);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.in_sizemove = true;
+                            ctx.last_modal_render = Instant::now();
+                        }
+                    }
+                });
+                let _ = SetTimer(Some(hwnd), SIZEMOVE_TIMER_ID, 15, None);
+                LRESULT(0)
+            }
+
+            WM_EXITSIZEMOVE => {
+                watchdog::set_modal_sizemove(false);
+                let _ = KillTimer(Some(hwnd), SIZEMOVE_TIMER_ID);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.in_sizemove = false;
+                            ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+
+            WM_ENTERMENULOOP => {
+                watchdog::set_modal_menu(true);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_EXITMENULOOP => {
+                watchdog::set_modal_menu(false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_CANCELMODE => {
+                watchdog::clear_stuck_modal_flags_on_cancel_mode();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_SIZING => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(1)
+            }
+
+            WM_TIMER => {
+                if wparam.0 == MARQUEE_WAKE_TIMER_ID {
+                    let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                } else if wparam.0 == SIZEMOVE_TIMER_ID && !IsIconic(hwnd).as_bool() {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.in_sizemove {
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
+                                    if (ctx.dirty || ctx.ui.needs_continuous_animation())
+                                        && ctx.last_modal_render.elapsed()
+                                            >= std::time::Duration::from_millis(12)
+                                    {
+                                        let dt = ctx
+                                            .last_modal_render
+                                            .elapsed()
+                                            .as_secs_f32()
+                                            .clamp(0.002, 0.05);
+                                        ctx.last_modal_render = Instant::now();
+                                        {
+                                            let _busy =
+                                                watchdog::begin_ui_busy(UiStage::Render, msg);
+                                            ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                        }
+                                        ctx.dirty = false;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+
+            WM_SIZE => {
+                let w_px = (lparam.0 as u32) & 0xFFFF;
+                let h_px = ((lparam.0 as u32) >> 16) & 0xFFFF;
+                let iconic = IsIconic(hwnd).as_bool();
+                if iconic {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let was_min = ctx.ui.is_window_minimized;
+                                ctx.ui.pause_motion_art_for_minimize();
+                                if !was_min
+                                    && (ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim())
+                                {
+                                    ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
+                                }
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                } else if w_px > 0 && h_px > 0 {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.ui.resume_from_minimize();
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                // Real-time live layout + non-blocking D2D/DComp present during resize/restore!
+                                let dt = ctx
+                                    .last_modal_render
+                                    .elapsed()
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.033);
+                                ctx.last_modal_render = Instant::now();
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                }
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
+                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                }
+                                ctx.dirty = false;
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+
+            WM_WINDOWPOSCHANGED => {
+                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if !IsIconic(hwnd).as_bool() {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.force_mon_refresh = true;
+                                if sync_window_geometry_if_needed(hwnd, ctx) {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                }
+                res
+            }
+
+            WM_DISPLAYCHANGE => {
+                if IsZoomed(hwnd).as_bool() {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            mi.rcWork.left,
+                            mi.rcWork.top,
+                            mi.rcWork.right - mi.rcWork.left,
+                            mi.rcWork.bottom - mi.rcWork.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            ctx.ui.lyrics_view.on_viewport_changed();
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+
+            WM_ACTIVATE => {
+                let deactivated = (wparam.0 & 0xFFFF) == 0;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.is_window_focused = !deactivated;
+                            if deactivated {
+                                // P1-6: Restrict heavy SetProcessWorkingSetSize / IDXGIDevice3::Trim()
+                                // to minimized state; visible unfocused windows (e.g. second-monitor
+                                // Lyrics) only run zero-stall lightweight cache shrink!
+                                if IsIconic(hwnd).as_bool() {
+                                    if ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim()
+                                    {
+                                        ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
+                                    }
+                                } else if ctx.ui.is_aggressive_memory_trim_enabled() {
+                                    ctx.ui.run_lightweight_memory_trim(&mut ctx.renderer);
+                                }
+                            }
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_DPICHANGED => {
+                if IsZoomed(hwnd).as_bool() {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            mi.rcWork.left,
+                            mi.rcWork.top,
+                            mi.rcWork.right - mi.rcWork.left,
+                            mi.rcWork.bottom - mi.rcWork.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                } else {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_mon_refresh = true;
+                            refresh_window_monitor_metrics(hwnd, ctx, true);
+                            let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            ctx.ui.lyrics_view.on_viewport_changed();
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                if !IsIconic(hwnd).as_bool() {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                if ctx.in_sizemove {
+                                    let dt = ctx
+                                        .last_modal_render
+                                        .elapsed()
+                                        .as_secs_f32()
+                                        .clamp(0.001, 0.033);
+                                    ctx.last_modal_render = Instant::now();
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
+                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    }
+                                    ctx.dirty = false;
+                                } else {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                }
+                LRESULT(0)
+            }
+
+            WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                let px = (lparam.0 as i16) as f32;
+                let py = ((lparam.0 >> 16) as i16) as f32;
+                let scale = dpi_scale_for_hwnd(hwnd);
+                let lx = px / scale;
+                let ly = py / scale;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if (ctx.ui.mouse_pos.0 - lx).abs() > 0.5
+                                || (ctx.ui.mouse_pos.1 - ly).abs() > 0.5
+                            {
+                                if ctx.ui.on_mouse_move(lx, ly) {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_LBUTTONDOWN => {
+                let _ = SetCapture(hwnd);
+                let px = (lparam.0 as i16) as f32;
+                let py = ((lparam.0 >> 16) as i16) as f32;
+                let scale = dpi_scale_for_hwnd(hwnd);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.on_mouse_down(px / scale, py / scale);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                let px = (lparam.0 as i16) as f32;
+                let py = ((lparam.0 >> 16) as i16) as f32;
+                let scale = dpi_scale_for_hwnd(hwnd);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.on_mouse_up(px / scale, py / scale);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_XBUTTONUP => {
+                if crate::is_xbutton1_wparam(wparam.0) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.trigger_back_navigation() {
+                                    ctx.ui.note_user_interaction();
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.on_wheel(delta);
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_IME_STARTCOMPOSITION => {
+                let scale = dpi_scale_for_hwnd(hwnd);
+                let mut ime_pt = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            let sr = ctx.ui.search_box_rect;
+                            let cx = if ctx.ui.search_caret_screen_x > sr.x + 12.0 {
+                                ctx.ui.search_caret_screen_x.min(sr.right() - 12.0)
+                            } else {
+                                sr.x + 36.0
+                            };
+                            ime_pt = Some((cx, sr.bottom() + 2.0));
+                        }
+                    }
+                });
+                if let Some((ix, iy)) = ime_pt {
+                    let himc = ImmGetContext(hwnd);
+                    if !himc.is_invalid() {
+                        let cf = COMPOSITIONFORM {
+                            dwStyle: CFS_POINT,
+                            ptCurrentPos: windows::Win32::Foundation::POINT {
+                                x: (ix * scale) as i32,
+                                y: (iy * scale) as i32,
+                            },
+                            rcArea: RECT::default(),
+                        };
+                        let _ = ImmSetCompositionWindow(himc, &cf);
+                        let _ = ImmReleaseContext(hwnd, himc);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let alt_down = (lparam.0 & (1 << 29)) != 0;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if crate::is_alt_left_back_shortcut(vk, alt_down, ctrl, shift) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if ctx.ui.trigger_back_navigation() {
+                                    ctx.ui.note_user_interaction();
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    || (lparam.0 & (1 << 29)) != 0;
+                let mut handled = false;
+                let mut suppress_default = false;
+                let mut clip_to_write: Option<String> = None;
+
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if vk == VK_ESCAPE.0 {
+                                if ctx.ui.close_prompt_open {
+                                    ctx.ui.execute_action(UiAction::ClosePromptCancel);
+                                    handled = true;
+                                } else if ctx.ui.artist_picker_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseArtistPicker);
+                                    handled = true;
+                                } else if ctx.ui.context_menu.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseContextMenu);
+                                    handled = true;
+                                } else if ctx.ui.show_output_device_popover {
+                                    ctx.ui.execute_action(UiAction::CloseOutputDevicePopover);
+                                    handled = true;
+                                } else if ctx.ui.whats_new_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::DismissWhatsNewModal);
+                                    handled = true;
+                                } else if ctx.ui.licenses_modal_open {
+                                    ctx.ui.execute_action(UiAction::CloseLicensesModal);
+                                    handled = true;
+                                } else if ctx.ui.update_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::CloseUpdateModal);
+                                    handled = true;
+                                } else if ctx.ui.transfer_modal.is_some() {
+                                    ctx.ui.execute_action(UiAction::ClosePlaylistTransferModal);
+                                    handled = true;
+                                } else if ctx.ui.listen_together.modal_open {
+                                    ctx.ui.execute_action(UiAction::CloseListenTogetherModal);
+                                    handled = true;
+                                } else if ctx.ui.show_lyrics_overlay {
+                                    ctx.ui.show_lyrics_overlay = false;
+                                    ctx.ui.update_viz_subscription();
+                                    handled = true;
+                                } else if ctx.ui.show_queue_popover || ctx.ui.show_more_popover {
+                                    ctx.ui.show_queue_popover = false;
+                                    ctx.ui.show_more_popover = false;
+                                    handled = true;
+                                } else if ctx.ui.search_focused {
+                                    ctx.ui.search_focused = false;
+                                    ctx.ui.search_sel_anchor = None;
+                                    handled = true;
+                                } else if ctx.ui.has_nas_editor_focus() {
+                                    ctx.ui.blur_nas_editor();
+                                    handled = true;
+                                } else if ctx.ui.minimal_mode
+                                    && ctx.ui.minimal_nav_stack.len() > 1
+                                {
+                                    ctx.ui.execute_action(UiAction::MinimalNavigateBack);
+                                    handled = true;
+                                } else if ctx.ui.route == PageRoute::LibAlbums
+                                    && ctx.ui.albums_cover_flow
+                                {
+                                    ctx.ui.albums_cover_flow = false;
+                                    handled = true;
+                                }
+                            } else if crate::is_alt_left_back_shortcut(vk, alt, ctrl, shift) {
+                                suppress_default = true;
+                                if ctx.ui.trigger_back_navigation() {
+                                    handled = true;
+                                }
+                            } else if ctrl && vk == b'M' as u16 {
+                                ctx.ui.execute_action(UiAction::ToggleMinimalMode);
+                                handled = true;
+                            } else if !ctx.ui.search_focused
+                                && !ctx.ui.show_lyrics_overlay
+                                && ctx.ui.route == PageRoute::LibAlbums
+                                && ctx.ui.albums_cover_flow
+                                && (vk == 0x25 || vk == 0x27 || vk == 0x0D)
+                            {
+                                // Left (0x25), Right (0x27), Enter (0x0D) navigation in Cover Flow Easter Egg!
+                                handled = ctx.ui.on_cover_flow_key(vk);
+                            } else if ctrl && vk == b'F' as u16 {
+                                ctx.ui.execute_action(UiAction::FocusSearch);
+                                if !ctx.ui.search_query.is_empty() {
+                                    ctx.ui.search_select_all();
+                                }
+                                handled = true;
+                            } else if ctrl && vk == VK_OEM_COMMA.0 {
+                                ctx.ui.execute_action(UiAction::Navigate(PageRoute::Settings));
+                                handled = true;
+                            } else if ctrl && vk == b'V' as u16 {
+                                if let Some(txt) = read_clip_quick() {
+                                    if ctx.ui.on_paste_text(&txt) {
+                                        handled = true;
+                                    }
+                                }
+                            } else if ctx.ui.search_focused {
+                                let (k_ok, clip_opt) = ctx.ui.on_search_key_down(vk, ctrl, shift);
+                                if k_ok {
+                                    handled = true;
+                                    clip_to_write = clip_opt;
+                                }
+                            }
+                            if handled {
+                                ctx.ui.note_user_interaction();
+                                ctx.dirty = true;
+                            }
+                        }
+                    }
+                });
+
+                if let Some(txt) = clip_to_write {
+                    write_clip_quick(&txt);
+                }
+
+                if handled || suppress_default {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+
+            WM_CHAR => {
+                let cu = wparam.0 as u16;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                if ctrl && cu != 13 {
+                    return LRESULT(0);
+                }
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if (0xD800..=0xDBFF).contains(&cu) {
+                                ctx.high_surrogate = Some(cu);
+                                return;
+                            }
+                            let decoded_char = if let Some(hi) = ctx.high_surrogate.take() {
+                                char::decode_utf16([hi, cu]).next().and_then(|r| r.ok())
+                            } else {
+                                char::from_u32(cu as u32)
+                            };
+                            if let Some(ch) = decoded_char {
+                                if ctx.ui.on_char_input(ch) {
+                                    ctx.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_APP_AUDIO_WAKE => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.dirty = true;
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_APP_SYNC_MINIMAL_WINDOW => {
+                let mut action: Option<(bool, Option<(i32, i32, i32, i32, bool)>)> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            let enter = ctx.ui.minimal_mode;
+                            if enter {
+                                if ctx.saved_normal_window.is_none() {
+                                    let was_max = IsZoomed(hwnd).as_bool();
+                                    let mut wp = WINDOWPLACEMENT {
+                                        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                                        ..Default::default()
+                                    };
+                                    let rc = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                                        wp.rcNormalPosition
+                                    } else {
+                                        let mut wr = RECT::default();
+                                        let _ = GetWindowRect(hwnd, &mut wr);
+                                        wr
+                                    };
+                                    let rw = (rc.right - rc.left).max(780);
+                                    let rh = (rc.bottom - rc.top).max(540);
+                                    ctx.saved_normal_window =
+                                        Some((rc.left, rc.top, rw, rh, was_max));
+                                }
+                                action = Some((true, None));
+                            } else {
+                                action = Some((false, ctx.saved_normal_window.take()));
+                            }
+                        }
+                    }
+                });
+
+                if let Some((enter, saved)) = action {
+                    let scale = dpi_scale_for_hwnd(hwnd);
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let has_mon = GetMonitorInfoW(hmon, &mut mi).as_bool();
+                    if enter {
+                        if IsZoomed(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let mut cur_rc = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut cur_rc);
+                        let sq = (crate::theme::Theme::MINIMAL_MODE_SIZE * scale).round() as i32;
+                        let (nx, ny) = if has_mon {
+                            let max_x = (mi.rcWork.right - sq).max(mi.rcWork.left);
+                            let max_y = (mi.rcWork.bottom - sq).max(mi.rcWork.top);
+                            (
+                                cur_rc.left.clamp(mi.rcWork.left, max_x),
+                                cur_rc.top.clamp(mi.rcWork.top, max_y),
+                            )
+                        } else {
+                            (cur_rc.left, cur_rc.top)
+                        };
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            nx,
+                            ny,
+                            sq,
+                            sq,
+                            SWP_NOZORDER | SWP_FRAMECHANGED,
+                        );
+                    } else {
+                        let (rx, ry, rw, rh, was_max) = saved.unwrap_or_else(|| {
+                            let dw = (1240.0 * scale).round() as i32;
+                            let dh = (800.0 * scale).round() as i32;
+                            if has_mon {
+                                let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left - dw) / 2).max(20);
+                                let y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top - dh) / 2).max(20);
+                                (x, y, dw, dh, false)
+                            } else {
+                                (80, 60, dw, dh, false)
+                            }
+                        });
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            SWP_NOZORDER | SWP_FRAMECHANGED,
+                        );
+                        if was_max {
+                            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                        }
+                    }
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+
+            windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+                use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+                let hdrop = HDROP(wparam.0 as *mut c_void);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut audio_paths: Vec<std::path::PathBuf> = Vec::new();
+                let mut first_lyrics_path: Option<std::path::PathBuf> = None;
+                let mut path_buf = [0u16; 520];
+                for i in 0..count.min(256) {
+                    let len = DragQueryFileW(hdrop, i, Some(&mut path_buf));
+                    if len > 0 {
+                        let path_str = String::from_utf16_lossy(&path_buf[..len as usize]);
+                        let path = std::path::PathBuf::from(path_str);
+                        let is_local_extra_audio = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "aac" | "mp4" | "ogg" | "opus" | "wma" | "m4b"
+                                )
+                            });
+                        if crate::am_import::is_supported_local_audio_path(&path)
+                            || is_local_extra_audio
+                        {
+                            audio_paths.push(path);
+                        } else if first_lyrics_path.is_none() {
+                            first_lyrics_path = Some(path);
+                        }
+                    }
+                }
+                if !audio_paths.is_empty() || first_lyrics_path.is_some() {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if !audio_paths.is_empty() {
+                                    ctx.ui.handle_dropped_audio_files(audio_paths);
+                                    ctx.dirty = true;
+                                } else if let Some(ref lyr_p) = first_lyrics_path {
+                                    if ctx.ui.import_lyrics_from_path(lyr_p) {
+                                        ctx.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                DragFinish(hdrop);
+                LRESULT(0)
+            }
+
+            WM_TRAYICON => {
+                let event = (lparam.0 as u32) & 0xFFFF;
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
+                        restore_and_focus_window(hwnd);
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        show_tray_context_menu(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_HIDE_WINDOW => {
+                hide_window_to_tray(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_RESTORE_WINDOW => {
+                crate::logger::info("tray", "Restoring main window via WM_APP_TRAY_RESTORE_WINDOW");
+                restore_and_focus_window(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_FORCE_EXIT => {
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.force_exit = true;
+                        }
+                    }
+                });
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_UPDATE_TOOLTIP => {
+                let mut tip_update: Option<String> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.tray_added {
+                                let next_tip = crate::format_tray_tooltip(&ctx.ui.smtc.title);
+                                if next_tip != ctx.last_tray_tooltip {
+                                    ctx.last_tray_tooltip = next_tip.clone();
+                                    tip_update = Some(next_tip);
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some(tip) = tip_update {
+                    if !update_tray_tooltip(hwnd, &tip) {
+                        crate::logger::warn("tray", "NIM_MODIFY tooltip failed; marking tray_added=false");
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.tray_added = false;
+                                }
+                            }
+                        });
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_CLOSE => {
+                let mut decision: Option<CloseWindowAction> = None;
+                let mut already_forced = false;
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if ctx.force_exit {
+                                already_forced = true;
+                            } else {
+                                let d = ctx.ui.request_close_window_from_wm_close();
+                                if d == CloseWindowAction::Exit {
+                                    ctx.force_exit = true;
+                                } else if d == CloseWindowAction::Ask {
+                                    ctx.dirty = true;
+                                }
+                                decision = Some(d);
+                            }
+                        }
+                    }
+                });
+                if already_forced {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                match decision {
+                    Some(CloseWindowAction::Ask) => {
+                        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                            restore_and_focus_window(hwnd);
+                        } else {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    Some(CloseWindowAction::MinimizeToTray) => {
+                        hide_window_to_tray(hwnd);
+                    }
+                    Some(CloseWindowAction::Exit) | None => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_DESTROY => {
+                crate::logger::info("window", "WM_DESTROY received, shutting down");
+                watchdog::stop_ui_watchdog();
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                remove_tray_icon(hwnd);
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.tray_added = false;
+                            ctx.ui.abort_background_tasks_on_exit();
+                            ctx.ui.flush_pending_disk_writes_sync();
+                        }
+                    }
+                });
+                crate::smtc::shutdown_publisher();
+                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                let _ = std::thread::Builder::new()
+                    .name("am-shutdown-cleanup".to_string())
+                    .spawn(move || {
+                        if let Err(fault) = crate::native_player::stop_and_clear_timed(
+                            Duration::from_millis(400),
+                        ) {
+                            crate::logger::warn(
+                                "exit",
+                                &format!("native_player shutdown timed out: {fault}"),
+                            );
+                        }
+                        crate::web_am_player::shutdown();
+                        crate::spotify_player::shutdown();
+                        let _ = done_tx.send(());
+                    });
+                if done_rx.recv_timeout(Duration::from_millis(1500)).is_err() {
+                    crate::logger::warn(
+                        "exit",
+                        "Backend shutdown exceeded 1.5s budget; proceeding with PostQuitMessage",
+                    );
+                }
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+
+            _ => {
+                let mut readd_info: Option<(HICON, String)> = None;
+                WIN_CTX.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(ctx) = borrow.as_ref() {
+                            if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+                                readd_info = Some((ctx.tray_icon, ctx.last_tray_tooltip.clone()));
+                            }
+                        }
+                    }
+                });
+                if let Some((hicon, tip)) = readd_info {
+                    crate::logger::info("tray", "TaskbarCreated received; verifying/re-adding tray icon");
+                    let ok = refresh_tray_icon(hwnd, hicon, &tip)
+                        || add_tray_icon(hwnd, hicon, &tip);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.tray_added = ok;
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+    }
+
+    fn read_clip_quick() -> Option<String> {
+        unsafe {
+            use windows::Win32::System::DataExchange::{
+                CloseClipboard, GetClipboardData, OpenClipboard,
+            };
+            use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+            use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+            let mut opened = false;
+            for _ in 0..6 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !opened {
+                return None;
+            }
+            let mut out = None;
+            if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+                let ptr = GlobalLock(hg) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 65_536 {
+                        len += 1;
+                    }
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                    let _ = GlobalUnlock(hg);
+                }
+            } else if let Ok(h) = GetClipboardData(1 /* CF_TEXT */) {
+                let hg = windows::Win32::Foundation::HGLOBAL(h.0);
+                let ptr = GlobalLock(hg) as *const u8;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 && len < 65_536 {
+                        len += 1;
+                    }
+                    out = Some(String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned());
+                    let _ = GlobalUnlock(hg);
+                }
+            }
+            let _ = CloseClipboard();
+            out
+        }
+    }
+
+    fn write_clip_quick(text: &str) {
+        unsafe {
+            use windows::Win32::Foundation::GlobalFree;
+            use windows::Win32::System::DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            };
+            use windows::Win32::System::Memory::{
+                GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            };
+            use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            wide.push(0);
+            let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+            let mut opened = false;
+            for _ in 0..6 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !opened {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                let ptr = GlobalLock(hmem) as *mut u16;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_err() {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    pub fn run_native_app() {
+        crate::logger::init();
+        if !am_agent::ensure_single_ui_instance_or_focus() {
+            crate::logger::info("boot", "Another Auralis instance is active; focused existing window");
+            return;
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // Must run immediately after the first CoInitializeEx in the process and BEFORE any
+            // CoCreateInstance (WICImagingFactory, MMDeviceEnumerator, PolicyConfig, SMTC) so
+            // CoInitializeSecurity succeeds with S_OK instead of RPC_E_TOO_LATE (0x80010119).
+            let _ = am_agent::init_process_com_security();
+            binaural_dsp::restore_stale_routing_on_startup();
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let class_name = w!("AuralisNativeWindowClass");
+
+            let large_icon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16))
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok().filter(|h| !h.is_invalid()))
+                .unwrap_or_default();
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let tray_icon = LoadImageW(
+                Some(hinstance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                sm_cx,
+                sm_cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .filter(|h| !h.is_invalid())
+            .unwrap_or(large_icon);
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance.into(),
+                hIcon: large_icon,
+                hIconSm: tray_icon,
+                hCursor: cursor,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let sys_dpi = GetDpiForSystem();
+            let sys_scale = if sys_dpi > 0 {
+                (sys_dpi as f32 / 96.0).max(1.0)
+            } else {
+                1.0
+            };
+            let screen_dip_w = (screen_w as f32) / sys_scale;
+            let screen_dip_h = (screen_h as f32) / sys_scale;
+            let target_dip_w = (screen_dip_w * 0.82)
+                .clamp(980.0, 1380.0)
+                .min((screen_dip_w - 28.0).max(800.0));
+            let target_dip_h = (screen_dip_h * 0.84)
+                .clamp(650.0, 900.0)
+                .min((screen_dip_h - 48.0).max(560.0));
+            let init_w = ((target_dip_w * sys_scale).round() as i32).min((screen_w - 24).max(640));
+            let init_h = ((target_dip_h * sys_scale).round() as i32).min((screen_h - 40).max(480));
+            let pos_x = ((screen_w - init_w) / 2).max(12);
+            let pos_y = ((screen_h - init_h) / 2).max(12);
+
+            let hwnd = match CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("Auralis"),
+                WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                pos_x,
+                pos_y,
+                init_w,
+                init_h,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _modal = watchdog::enter_modal_pause();
+                    am_agent::show_fatal_error_dialog(&format!("创建窗口失败: {e}"));
+                    return;
+                }
+            };
+
+            if hwnd.0 as isize != 0 {
+                watchdog::start_ui_watchdog(hwnd.0 as isize, crate::sync_guard::current_tid());
+            }
+
+            // Disable OS window rounding & OS rectangular border so DirectComposition renders our
+            // exact adjustable rounded-rectangle Liquid Glass window border (0..28 px)!
+            let dark_on: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_on as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let corner_pref = DWMWCP_DONOTROUND.0 as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_none: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w_px = (rc.right - rc.left).max(64) as u32;
+            let h_px = (rc.bottom - rc.top).max(64) as u32;
+            let scale = dpi_scale_for_hwnd(hwnd);
+
+            let renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
+                Ok(r) => r,
+                Err(e) => {
+                    watchdog::stop_ui_watchdog();
+                    let _modal = watchdog::enter_modal_pause();
+                    am_agent::show_fatal_error_dialog(&format!("初始化 Direct2D 渲染器失败: {e}"));
+                    return;
+                }
+            };
+
+            // Safety fallback: if DirectComposition wasn't available and we fell back to CreateSwapChainForHwnd,
+            // strip WS_EX_NOREDIRECTIONBITMAP so the HWND flip swapchain renders visibly!
+            if !renderer.premultiplied_swapchain {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    ex & !(WS_EX_NOREDIRECTIONBITMAP.0 as isize),
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+
+            let hwnd_usize = hwnd.0 as usize;
+            audio_viz::register_wake_hwnd(hwnd_usize);
+            let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
+            let mut ui = AppUi::new(hwnd_usize);
+            ui.attach_dxgi_device_manager(
+                renderer.mf_dxgi_device_manager(),
+                renderer.d3d_device(),
+            );
+            crate::logger::info(
+                "boot",
+                &format!(
+                    "Window ready ({}x{} @ {:.2}x DPI, smtc_pub={}, backend={:?})",
+                    w_px, h_px, scale, smtc_ok, ui.settings.playback_backend
+                ),
+            );
+            let mut init_mon_hz = 60u32;
+            let mut init_mon_phys = (1920u32, 1080u32);
+            let mut init_hmon = 0isize;
+            let mut init_mon_poll = Instant::now();
+            query_window_monitor_hz(
+                hwnd,
+                &mut init_hmon,
+                &mut init_mon_poll,
+                &mut init_mon_hz,
+                &mut init_mon_phys,
+                true,
+            );
+            ui.current_monitor_hz = init_mon_hz;
+            ui.current_monitor_phys_size = init_mon_phys;
+            ui.is_window_focused = GetForegroundWindow() == hwnd;
+            ui.is_window_minimized = IsIconic(hwnd).as_bool();
+            ui.start_startup_tasks();
+
+            let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let init_tray_tip = crate::format_tray_tooltip("");
+            let tray_added = add_tray_icon(hwnd, tray_icon, &init_tray_tip);
+
+            WIN_CTX.with(|cell| {
+                *cell.borrow_mut() = Some(WindowContext {
+                    renderer,
+                    ui,
+                    dirty: true,
+                    in_sizemove: false,
+                    last_modal_render: Instant::now(),
+                    high_surrogate: None,
+                    cached_hmon: init_hmon,
+                    last_mon_poll: init_mon_poll,
+                    monitor_hz: init_mon_hz,
+                    monitor_phys_size: init_mon_phys,
+                    force_mon_refresh: false,
+                    saved_normal_window: None,
+                    force_exit: false,
+                    tray_added,
+                    tray_icon,
+                    taskbar_created_msg,
+                    last_tray_tooltip: init_tray_tip,
+                    tray_hint_shown: false,
+                });
+            });
+
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+
+            // High-resolution kernel timer for sub-millisecond frame pacing (30..360 Hz & adaptive sub-multiples)
+            let hr_timer: Option<HANDLE> = CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok();
+
+            let mut last_frame = Instant::now();
+            let mut next_sw_deadline: Option<Instant> = None;
+            let mut eco_qos_guard = crate::EcoQosGuard::new();
+            let mut msg = MSG::default();
+            let mut running = true;
+
+            while running {
+                let is_minimized = IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool();
+                let mut animating = false;
+
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            if !is_minimized {
+                                let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                            }
+                            let force_mon = ctx.force_mon_refresh;
+                            ctx.force_mon_refresh = false;
+                            refresh_window_monitor_metrics(hwnd, ctx, force_mon);
+                            ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
+                            if is_minimized {
+                                let was_min = ctx.ui.is_window_minimized;
+                                ctx.ui.pause_motion_art_for_minimize();
+                                if !was_min
+                                    && (ctx.ui.is_aggressive_memory_trim_enabled()
+                                        || ctx.ui.has_pending_heavy_mem_trim())
+                                {
+                                    ctx.ui.run_heavy_memory_trim_on_minimize(&mut ctx.renderer);
+                                }
+                            } else if ctx.ui.is_window_minimized {
+                                ctx.ui.resume_from_minimize();
+                            }
+                            let drained = {
+                                let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                ctx.ui.drain_messages(&mut ctx.renderer)
+                            };
+                            if drained {
+                                ctx.dirty = true;
+                            }
+                            animating = !is_minimized && ctx.ui.needs_continuous_animation();
+                        }
+                    } else {
+                        crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in main loop tick");
+                    }
+                });
+
+                // Only transition EcoQoS / timer-resolution guard on visible-animating <-> idle/minimized changes!
+                eco_qos_guard.apply(is_minimized, animating);
+
+                if animating {
+                    let frame_start = Instant::now();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                            running = false;
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        {
+                            let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if !running {
+                        break;
+                    }
+
+                    let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
+                    last_frame = Instant::now();
+
+                    let mut pacing = (1u32, 60u32, None::<u64>);
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if !IsIconic(hwnd).as_bool() {
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                }
+                                ctx.ui.current_monitor_hz = ctx.monitor_hz;
+                                ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
+                                ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                    let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                }
+                                {
+                                    let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
+                                }
+                                ctx.dirty = false;
+                                pacing = ctx.ui.effective_frame_pacing();
+                            }
+                        } else {
+                            crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in animating render");
+                        }
+                    });
+
+                    // Single-source pacing:
+                    // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank; only guard occluded early return.
+                    // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY by the
+                    //   monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with zero beat-frequency jitter!
+                    let (sync_interval, resolved_hz, sw_target_ns) = pacing;
+                    let wait_ns = if sync_interval > 0 {
+                        next_sw_deadline = None;
+                        let elapsed_ns = frame_start.elapsed().as_nanos() as u64;
+                        let min_ns = 1_000_000_000u64 / (resolved_hz.max(30) as u64);
+                        if elapsed_ns + 1_800_000 < min_ns {
+                            min_ns.saturating_sub(elapsed_ns)
+                        } else {
+                            0
+                        }
+                    } else if let Some(target_ns) = sw_target_ns {
+                        crate::compute_monotonic_sw_wait_ns(
+                            Instant::now(),
+                            frame_start,
+                            target_ns,
+                            &mut next_sw_deadline,
+                        )
+                    } else {
+                        next_sw_deadline = None;
+                        0
+                    };
+
+                    if wait_ns >= 250_000 {
+                        if let Some(th) = hr_timer {
+                            let due_100ns = -((wait_ns / 100) as i64);
+                            if SetWaitableTimer(th, &due_100ns, 0, None, None, false).is_ok() {
+                                if resolved_hz <= 35 {
+                                    // Wake immediately (<0.1ms) on mouse/wheel/key input or WM_APP_AUDIO_WAKE (new motion frame)!
+                                    let handles = [th];
+                                    let wait_ms = ((wait_ns / 1_000_000) as u32)
+                                        .saturating_add(12)
+                                        .clamp(40, 500);
+                                    let _ = MsgWaitForMultipleObjectsEx(
+                                        Some(&handles),
+                                        wait_ms,
+                                        QS_INPUT | QS_POSTMESSAGE,
+                                        MWMO_INPUTAVAILABLE,
+                                    );
+                                } else {
+                                    let wait_ms = ((wait_ns / 1_000_000) as u32)
+                                        .saturating_add(16)
+                                        .clamp(20, 200);
+                                    let _ = WaitForSingleObject(th, wait_ms);
+                                }
+                            }
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_nanos(wait_ns));
+                        }
+                    }
+                } else {
+                    next_sw_deadline = None;
+                    // === IDLE / SILENT STATE: Monitor-paced non-blocking present if dirty (prevents 300-1000Hz
+                    //     paused mouse-move Present(0, 0) GPU storms!), then block in kernel `GetMessageW` (0.00% CPU/GPU!) ===
+                    let (should_draw, idle_mon_hz) = if is_minimized {
+                        (false, 60u32)
+                    } else {
+                        WIN_CTX.with(|cell| {
+                            cell.try_borrow()
+                                .ok()
+                                .and_then(|b| {
+                                    b.as_ref().map(|c| (c.dirty, c.monitor_hz.clamp(30, 240)))
+                                })
+                                .unwrap_or((false, 60))
+                        })
+                    };
+
+                    if should_draw {
+                        let min_idle_ns = 1_000_000_000u64 / (idle_mon_hz as u64);
+                        let elapsed_ns = last_frame.elapsed().as_nanos() as u64;
+                        if elapsed_ns < min_idle_ns {
+                            let wait_ns = min_idle_ns - elapsed_ns;
+                            if let Some(th) = hr_timer {
+                                let due_100ns = -((wait_ns / 100).max(1) as i64);
+                                if SetWaitableTimer(th, &due_100ns, 0, None, None, false).is_ok() {
+                                    let _ = WaitForSingleObject(th, 25);
+                                }
+                            }
+                            // Drain any extra mouse/input messages that coalesced during the brief pacing wait
+                            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                                    running = false;
+                                    break;
+                                }
+                                let _ = TranslateMessage(&msg);
+                                {
+                                    let _busy =
+                                        watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                                    DispatchMessageW(&msg);
+                                }
+                            }
+                            if !running {
+                                break;
+                            }
+                        }
+                        let dt = last_frame.elapsed().as_secs_f32().clamp(0.004, 0.05);
+                        last_frame = Instant::now();
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    let _ = sync_window_geometry_if_needed(hwnd, ctx);
+                                    ctx.ui.current_monitor_hz = ctx.monitor_hz;
+                                    ctx.ui.current_monitor_phys_size = ctx.monitor_phys_size;
+                                    ctx.ui.is_window_focused = GetForegroundWindow() == hwnd;
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
+                                        let _ = ctx.ui.drain_messages(&mut ctx.renderer);
+                                    }
+                                    {
+                                        let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+                                    }
+                                    ctx.dirty = false;
+                                }
+                            } else {
+                                crate::logger::warn("ui", "Skipped re-entrant WIN_CTX borrow in idle draw");
+                            }
+                        });
+                        // Re-check if that state change started an animation before sleeping!
+                        let started_anim = WIN_CTX.with(|cell| {
+                            cell.try_borrow()
+                                .ok()
+                                .and_then(|b| b.as_ref().map(|c| c.ui.needs_continuous_animation()))
+                                .unwrap_or(false)
+                        });
+                        if started_anim && !is_minimized {
+                            continue;
+                        }
+                    }
+
+                    let mut marquee_wake_ms: Option<u32> = None;
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if is_minimized {
+                                    ctx.ui.pause_motion_art_for_minimize();
+                                    ctx.ui.lyrics_view.release_gpu_caches(&mut ctx.renderer);
+                                    ctx.renderer.release_row_fx_surfaces();
+                                    ctx.renderer.trim_gpu_staging_if_dirty();
+                                } else {
+                                    marquee_wake_ms = ctx.ui.marquee_next_wake_ms();
+                                }
+                            }
+                        }
+                    });
+                    if let Some(ms) = marquee_wake_ms {
+                        let _ = SetTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID, ms, None);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), MARQUEE_WAKE_TIMER_ID);
+                    }
+
+                    // Restore OS default power throttling before blocking in GetMessageW!
+                    eco_qos_guard.apply(is_minimized, false);
+                    // Kernel-blocking wait: zero CPU, zero GPU until next OS input or async wakeup message!
+                    let ret = GetMessageW(&mut msg, None, 0, 0);
+                    if ret.0 <= 0 {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    {
+                        let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                        DispatchMessageW(&msg);
+                    }
+
+                    // Drain any coalesced messages in the queue before rendering
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                            running = false;
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        {
+                            let _busy = watchdog::begin_ui_busy(UiStage::WndProc, msg.message);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    last_frame = Instant::now() - std::time::Duration::from_millis(16);
+                }
+            }
+
+            watchdog::stop_ui_watchdog();
+            eco_qos_guard.apply(true, false);
+            if let Some(th) = hr_timer {
+                let _ = windows::Win32::Foundation::CloseHandle(th);
+            }
+
+            // Drop UI & Direct2D resources cleanly before disconnecting audio/COM sessions
+            crate::logger::info("exit", "Main loop exited; releasing UI and audio resources");
+            WIN_CTX.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                    *borrow = None;
+                }
+            });
+            audio_viz::set_viz_subscribed(false);
+            binaural_dsp::shutdown_binaural_cleanly();
+            let _ = am_agent::disconnect_agent();
+            crate::logger::info("exit", "Auralis clean shutdown complete");
+        }
+    }
+}
+
+pub fn run() {
+    #[cfg(target_os = "windows")]
+    win_app::run_native_app();
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::{
+        encode_tray_info_body_utf16, encode_tray_info_title_utf16, encode_tray_tip_utf16,
+        format_tray_tooltip,
+    };
+
+    #[test]
+    fn tray_tooltip_formatting_and_utf16_truncation_safety() {
+        assert_eq!(format_tray_tooltip(""), "Auralis");
+        assert_eq!(format_tray_tooltip("   "), "Auralis");
+        assert_eq!(format_tray_tooltip("晴天"), "Auralis - 晴天");
+
+        // 126 ASCII chars + 1 supplementary emoji (2 UTF-16 units) must stop at 126, never splitting the surrogate!
+        let boundary = format!("{}🎵", "a".repeat(126));
+        let encoded = encode_tray_tip_utf16(&boundary);
+        let nul_pos = encoded.iter().position(|&u| u == 0).expect("NUL terminator");
+        assert_eq!(nul_pos, 126);
+        assert_eq!(
+            String::from_utf16(&encoded[..nul_pos]).expect("valid UTF-16"),
+            "a".repeat(126)
+        );
+
+        // Long CJK title truncates cleanly at 127 UTF-16 code units + NUL
+        let long_cjk = format_tray_tooltip(&"星".repeat(200));
+        let encoded_cjk = encode_tray_tip_utf16(&long_cjk);
+        let nul_cjk = encoded_cjk.iter().position(|&u| u == 0).expect("NUL terminator");
+        assert_eq!(nul_cjk, 127);
+        assert!(String::from_utf16(&encoded_cjk[..nul_cjk]).is_ok());
+    }
+
+    #[test]
+    fn tray_balloon_utf16_encoding_and_surrogate_truncation_safety() {
+        let title = "Auralis 已最小化到系统托盘";
+        let body = "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口";
+
+        let enc_title = encode_tray_info_title_utf16(title);
+        let title_nul = enc_title
+            .iter()
+            .position(|&u| u == 0)
+            .expect("title NUL terminator");
+        assert_eq!(
+            String::from_utf16(&enc_title[..title_nul]).expect("valid UTF-16 title"),
+            title
+        );
+
+        let enc_body = encode_tray_info_body_utf16(body);
+        let body_nul = enc_body
+            .iter()
+            .position(|&u| u == 0)
+            .expect("body NUL terminator");
+        assert_eq!(
+            String::from_utf16(&enc_body[..body_nul]).expect("valid UTF-16 body"),
+            body
+        );
+
+        // Surrogate-pair boundary for szInfoTitle ([u16; 64] -> max 63 units): 62 ASCII + 2-unit emoji stops at 62
+        let title_boundary = format!("{}🎵", "x".repeat(62));
+        let enc_tb = encode_tray_info_title_utf16(&title_boundary);
+        let tb_nul = enc_tb.iter().position(|&u| u == 0).expect("NUL");
+        assert_eq!(tb_nul, 62);
+        assert_eq!(
+            String::from_utf16(&enc_tb[..tb_nul]).expect("valid UTF-16"),
+            "x".repeat(62)
+        );
+
+        // Surrogate-pair boundary for szInfo ([u16; 256] -> max 255 units): 254 ASCII + 2-unit emoji stops at 254
+        let body_boundary = format!("{}🎵", "y".repeat(254));
+        let enc_bb = encode_tray_info_body_utf16(&body_boundary);
+        let bb_nul = enc_bb.iter().position(|&u| u == 0).expect("NUL");
+        assert_eq!(bb_nul, 254);
+        assert_eq!(
+            String::from_utf16(&enc_bb[..bb_nul]).expect("valid UTF-16"),
+            "y".repeat(254)
+        );
+
+        // Oversized CJK strings truncate cleanly at 63 and 255 with NUL termination
+        let long_title = encode_tray_info_title_utf16(&"托".repeat(100));
+        assert_eq!(long_title.iter().position(|&u| u == 0), Some(63));
+        assert!(String::from_utf16(&long_title[..63]).is_ok());
+
+        let long_body = encode_tray_info_body_utf16(&"盘".repeat(400));
+        assert_eq!(long_body.iter().position(|&u| u == 0), Some(255));
+        assert!(String::from_utf16(&long_body[..255]).is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wm_app_tray_restore_window_is_unique_among_all_wm_app_messages() {
+        use crate::app_ui::{
+            WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW,
+            WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_UPDATE_TOOLTIP,
+        };
+        use crate::audio_viz::WM_APP_AUDIO_WAKE;
+        use std::collections::HashSet;
+
+        const WM_TRAYICON_VAL: u32 = 0x8000 + 42;
+        let ids = [
+            WM_APP_SYNC_MINIMAL_WINDOW,
+            WM_APP_TRAY_HIDE_WINDOW,
+            WM_APP_TRAY_FORCE_EXIT,
+            WM_APP_TRAY_UPDATE_TOOLTIP,
+            WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_AUDIO_WAKE,
+            WM_TRAYICON_VAL,
+        ];
+        let unique: HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "duplicate WM_APP_* message IDs detected");
+        for id in ids {
+            assert!(
+                (0x8000..0xC000).contains(&id),
+                "message ID 0x{id:04X} outside WM_APP range"
+            );
+        }
+        assert_eq!(WM_APP_TRAY_RESTORE_WINDOW, 0x801F);
+    }
+
+    #[test]
+    fn physical_size_from_monitor_rect_handles_standard_multi_monitor_and_fallbacks() {
+        use crate::physical_size_from_monitor_rect;
+
+        // Standard primary monitors (1080p, 2K/1440p, 4K, Ultrawide)
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 1920, 1080), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 2560, 1440), (2560, 1440));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 3840, 2160), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 3440, 1440), (3440, 1440));
+
+        // Secondary monitors at negative or positive virtual-desktop offsets
+        assert_eq!(physical_size_from_monitor_rect(-3840, 0, 0, 2160), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(1920, -360, 5760, 1800), (3840, 2160));
+        assert_eq!(physical_size_from_monitor_rect(-1440, -2560, 0, 0), (1440, 2560));
+
+        // Degenerate / empty / inverted rectangles fall back safely to (1920, 1080)
+        assert_eq!(physical_size_from_monitor_rect(0, 0, 0, 0), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(100, 100, 100, 1080), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(100, 100, 1920, 100), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(500, 100, 100, 500), (1920, 1080));
+        assert_eq!(physical_size_from_monitor_rect(0, 500, 1920, 100), (1920, 1080));
+    }
+
+    #[test]
+    fn xbutton1_wparam_matches_only_side_back_button() {
+        use crate::is_xbutton1_wparam;
+
+        // XBUTTON1 (HIWORD == 1), with or without low-word modifier flags (MK_SHIFT, MK_CONTROL, etc.)
+        assert!(is_xbutton1_wparam(1usize << 16));
+        assert!(is_xbutton1_wparam((1usize << 16) | 0x002C));
+        assert!(is_xbutton1_wparam((1usize << 16) | 0xFFFF));
+
+        // XBUTTON2 (HIWORD == 2) and other values must NOT match XBUTTON1
+        assert!(!is_xbutton1_wparam(2usize << 16));
+        assert!(!is_xbutton1_wparam((2usize << 16) | 0x0040));
+        assert!(!is_xbutton1_wparam(0));
+        assert!(!is_xbutton1_wparam(1));
+        assert!(!is_xbutton1_wparam(3usize << 16));
+    }
+
+    #[test]
+    fn alt_left_back_shortcut_matches_only_bare_alt_left() {
+        use crate::is_alt_left_back_shortcut;
+
+        const VK_LEFT_CODE: u16 = 0x25;
+        const VK_RIGHT_CODE: u16 = 0x27;
+        const VK_F4_CODE: u16 = 0x73;
+        const VK_SPACE_CODE: u16 = 0x20;
+        const VK_TAB_CODE: u16 = 0x09;
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT.0,
+            VK_LEFT_CODE
+        );
+
+        // Exact match: Alt + Left without Ctrl or Shift
+        assert!(is_alt_left_back_shortcut(VK_LEFT_CODE, true, false, false));
+
+        // Reject missing Alt or extra modifiers
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, false, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, true, false));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, false, true));
+        assert!(!is_alt_left_back_shortcut(VK_LEFT_CODE, true, true, true));
+
+        // Reject other system shortcuts so Alt+F4 / Alt+Space / Alt+Tab / Alt+Right pass to OS
+        assert!(!is_alt_left_back_shortcut(VK_RIGHT_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_F4_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_SPACE_CODE, true, false, false));
+        assert!(!is_alt_left_back_shortcut(VK_TAB_CODE, true, false, false));
+    }
+}

@@ -1,0 +1,6164 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LyricSyllable {
+    pub text: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    /// UTF-16 code unit start index within parent line's `text` (for DirectWrite HitTestTextRange)
+    pub utf16_start: u32,
+    /// UTF-16 code unit length
+    pub utf16_len: u32,
+    /// True if this syllable is a sustained/emphasized vocal note (auto or explicit)
+    pub is_sustained: bool,
+    /// True ONLY when TTML/source explicitly marked emphasis (italic/bold/emphasis)
+    #[serde(default)]
+    pub is_explicit_emphasis: bool,
+}
+
+/// Piecewise syllable timing keyframe within a merged multi-syllable `LyricCharUnit`
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct LyricSubSpan {
+    pub frac_start: f32,
+    pub frac_end: f32,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+/// Three-tier vertical lift / float distance scale for active lyrics.
+/// `Large` (`1.00×`, default) preserves the exact current release maximum lift distance;
+/// `Medium` (`0.70×`) and `Small` (`0.40×`) proportionally tone down all active glyph/word lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LyricsLiftDistance {
+    Small,
+    Medium,
+    #[default]
+    Large,
+}
+
+impl LyricsLiftDistance {
+    pub const fn all() -> [Self; 3] {
+        [Self::Small, Self::Medium, Self::Large]
+    }
+
+    #[inline]
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.40,
+            Self::Medium => 0.70,
+            Self::Large => 1.00,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Small => "轻柔",
+            Self::Medium => "适中",
+            Self::Large => "明显",
+        }
+    }
+}
+
+/// How non-emphasized lyrics (normal words/characters without TTML emphasis or sustained duration)
+/// behave while active: by default they lift gently upward and sweep cleanly without glow or zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NonEmphasisLyricsEffect {
+    #[default]
+    None,
+    GlowOnly,
+    ScaleOnly,
+    Both,
+}
+
+impl NonEmphasisLyricsEffect {
+    #[inline]
+    pub fn glow(self) -> bool {
+        matches!(self, Self::GlowOnly | Self::Both)
+    }
+
+    #[inline]
+    pub fn scale(self) -> bool {
+        matches!(self, Self::ScaleOnly | Self::Both)
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::None => "关闭（默认）",
+            Self::GlowOnly => "仅发光",
+            Self::ScaleOnly => "仅放大",
+            Self::Both => "发光 + 放大",
+        }
+    }
+}
+
+/// Per-character (`字`) or per-word timing & UTF-16 glyph slice subdivided from `LyricSyllable`
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LyricCharUnit {
+    pub ch_str: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub word_dur_sec: f64,
+    pub utf16_start: u32,
+    pub utf16_len: u32,
+    pub is_sustained: bool,
+    #[serde(default)]
+    pub is_explicit_emphasis: bool,
+    #[serde(default)]
+    pub sub_spans: Vec<LyricSubSpan>,
+    /// Enclosing word start timestamp (seconds); populated in both `word_cjk_units` and
+    /// `char_units` so `lyrics_latin_long_word_float` stays decoupled from `lyrics_latin_by_word`.
+    #[serde(default)]
+    pub parent_word_start_sec: f64,
+    /// Enclosing word end timestamp (seconds).
+    #[serde(default)]
+    pub parent_word_end_sec: f64,
+    /// 0-based character index within the enclosing word (`0` for whole-word / single-char units).
+    #[serde(default)]
+    pub word_char_idx: u16,
+    /// Number of non-whitespace characters in the enclosing word.
+    #[serde(default)]
+    pub word_char_count: u16,
+    /// Number of non-CJK alphanumeric characters in the enclosing word (`>= 2` for multi-char Latin words).
+    #[serde(default)]
+    pub word_alnum_count: u16,
+}
+
+pub const SLOW_NON_EMPH_MIN_DUR_SEC: f64 = 0.55;
+pub const SLOW_NON_EMPH_MAX_SPEED_DIP_PER_SEC: f32 = 160.0;
+
+#[inline]
+pub fn should_use_frontier_lift(is_emphasized: bool, dur_sec: f64, unit_width_dip: f32) -> bool {
+    if is_emphasized {
+        return true;
+    }
+    if dur_sec < SLOW_NON_EMPH_MIN_DUR_SEC {
+        return false;
+    }
+    let speed = unit_width_dip.max(1.0) / (dur_sec as f32).max(0.05);
+    speed <= SLOW_NON_EMPH_MAX_SPEED_DIP_PER_SEC
+}
+
+#[inline]
+pub fn eval_frontier_lift_weight(local_u: f32, prog: f32, is_rtl: bool) -> f32 {
+    if prog <= 0.002 {
+        return 0.0;
+    }
+    if prog >= 0.996 {
+        return 1.0;
+    }
+    let u = if is_rtl { 1.0 - local_u } else { local_u }.clamp(0.0, 1.0);
+    let p = prog.clamp(0.0, 1.0);
+    let half_w = 0.22f32;
+    let f = p * 1.24 - 0.12 * (1.0 - p);
+    let x = ((f - u + half_w) / (half_w * 2.0)).clamp(0.0, 1.0);
+    let s = x * x * (3.0 - 2.0 * x);
+    let onset = (p / 0.08).clamp(0.0, 1.0);
+    (s * onset).clamp(0.0, 1.0)
+}
+
+/// Computes continuous zero-tear elastic vertical lift & shear `(center_lift, shear_m12)` for a
+/// single glyph (e.g. a Chinese/CJK character) sweeping through the highlight frontier so the
+/// leading edge lifts smoothly ahead of the trailing edge without ever slicing the glyph strokes.
+#[inline]
+pub fn eval_frontier_wave_shear(lift_y: f32, glyph_w: f32, prog: f32, is_rtl: bool) -> (f32, f32) {
+    if prog <= 0.002 {
+        return (0.0, 0.0);
+    }
+    if prog >= 0.996 {
+        return (lift_y, 0.0);
+    }
+    let w_l = eval_frontier_lift_weight(0.0, prog, is_rtl);
+    let w_r = eval_frontier_lift_weight(1.0, prog, is_rtl);
+    let y_l = lift_y * w_l;
+    let y_r = lift_y * w_r;
+    let center_lift = 0.5 * (y_l + y_r);
+    let shear_m12 = ((y_r - y_l) / glyph_w.max(12.0)).clamp(-0.14, 0.14);
+    (center_lift, shear_m12)
+}
+
+#[inline]
+pub fn eval_frontier_scale_delta(local_u: f32, prog: f32, max_delta: f32, is_rtl: bool) -> f32 {
+    if prog <= 0.002 || prog >= 0.998 || max_delta <= 0.0001 {
+        return 0.0;
+    }
+    let u = if is_rtl { 1.0 - local_u } else { local_u }.clamp(0.0, 1.0);
+    let p = prog.clamp(0.0, 1.0);
+    let dist = u - p;
+    let sigma = 0.26f32;
+    let bump = (-0.5 * (dist / sigma) * (dist / sigma)).exp();
+    let entry_env = (p / 0.08).clamp(0.0, 1.0);
+    let exit_env = ((1.0 - p) / 0.10).clamp(0.0, 1.0);
+    max_delta * bump * entry_env.min(exit_env)
+}
+
+/// Stroke-density glow attenuation factor for CJK (Chinese Hanzi / Japanese Kanji & Kana / Hangul)
+/// vs. Latin scripts: dense ideographs pack ~3× more bright ink area inside a cell than thin Latin
+/// glyphs, so scaling emission keeps CJK halos refined & readable without washing out inner strokes.
+#[inline]
+pub fn cjk_glow_density_scale(s: &str) -> f32 {
+    let mut sum = 0.0f32;
+    let mut cnt = 0usize;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let u = ch as u32;
+        let w = if (0x3400..=0x4DBF).contains(&u)
+            || (0x4E00..=0x9FFF).contains(&u)
+            || (0xF900..=0xFAFF).contains(&u)
+            || (0x20000..=0x2FA1F).contains(&u)
+        {
+            0.46
+        } else if (0x3040..=0x30FF).contains(&u)
+            || (0x31F0..=0x31FF).contains(&u)
+            || (0xAC00..=0xD7AF).contains(&u)
+            || (0xFF65..=0xFF9F).contains(&u)
+        {
+            0.58
+        } else {
+            1.0
+        };
+        sum += w;
+        cnt += 1;
+    }
+    if cnt == 0 {
+        1.0
+    } else {
+        (sum / (cnt as f32)).clamp(0.42, 1.0)
+    }
+}
+
+/// Computes `(body_alpha, frontier_peak_alpha, tail_decay)` for a glowing unit:
+/// - During sweep (`prog < 0.996`), swept body glow is weakened (`body_base`) while the highlight
+///   frontier peaks sharply (`peak_base`).
+/// - When `end_hold_glow == true` and the unit rests at word end (`is_holding_at_word_end`),
+///   body glow gradually rises toward `frontier_peak_alpha`.
+/// - When `end_hold_glow == false`, the whole word does NOT surge brighter when resting at word end;
+///   it remains subdued at `body_base` while the frontier peak gently relaxes.
+/// - Once moving past the word hold window, `decay_sec` smoothly attenuates glow to `0.0`.
+#[inline]
+pub fn eval_frontier_glow_profile_ex(
+    prog: f32,
+    hold_after_end_sec: f32,
+    decay_sec: f32,
+    is_holding_at_word_end: bool,
+    is_emphasized: bool,
+    dur_factor: f32,
+    end_hold_glow: bool,
+) -> (f32, f32, f32) {
+    if prog <= 0.002 {
+        return (0.0, 0.0, 0.0);
+    }
+    let df = dur_factor.clamp(0.0, 1.0);
+    let peak_base = if is_emphasized {
+        0.58 + 0.20 * df
+    } else {
+        0.40
+    };
+    let body_base = if is_emphasized {
+        0.34 + 0.14 * df
+    } else {
+        0.24
+    };
+    // Target body glow reached seamlessly by the time the frontier arrives at word end (~78% of frontier peak)
+    let body_at_end = if end_hold_glow {
+        (peak_base * 0.78).max(body_base)
+    } else {
+        body_base
+    };
+
+    if prog < 0.996 {
+        let entry = (prog / 0.08).clamp(0.0, 1.0);
+        let bell = 0.86 + 0.14 * (prog * std::f32::consts::PI).sin().max(0.0);
+        let env = entry * bell;
+        let swept_body = if end_hold_glow {
+            let ramp_t = ((prog - 0.25) / 0.75).clamp(0.0, 1.0);
+            let ramp = ramp_t * ramp_t * (3.0 - 2.0 * ramp_t);
+            body_base + (body_at_end - body_base) * ramp
+        } else {
+            body_base
+        };
+        return (
+            (swept_body * env).clamp(0.0, 1.0),
+            (peak_base * env).clamp(0.0, 1.0),
+            1.0,
+        );
+    }
+
+    if !end_hold_glow {
+        let relax_t = (hold_after_end_sec.max(0.0) / 0.32).clamp(0.0, 1.0);
+        let relax = relax_t * relax_t * (3.0 - 2.0 * relax_t);
+        let held_body = body_base * (1.0 - 0.20 * relax);
+        let held_peak = peak_base + (held_body - peak_base) * relax;
+        if is_holding_at_word_end {
+            return (held_body.clamp(0.0, 1.0), held_peak.clamp(0.0, 1.0), 1.0);
+        } else {
+            let after = (1.0 - decay_sec.max(0.0) / 0.34).clamp(0.0, 1.0);
+            let tail_decay = after * after;
+            return (
+                (held_body * tail_decay).clamp(0.0, 1.0),
+                (held_peak * tail_decay).clamp(0.0, 1.0),
+                tail_decay,
+            );
+        }
+    }
+
+    // Gentle, organic final rise from `body_at_end` (~78% peak) up to `peak_base` when resting at word end
+    let rise_t = (hold_after_end_sec.max(0.0) / 0.42).clamp(0.0, 1.0);
+    let rise = rise_t * rise_t * (3.0 - 2.0 * rise_t);
+    let body_held = body_at_end + (peak_base - body_at_end) * rise;
+    if is_holding_at_word_end {
+        (body_held.clamp(0.0, 1.0), peak_base.clamp(0.0, 1.0), 1.0)
+    } else {
+        let after = (1.0 - decay_sec.max(0.0) / 0.34).clamp(0.0, 1.0);
+        let tail_decay = after * after;
+        (
+            (body_held * tail_decay).clamp(0.0, 1.0),
+            (peak_base * tail_decay).clamp(0.0, 1.0),
+            tail_decay,
+        )
+    }
+}
+
+#[inline]
+pub fn eval_frontier_glow_profile(
+    prog: f32,
+    hold_after_end_sec: f32,
+    decay_sec: f32,
+    is_holding_at_word_end: bool,
+    is_emphasized: bool,
+    dur_factor: f32,
+) -> (f32, f32, f32) {
+    eval_frontier_glow_profile_ex(
+        prog,
+        hold_after_end_sec,
+        decay_sec,
+        is_holding_at_word_end,
+        is_emphasized,
+        dur_factor,
+        true,
+    )
+}
+
+impl LyricCharUnit {
+    #[inline]
+    pub fn is_emphasized(&self, auto_detect: bool) -> bool {
+        if auto_detect {
+            self.is_sustained
+        } else {
+            self.is_explicit_emphasis
+        }
+    }
+
+    /// Returns the total duration (seconds) of this unit's enclosing word (matching parent word
+    /// duration in both `lyrics_latin_by_word = true` and `lyrics_latin_by_word = false` modes).
+    #[inline]
+    pub fn effective_word_dur_sec(&self) -> f64 {
+        let parent_span = if self.parent_word_end_sec > self.parent_word_start_sec {
+            self.parent_word_end_sec - self.parent_word_start_sec
+        } else {
+            0.0
+        };
+        let own_span = (self.end_sec - self.start_sec).max(0.0);
+        self.word_dur_sec.max(parent_span).max(own_span)
+    }
+
+    /// Normalized `[0.0 .. 1.0]` intra-word horizontal position for single-character units.
+    #[inline]
+    pub fn word_local_u(&self) -> f32 {
+        if self.word_char_count <= 1 {
+            0.5
+        } else {
+            (((self.word_char_idx as f32) + 0.5) / (self.word_char_count as f32)).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sweep progress `[0.0 .. 1.0]` across the enclosing parent word at `t_sec` (used in
+    /// single-character mode when `lyrics_latin_by_word == false` so Latin long-word float
+    /// follows the exact same staggered wave curve across all letters of the parent word).
+    #[inline]
+    pub fn parent_word_sweep_progress(&self, t_sec: f64) -> f32 {
+        if self.word_char_count <= 1 || self.parent_word_end_sec <= self.parent_word_start_sec {
+            return self.sweep_progress(t_sec);
+        }
+        if t_sec <= self.parent_word_start_sec {
+            return 0.0;
+        }
+        if t_sec >= self.parent_word_end_sec {
+            return 1.0;
+        }
+        if self.sub_spans.len() > 1 {
+            return self.sweep_progress(t_sec);
+        }
+        let dur = (self.parent_word_end_sec - self.parent_word_start_sec).max(0.025);
+        ((t_sec - self.parent_word_start_sec) / dur).clamp(0.0, 1.0) as f32
+    }
+
+    /// Computes `[0.0 .. 1.0]` karaoke sweep progress at `t_sec`, preserving exact piecewise
+    /// syllable timing inside merged multi-syllable English words!
+    #[inline]
+    pub fn sweep_progress(&self, t_sec: f64) -> f32 {
+        if t_sec <= self.start_sec {
+            return 0.0;
+        }
+        if t_sec >= self.end_sec {
+            return 1.0;
+        }
+        if self.sub_spans.len() > 1 {
+            for seg in &self.sub_spans {
+                if t_sec < seg.start_sec {
+                    return seg.frac_start.clamp(0.0, 1.0);
+                }
+                if t_sec <= seg.end_sec {
+                    let dur = (seg.end_sec - seg.start_sec).max(0.012);
+                    let local = ((t_sec - seg.start_sec) / dur).clamp(0.0, 1.0) as f32;
+                    return (seg.frac_start + (seg.frac_end - seg.frac_start) * local)
+                        .clamp(0.0, 1.0);
+                }
+            }
+            return 1.0;
+        }
+        let dur = (self.end_sec - self.start_sec).max(0.025);
+        ((t_sec - self.start_sec) / dur).clamp(0.0, 1.0) as f32
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LyricLine {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    pub syllables: Vec<LyricSyllable>,
+    /// CJK per-character (`字`) + Latin/English per-word (`word`) units (default mode!)
+    #[serde(default)]
+    pub word_cjk_units: Vec<LyricCharUnit>,
+    /// All-scripts per-character units (used when English per-word switch is turned OFF)
+    #[serde(default)]
+    pub char_units: Vec<LyricCharUnit>,
+    pub has_word_sync: bool,
+    pub bg_text: Option<String>,
+    pub bg_syllables: Vec<LyricSyllable>,
+    #[serde(default)]
+    pub bg_word_cjk_units: Vec<LyricCharUnit>,
+    #[serde(default)]
+    pub bg_char_units: Vec<LyricCharUnit>,
+    pub translation: Option<String>,
+    pub is_duet_secondary: bool,
+    pub is_rtl: bool,
+}
+
+impl LyricLine {
+    #[inline]
+    pub fn units_for_mode(&self, latin_by_word: bool) -> &[LyricCharUnit] {
+        if latin_by_word && !self.word_cjk_units.is_empty() {
+            &self.word_cjk_units
+        } else {
+            &self.char_units
+        }
+    }
+
+    #[inline]
+    pub fn bg_units_for_mode(&self, latin_by_word: bool) -> &[LyricCharUnit] {
+        if latin_by_word && !self.bg_word_cjk_units.is_empty() {
+            &self.bg_word_cjk_units
+        } else {
+            &self.bg_char_units
+        }
+    }
+
+    /// Returns the `[start_sec, end_sec]` time span of attached timed background vocals (`x-bg`), if any.
+    #[inline]
+    pub fn bg_time_range(&self) -> Option<(f64, f64)> {
+        let mut min_s = f64::INFINITY;
+        let mut max_e = f64::NEG_INFINITY;
+        if !self.bg_syllables.is_empty() {
+            for s in &self.bg_syllables {
+                if s.start_sec.is_finite() && s.end_sec.is_finite() {
+                    min_s = min_s.min(s.start_sec);
+                    max_e = max_e.max(s.end_sec);
+                }
+            }
+        } else {
+            for u in &self.bg_word_cjk_units {
+                if u.start_sec.is_finite() && u.end_sec.is_finite() {
+                    min_s = min_s.min(u.start_sec);
+                    max_e = max_e.max(u.end_sec);
+                }
+            }
+            for u in &self.bg_char_units {
+                if u.start_sec.is_finite() && u.end_sec.is_finite() {
+                    min_s = min_s.min(u.start_sec);
+                    max_e = max_e.max(u.end_sec);
+                }
+            }
+        }
+        if min_s.is_finite() && max_e.is_finite() && max_e > min_s {
+            Some((min_s, max_e))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the earliest active vocal start timestamp (seconds), including any lead-in `x-bg`.
+    #[inline]
+    pub fn vocal_start_sec(&self) -> f64 {
+        match self.bg_time_range() {
+            Some((bg_start, _)) => self.start_sec.min(bg_start),
+            None => self.start_sec,
+        }
+    }
+
+    /// Returns the full active vocal end timestamp (seconds) covering BOTH main vocal and attached `x-bg`.
+    #[inline]
+    pub fn vocal_end_sec(&self) -> f64 {
+        match self.bg_time_range() {
+            Some((_, bg_end)) => self.end_sec.max(bg_end),
+            None => self.end_sec,
+        }
+    }
+
+    /// Returns the end timestamp (seconds) of the line's main vocal, excluding any trailing `x-bg` tail.
+    #[inline]
+    pub fn main_end_sec(&self) -> f64 {
+        if self.bg_text.is_some() || !self.bg_syllables.is_empty() {
+            if let Some(main_last_end) = self
+                .syllables
+                .iter()
+                .filter(|s| s.end_sec.is_finite())
+                .map(|s| s.end_sec)
+                .reduce(f64::max)
+            {
+                let vocal_end = self.vocal_end_sec();
+                if vocal_end > main_last_end + 0.05 {
+                    return main_last_end.max(self.start_sec);
+                }
+            }
+        }
+        self.end_sec
+    }
+
+    /// Returns `true` while attached background vocals (`x-bg`) are actively singing at `t_sec`.
+    #[inline]
+    pub fn is_bg_active_at(&self, t_sec: f64) -> bool {
+        if let Some((bg_start, bg_end)) = self.bg_time_range() {
+            t_sec >= bg_start && t_sec < bg_end
+        } else if self.bg_text.is_some() {
+            let main_end = self.main_end_sec();
+            let vocal_end = self.vocal_end_sec();
+            vocal_end > main_end + 0.05 && t_sec >= main_end && t_sec < vocal_end
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ParsedLyrics {
+    pub source_name: String,
+    pub is_syllable_synced: bool,
+    pub lines: Vec<LyricLine>,
+    pub songwriters: Vec<String>,
+}
+
+impl ParsedLyrics {
+    /// Deterministic 64-bit FNV-1a fingerprint covering source, sync granularity, all line texts,
+    /// translations, backing vocals, and millisecond timestamps so source switches & edits
+    /// always invalidate layout/bitmap/animator caches cleanly.
+    pub fn content_hash(&self) -> u64 {
+        #[inline]
+        fn mix_bytes(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        #[inline]
+        fn mix_u64(h: &mut u64, v: u64) {
+            mix_bytes(h, &v.to_le_bytes());
+        }
+
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mix_bytes(&mut h, self.source_name.as_bytes());
+        mix_u64(&mut h, self.is_syllable_synced as u64);
+        mix_u64(&mut h, self.lines.len() as u64);
+        for line in &self.lines {
+            mix_u64(&mut h, (line.start_sec * 1000.0).round() as i64 as u64);
+            mix_u64(&mut h, (line.end_sec * 1000.0).round() as i64 as u64);
+            let flags = (line.has_word_sync as u64)
+                | ((line.is_duet_secondary as u64) << 1)
+                | ((line.is_rtl as u64) << 2);
+            mix_u64(&mut h, flags);
+            mix_bytes(&mut h, line.text.as_bytes());
+            if let Some(ref bg) = line.bg_text {
+                mix_bytes(&mut h, bg.as_bytes());
+            }
+            if let Some(ref tr) = line.translation {
+                mix_bytes(&mut h, tr.as_bytes());
+            }
+            mix_u64(&mut h, line.syllables.len() as u64);
+            if let Some(first_s) = line.syllables.first() {
+                mix_u64(&mut h, (first_s.start_sec * 1000.0).round() as i64 as u64);
+            }
+            if let Some(last_s) = line.syllables.last() {
+                mix_u64(&mut h, (last_s.end_sec * 1000.0).round() as i64 as u64);
+            }
+            mix_u64(&mut h, line.bg_syllables.len() as u64);
+            if let Some(first_bg) = line.bg_syllables.first() {
+                mix_u64(&mut h, (first_bg.start_sec * 1000.0).round() as i64 as u64);
+            }
+            if let Some(last_bg) = line.bg_syllables.last() {
+                mix_u64(&mut h, (last_bg.end_sec * 1000.0).round() as i64 as u64);
+            }
+        }
+        h
+    }
+}
+
+/// Exact 2nd-order mass-spring-damper ODE matching `UISpringTimingParameters(mass:stiffness:damping:)`
+#[derive(Clone, Copy, Debug)]
+pub struct Spring1D {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    pub mass: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
+impl Spring1D {
+    pub const fn new(initial: f32, mass: f32, stiffness: f32, damping: f32) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            target: initial,
+            mass,
+            stiffness,
+            damping,
+        }
+    }
+
+    /// `SyncedLyricsViewController.Specs.lineChangeSpringTimingParameters()` -> (1.0, 100.0, 18.0)
+    pub const fn line_change(initial: f32) -> Self {
+        Self::new(initial, 1.0, 100.0, 18.0)
+    }
+
+    /// `SyncedLyricsViewController.Specs.liftSpringTimingParameters()` -> (1.0, 14.0, 7.0)
+    pub const fn syllable_lift(initial: f32) -> Self {
+        Self::new(initial, 1.0, 14.0, 7.0)
+    }
+
+    /// Crisp per-character (`字`) float spring (critically damped, smooth organic wave)
+    pub const fn char_lift(initial: f32) -> Self {
+        Self::new(initial, 1.0, 30.0, 11.2)
+    }
+
+    /// `SyncedLyricsViewController.Specs.highlightSpringTimingParameters(highlighted:)`
+    pub fn set_highlight_pressed(&mut self, pressed: bool) {
+        if pressed {
+            self.mass = 1.0;
+            self.stiffness = 322.0;
+            self.damping = 24.0;
+            self.target = 0.95; // Specs.touchDownTransform = scale(0.95, 0.95)
+        } else {
+            self.mass = 2.0;
+            self.stiffness = 300.0;
+            self.damping = 50.0;
+            self.target = 1.0;
+        }
+    }
+
+    pub fn snap(&mut self, val: f32) {
+        self.value = val;
+        self.target = val;
+        self.velocity = 0.0;
+    }
+
+    pub fn step(&mut self, dt_sec: f32) {
+        let dt_total = dt_sec.clamp(0.0, 0.08);
+        if (self.value - self.target).abs() < 1e-4 && self.velocity.abs() < 1e-3 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return;
+        }
+        // Sub-step at <= 4ms for unconditional stability even on stiff highlight springs (k=322)
+        let steps = ((dt_total / 0.004).ceil() as usize).clamp(1, 20);
+        let h = dt_total / (steps as f32);
+        let inv_m = 1.0 / self.mass.max(0.05);
+        for _ in 0..steps {
+            let force = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            self.velocity += force * inv_m * h;
+            self.value += self.velocity * h;
+        }
+        if (self.value - self.target).abs() < 1e-4 && self.velocity.abs() < 1e-3 {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        (self.value - self.target).abs() < 0.05 && self.velocity.abs() < 0.15
+    }
+
+    #[inline]
+    pub fn is_settled_norm(&self) -> bool {
+        (self.value - self.target).abs() < 0.002 && self.velocity.abs() < 0.012
+    }
+}
+
+/// Per-line runtime physics state implementing `SyncedLyricsViewController.Specs`
+#[derive(Clone, Debug)]
+pub struct LineAnimState {
+    pub y_spring: Spring1D,
+    pub pending_target_y: f32,
+    pub stagger_delay_rem: f32,
+    pub scale_spring: Spring1D,
+    pub press_spring: Spring1D,
+    pub active_blend: Spring1D,
+    pub blur_spring: Spring1D,
+    pub syllable_lifts: Vec<Spring1D>,
+    pub bg_syllable_lifts: Vec<Spring1D>,
+    pub char_lifts: Vec<Spring1D>,
+    pub bg_char_lifts: Vec<Spring1D>,
+    pub has_active_lifts: bool,
+    pub measured_height: f32,
+    /// Per-line monotonic playhead high-water mark (`< 0.80s` non-seek anti-jitter clamp)
+    pub max_word_t: f64,
+}
+
+impl LineAnimState {
+    pub fn new(
+        initial_y: f32,
+        syllable_count: usize,
+        bg_syllable_count: usize,
+        char_count: usize,
+        bg_char_count: usize,
+    ) -> Self {
+        Self {
+            y_spring: Spring1D::line_change(initial_y),
+            pending_target_y: initial_y,
+            stagger_delay_rem: 0.0,
+            scale_spring: Spring1D::new(0.98, 1.0, 115.0, 21.6),
+            press_spring: Spring1D::new(1.0, 2.0, 300.0, 50.0),
+            // Critically damped so active_blend and blur_spring ramp promptly & smoothly without ringing
+            active_blend: Spring1D::new(0.0, 1.0, 128.0, 22.8),
+            blur_spring: Spring1D::new(0.0, 1.0, 138.0, 23.5),
+            syllable_lifts: vec![Spring1D::syllable_lift(0.0); syllable_count],
+            bg_syllable_lifts: vec![Spring1D::syllable_lift(0.0); bg_syllable_count],
+            char_lifts: vec![Spring1D::char_lift(0.0); char_count],
+            bg_char_lifts: vec![Spring1D::char_lift(0.0); bg_char_count],
+            has_active_lifts: false,
+            measured_height: 64.0,
+            max_word_t: -1.0,
+        }
+    }
+
+    #[inline]
+    pub fn clamped_word_time(&self, candidate_t: f64) -> f64 {
+        if self.max_word_t >= 0.0
+            && candidate_t < self.max_word_t
+            && (self.max_word_t - candidate_t) < 0.80
+        {
+            self.max_word_t
+        } else {
+            candidate_t
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InterludeDotsState {
+    pub visible: bool,
+    pub after_line_idx: Option<usize>, // None = intro before line 0
+    pub progress: f32,                 // 0.0 .. 1.0
+    pub scale_alpha: f32,              // 0.0 .. 1.0 entrance/exit envelope
+}
+
+impl Default for InterludeDotsState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            after_line_idx: None,
+            progress: 0.0,
+            scale_alpha: 0.0,
+        }
+    }
+}
+
+/// Complete `SyncedLyricsViewController.Specs` physics coordinator
+pub struct LyricsAnimator {
+    pub track_key: String,
+    pub bound_content_hash: u64,
+    pub line_states: Vec<LineAnimState>,
+    pub primary_active_idx: Option<usize>,
+    pub secondary_active_idx: Option<usize>,
+    pub interlude: InterludeDotsState,
+    pub interlude_height_spring: Spring1D,
+    pub user_scroll_offset: f32,
+    pub user_scroll_target: f32,
+    pub user_scroll_vel: f32,
+    pub user_scroll_until: Option<Instant>,
+    pub pressed_line: Option<usize>,
+    pub hovered_line: Option<usize>,
+    /// When `true` (default), CJK scripts animate per `字` while English/Latin scripts animate per `word`.
+    pub latin_by_word: bool,
+    /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
+    pub lift_distance_scale: f32,
+    interlude_latched: Option<Option<usize>>,
+    layout_initialized: bool,
+    heights_backfilled: bool,
+    last_anchor_idx: usize,
+    last_viewport_h: f32,
+    last_playhead_sec: f64,
+    last_line_playhead_sec: f64,
+    clamp_reset_seq: u64,
+    /// Reusable per-frame layout scratch buffer (eliminates per-frame `Vec<f32>` heap allocation in `step()`).
+    rel_y_scratch: Vec<f32>,
+}
+
+impl Default for LyricsAnimator {
+    fn default() -> Self {
+        Self {
+            track_key: String::new(),
+            bound_content_hash: 0,
+            line_states: Vec::new(),
+            primary_active_idx: None,
+            secondary_active_idx: None,
+            interlude: InterludeDotsState::default(),
+            interlude_height_spring: Spring1D::line_change(0.0),
+            user_scroll_offset: 0.0,
+            user_scroll_target: 0.0,
+            user_scroll_vel: 0.0,
+            user_scroll_until: None,
+            pressed_line: None,
+            hovered_line: None,
+            latin_by_word: true,
+            lift_distance_scale: LyricsLiftDistance::Large.scale(),
+            interlude_latched: None,
+            layout_initialized: false,
+            heights_backfilled: false,
+            last_anchor_idx: 0,
+            last_viewport_h: 720.0,
+            last_playhead_sec: -1.0,
+            last_line_playhead_sec: -1.0,
+            clamp_reset_seq: 0,
+            rel_y_scratch: Vec::new(),
+        }
+    }
+}
+
+impl LyricsAnimator {
+    /// Authoritative Specs constants from iPadOS 16.4 `SyncedLyricsViewController.Specs` (`0xAD56F8`)
+    pub const LINE_DELAY_SEC: f32 = 0.05; // Specs.lineDelay = 0.05 (+144)
+    pub const MAX_END_TIME_OFFSET_SEC: f64 = 0.50; // Specs.maxEndTimeOffset = 0.5 (+152)
+    pub const ANIMATION_HEADSTART_SEC: f64 = 0.10; // Specs.animationHeadstart = 0.10 (+336)
+    pub const SWEEP_HEADSTART_SEC: f64 = 0.10; // Unified +0.10s headstart shared across lift, glow & sweep!
+    pub const GRADIENT_FEATHER_PX: f32 = 40.0; // Specs.lineProgressionGradientFeather = 40.0 (+376)
+    pub const SYLLABLE_LIFT_PX: f32 = 2.0; // Specs.syllableLift = 2.0 (+488)
+    pub const CHAR_LIFT_PX: f32 = 3.2; // Per-character (`字`) vertical float distance
+    pub const EMPHASIZING_SCALE_DELTA: f32 = 0.14; // Specs.emphasizingScaleRange = 1.0...1.14 (+216)
+    pub const DESELECTED_SCALE: f32 = 0.98; // Specs.deselectedTransform = 0.98 (+280)
+    pub const BG_VOCALS_TOP_SPACING: f32 = 15.0; // Specs.backgroundVocalsTopSpacing = 15.0 (+88)
+    pub const INTERLUDE_MIN_SEC: f64 = 7.0; // Specs.instrumentalBreakVisualizationMinSeconds = 7.0 (+464)
+    pub const INTERLUDE_HEIGHT: f32 = 40.0; // Specs.instrumentalBreakViewHeight = 40.0 (+480)
+    pub const LINE_SPACING_IPAD: f32 = 28.0; // Specs.lineSpacing = 25.0+ (+80)
+
+    pub fn bind_lyrics(&mut self, key: &str, lyrics: &ParsedLyrics) {
+        let chash = lyrics.content_hash();
+        if self.track_key == key
+            && self.bound_content_hash == chash
+            && self.line_states.len() == lyrics.lines.len()
+        {
+            return;
+        }
+        let same_track_rebind = self.track_key == key && !key.is_empty();
+        self.track_key = key.to_string();
+        self.bound_content_hash = chash;
+        self.primary_active_idx = None;
+        self.secondary_active_idx = None;
+        if !same_track_rebind {
+            self.user_scroll_offset = 0.0;
+            self.user_scroll_target = 0.0;
+            self.user_scroll_vel = 0.0;
+            self.user_scroll_until = None;
+        }
+        self.pressed_line = None;
+        self.hovered_line = None;
+        self.interlude_latched = None;
+        self.layout_initialized = false;
+        self.heights_backfilled = false;
+        self.last_anchor_idx = 0;
+        self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
+        self.interlude = InterludeDotsState::default();
+        self.interlude_height_spring.snap(0.0);
+
+        let mut y_cursor = 60.0f32;
+        let by_word = self.latin_by_word;
+        self.line_states = lyrics
+            .lines
+            .iter()
+            .map(|l| {
+                let st = LineAnimState::new(
+                    y_cursor,
+                    l.syllables.len(),
+                    l.bg_syllables.len(),
+                    l.units_for_mode(by_word).len(),
+                    l.bg_units_for_mode(by_word).len(),
+                );
+                y_cursor += 72.0;
+                st
+            })
+            .collect();
+    }
+
+    pub fn reset_word_clamps(&mut self) {
+        for st in &mut self.line_states {
+            st.max_word_t = -1.0;
+        }
+        self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
+        self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn clamp_reset_seq(&self) -> u64 {
+        self.clamp_reset_seq
+    }
+
+    pub fn reset_layout_snap(&mut self) {
+        self.layout_initialized = false;
+        self.heights_backfilled = false;
+    }
+
+    /// Commits a user click-to-seek on `target_line_idx`:
+    /// folds any active manual wheel scroll offset directly into every line's visual coordinate,
+    /// zeros cascade stagger delays and manual scroll state immediately, and locks the clicked
+    /// line as primary anchor so it glides smoothly from its exact on-screen position into the
+    /// 24% focal spot instead of flying off-screen or freezing for 3.2s.
+    pub fn commit_line_seek(&mut self, target_line_idx: usize) {
+        let offset = self.user_scroll_offset;
+        for st in &mut self.line_states {
+            if offset.abs() > 1e-4 {
+                st.y_spring.value -= offset;
+                st.y_spring.target -= offset;
+                st.pending_target_y -= offset;
+            }
+            st.y_spring.velocity = 0.0;
+            st.stagger_delay_rem = 0.0;
+            st.max_word_t = -1.0;
+        }
+        self.user_scroll_offset = 0.0;
+        self.user_scroll_target = 0.0;
+        self.user_scroll_vel = 0.0;
+        self.user_scroll_until = None;
+        self.interlude_latched = None;
+        self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
+        self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
+        if target_line_idx < self.line_states.len() {
+            self.primary_active_idx = Some(target_line_idx);
+            self.secondary_active_idx = None;
+            self.last_anchor_idx = target_line_idx;
+        }
+    }
+
+    /// Releases the 3.2s manual wheel-scroll lock immediately upon progress-bar drag or click seek:
+    /// smoothly folds any active `user_scroll_offset` into every line's visual `y_spring.value`,
+    /// zeros cascade stagger delays and manual scroll state, and resets monotonic word clamps so
+    /// the next `step()` immediately glides to the newly seeked playhead instead of stalling 3.2s.
+    pub fn release_user_scroll_for_seek(&mut self) {
+        let offset = self.user_scroll_offset;
+        let had_manual_scroll = offset.abs() > 1e-4
+            || self.user_scroll_target.abs() > 1e-4
+            || self.user_scroll_vel.abs() > 1e-4
+            || self.user_scroll_until.is_some();
+        for st in &mut self.line_states {
+            if offset.abs() > 1e-4 {
+                st.y_spring.value -= offset;
+                st.y_spring.target -= offset;
+                st.pending_target_y -= offset;
+            }
+            if had_manual_scroll {
+                st.y_spring.velocity = 0.0;
+            }
+            st.stagger_delay_rem = 0.0;
+            st.max_word_t = -1.0;
+        }
+        self.user_scroll_offset = 0.0;
+        self.user_scroll_target = 0.0;
+        self.user_scroll_vel = 0.0;
+        self.user_scroll_until = None;
+        self.interlude_latched = None;
+        self.last_playhead_sec = -1.0;
+        self.last_line_playhead_sec = -1.0;
+        self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn needs_initial_height_snap(&self) -> bool {
+        !self.heights_backfilled
+    }
+
+    #[inline]
+    pub fn anchor_idx(&self) -> usize {
+        self.last_anchor_idx
+    }
+
+    #[inline]
+    pub fn is_line_selected(&self, idx: usize) -> bool {
+        self.line_states
+            .get(idx)
+            .is_some_and(|st| st.active_blend.target > 0.5)
+    }
+
+    /// Silently snaps every line's `y_spring` (`value`, `target`, `pending_target_y`, zero velocity,
+    /// zero stagger delay) after real multi-line wrapped heights are backfilled into
+    /// `line_states[i].measured_height` on frame 1 after track/lyrics change or viewport resize.
+    /// Eliminates track-switch frame-1 overlap and frame-2 spring micro-jump!
+    pub fn snap_y_layout_to_measured_heights(&mut self, viewport_h: f32) {
+        let n = self.line_states.len();
+        if n == 0 {
+            self.heights_backfilled = true;
+            return;
+        }
+        let eff_vp_h = if viewport_h > 1.0 {
+            self.last_viewport_h = viewport_h;
+            viewport_h
+        } else {
+            self.last_viewport_h.max(400.0)
+        };
+        let anchor_idx = self.last_anchor_idx.min(n - 1);
+        let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
+        let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
+
+        self.rel_y_scratch.clear();
+        self.rel_y_scratch.reserve(n);
+        let mut cursor = 0.0f32;
+        let interlude_after = self.interlude.after_line_idx;
+        if interlude_after.is_none() && self.interlude_height_spring.value > 0.5 {
+            cursor += self.interlude_height_spring.value;
+        }
+        for i in 0..n {
+            self.rel_y_scratch.push(cursor);
+            cursor += self.line_states[i].measured_height + dyn_line_spacing;
+            if interlude_after == Some(i) && self.interlude_height_spring.value > 0.5 {
+                cursor += self.interlude_height_spring.value;
+            }
+        }
+        let selected_screen_y = (eff_vp_h * 0.24).clamp(68.0, 380.0);
+        let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
+        for i in 0..n {
+            let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
+            let st = &mut self.line_states[i];
+            st.y_spring.snap(desired_y);
+            st.pending_target_y = desired_y;
+            st.stagger_delay_rem = 0.0;
+        }
+        self.heights_backfilled = true;
+    }
+
+    pub fn on_user_wheel(&mut self, delta_px: f32) {
+        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(-12000.0, 12000.0);
+        self.user_scroll_until = Some(Instant::now() + Duration::from_millis(3200));
+    }
+
+    pub fn is_user_scrolling(&self) -> bool {
+        self.user_scroll_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+    }
+
+    pub fn set_pressed_line(&mut self, idx: Option<usize>) {
+        if self.pressed_line == idx {
+            return;
+        }
+        if let Some(prev) = self.pressed_line {
+            if let Some(st) = self.line_states.get_mut(prev) {
+                st.press_spring.set_highlight_pressed(false);
+            }
+        }
+        self.pressed_line = idx;
+        if let Some(cur) = idx {
+            if let Some(st) = self.line_states.get_mut(cur) {
+                st.press_spring.set_highlight_pressed(true);
+            }
+        }
+    }
+
+    /// Updates active line selection, cascade stagger delays, interlude dots, and steps all springs!
+    pub fn step(
+        &mut self,
+        lyrics: &ParsedLyrics,
+        playhead_sec: f64,
+        viewport_h: f32,
+        dt_sec: f32,
+    ) {
+        if lyrics.lines.is_empty() || self.line_states.len() != lyrics.lines.len() {
+            return;
+        }
+
+        // Reset per-line monotonic sweep clamps ONLY on explicit `reset_word_clamps()` / seek
+        // OR genuine large backward jump (>= 0.80s, e.g. external seek / track loop).
+        if self.last_playhead_sec >= 0.0 && playhead_sec + 0.80 < self.last_playhead_sec {
+            for st in &mut self.line_states {
+                st.max_word_t = -1.0;
+            }
+            self.last_playhead_sec = playhead_sec;
+        } else if self.last_playhead_sec < 0.0 || playhead_sec > self.last_playhead_sec {
+            self.last_playhead_sec = playhead_sec;
+        }
+
+        // Smooth 2nd-order critically-damped manual scroll + auto-return to synced anchor
+        if let Some(until) = self.user_scroll_until {
+            if Instant::now() >= until {
+                self.user_scroll_until = None;
+                self.user_scroll_target = 0.0;
+            }
+        } else {
+            self.user_scroll_target = 0.0;
+        }
+        {
+            let dt_s = dt_sec.clamp(0.001, 0.05);
+            let sub = ((dt_s / 0.004).ceil() as usize).clamp(1, 16);
+            let h = dt_s / (sub as f32);
+            let k = if self.user_scroll_until.is_some() { 320.0f32 } else { 90.0f32 };
+            let c = if self.user_scroll_until.is_some() { 35.8f32 } else { 19.2f32 };
+            for _ in 0..sub {
+                let err = self.user_scroll_offset - self.user_scroll_target;
+                let acc = -k * err - c * self.user_scroll_vel;
+                self.user_scroll_vel += acc * h;
+                self.user_scroll_offset += self.user_scroll_vel * h;
+            }
+            if (self.user_scroll_offset - self.user_scroll_target).abs() < 0.08
+                && self.user_scroll_vel.abs() < 0.25
+            {
+                self.user_scroll_offset = self.user_scroll_target;
+                self.user_scroll_vel = 0.0;
+            }
+        }
+
+        // Monotonic hysteresis for line/interlude selection playhead:
+        // ignore tiny < 0.25s non-seek backward jitter so pausing near a line/interlude/duet
+        // boundary cannot flip `anchor_idx` backward or trigger cascade scroll twitch,
+        // while preserving instant backward seek responsiveness for >= 0.25s seeks and explicit
+        // `reset_word_clamps()` / `commit_line_seek()` / `release_user_scroll_for_seek()`.
+        let line_playhead_sec = if self.last_line_playhead_sec >= 0.0
+            && playhead_sec < self.last_line_playhead_sec
+            && (self.last_line_playhead_sec - playhead_sec) < 0.25
+        {
+            self.last_line_playhead_sec
+        } else {
+            self.last_line_playhead_sec = playhead_sec;
+            playhead_sec
+        };
+        let t_line = line_playhead_sec + Self::ANIMATION_HEADSTART_SEC;
+
+        // 1. Detect >= 7.0s instrumental break (`Specs.instrumentalBreakVisualizationMinSeconds`)
+        // Exits 0.45s before `next_start` so dot height & line unblur settle cleanly ON vocal onset!
+        let mut interlude_vis = false;
+        let mut interlude_after: Option<usize> = None;
+        let mut interlude_prog = 0.0f32;
+        let mut interlude_env = 0.0f32;
+
+        let first_start = lyrics.lines[0].vocal_start_sec();
+        let intro_latched = self.interlude_latched == Some(None);
+        let intro_exit = if intro_latched {
+            first_start - 0.45
+        } else {
+            first_start - 0.55
+        };
+        if first_start >= Self::INTERLUDE_MIN_SEC && line_playhead_sec < intro_exit {
+            interlude_vis = true;
+            interlude_after = None;
+            let span = intro_exit.max(0.1);
+            interlude_prog = (line_playhead_sec / span).clamp(0.0, 1.0) as f32;
+            let rem = (intro_exit - line_playhead_sec).max(0.0) as f32;
+            interlude_env = if rem < 0.35 {
+                (rem / 0.35).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        } else {
+            // Locate gap from monotonic vocal intervals covering BOTH main and attached `x-bg` vocals
+            // so a >= 7.0s interlude countdown never interrupts a trailing OR lead-in background vocal!
+            let mut max_prev_end = 0.0f64;
+            for k in 0..lyrics.lines.len().saturating_sub(1) {
+                max_prev_end = max_prev_end.max(lyrics.lines[k].vocal_end_sec());
+                let prev_end = max_prev_end;
+                let next_start = lyrics.lines[k + 1].vocal_start_sec();
+                let gap = next_start - prev_end;
+                if gap < Self::INTERLUDE_MIN_SEC {
+                    continue;
+                }
+                let was_this = self.interlude_latched == Some(Some(k));
+                let enter_t = if was_this {
+                    prev_end + 0.10
+                } else {
+                    prev_end + 0.22
+                };
+                let exit_t = if was_this {
+                    next_start - 0.45
+                } else {
+                    next_start - 0.55
+                };
+                if line_playhead_sec >= enter_t && line_playhead_sec < exit_t {
+                    interlude_vis = true;
+                    interlude_after = Some(k);
+                    let eff_span = (exit_t - prev_end).max(0.1);
+                    interlude_prog =
+                        ((line_playhead_sec - prev_end) / eff_span).clamp(0.0, 1.0) as f32;
+                    let into = (line_playhead_sec - prev_end) as f32;
+                    let rem = (exit_t - line_playhead_sec).max(0.0) as f32;
+                    interlude_env = (into / 0.42).min(rem / 0.35).clamp(0.0, 1.0);
+                    break;
+                }
+            }
+        }
+        self.interlude_latched = if interlude_vis {
+            Some(interlude_after)
+        } else {
+            None
+        };
+
+        self.interlude = InterludeDotsState {
+            visible: interlude_vis,
+            after_line_idx: interlude_after,
+            progress: interlude_prog,
+            scale_alpha: interlude_env,
+        };
+        self.interlude_height_spring.target = if interlude_vis {
+            Self::INTERLUDE_HEIGHT + 16.0
+        } else {
+            0.0
+        };
+        self.interlude_height_spring.step(dt_sec);
+
+        // 2. Find up to `Specs.maxSelectedLines = 2` active lines (extending across attached `x-bg`
+        //    background vocals so a trailing secondary vocal never blurs out when main finishes!):
+        //    CRITICAL (`0x32271f: subsd 0.5`): `Specs.maxEndTimeOffset = 0.50` is SUBTRACTED from
+        //    an overlapping line's `end_sec` for early handoff — NEVER added past `next_line.start_sec`!
+        let mut active_1: Option<usize> = None;
+        let mut active_2: Option<usize> = None;
+        for (i, line) in lyrics.lines.iter().enumerate() {
+            let line_start = line.vocal_start_sec();
+            if t_line < line_start {
+                if line.start_sec > t_line + 10.0 {
+                    break;
+                }
+                continue;
+            }
+            let line_end = line.vocal_end_sec();
+            let next_start_opt = lyrics.lines.get(i + 1).map(|n| n.vocal_start_sec());
+            let effective_end = match next_start_opt {
+                Some(ns) if line_end <= ns + 0.05 => {
+                    // Brief afterglow up to `line_end + 0.32` (never past `ns`), then smoothly
+                    // hand off to `line[i+1]` for `[handoff_t .. ns)` so `<7s` gaps never flash blurry!
+                    (line_end + 0.32).min(ns)
+                }
+                Some(ns) => {
+                    // Genuine overlapping duet / trailing `x-bg` (`line_end > ns + 0.05`): allow early
+                    // release up to `MAX_END_TIME_OFFSET_SEC` before `line_end` once a 3rd line also enters,
+                    // while NEVER cutting off an actively singing attached background vocal early!
+                    let third_entered = lyrics
+                        .lines
+                        .get(i + 2)
+                        .is_some_and(|l3| t_line >= l3.vocal_start_sec());
+                    if third_entered {
+                        let bg_hold_end = line
+                            .bg_time_range()
+                            .map(|(_, be)| be)
+                            .unwrap_or_else(|| {
+                                if line.bg_text.is_some() && line_end > line.main_end_sec() + 0.05 {
+                                    line_end
+                                } else {
+                                    f64::NEG_INFINITY
+                                }
+                            });
+                        (line_end - Self::MAX_END_TIME_OFFSET_SEC)
+                            .max(ns)
+                            .max(bg_hold_end)
+                    } else {
+                        line_end
+                    }
+                }
+                None => line_end + 0.85,
+            };
+
+            if t_line < effective_end {
+                if active_1.is_none() {
+                    active_1 = Some(i);
+                } else if active_2.is_none() {
+                    active_2 = Some(i);
+                } else {
+                    active_1 = active_2;
+                    active_2 = Some(i);
+                }
+            }
+        }
+
+        // Smooth handoff during non-interlude gaps `<7.0s` + pre-warm right after >=7.0s interlude exit:
+        // prevents lines from ever flashing dimmed/shrunk/blurred during normal breaths between verses!
+        if active_1.is_none() && !interlude_vis {
+            if t_line < first_start {
+                active_1 = Some(0);
+            } else {
+                let mut max_prev_end = 0.0f64;
+                for k in 0..lyrics.lines.len().saturating_sub(1) {
+                    max_prev_end = max_prev_end.max(lyrics.lines[k].vocal_end_sec());
+                    let prev_end = max_prev_end;
+                    let next_start = lyrics.lines[k + 1].vocal_start_sec();
+                    if t_line >= prev_end && t_line < next_start {
+                        let gap = next_start - prev_end;
+                        if gap < Self::INTERLUDE_MIN_SEC || line_playhead_sec >= next_start - 0.45 {
+                            active_1 = Some(k + 1);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Anchor line index (`Specs.selectedLinePosition` at ~24% of viewport height on iPad)
+        let anchor_idx = if interlude_vis {
+            match interlude_after {
+                None => 0,
+                Some(i) => (i + 1).min(lyrics.lines.len() - 1),
+            }
+        } else if let (Some(i1), Some(i2)) = (active_1, active_2) {
+            // In overlapping duets or trailing `x-bg`, advance scroll anchor to `i2` once `i1`'s MAIN
+            // vocal enters its final `0.50s` (`subsd 0.5`), keeping `i1` visible & unblurred above `i2`!
+            if t_line >= (lyrics.lines[i1].main_end_sec() - Self::MAX_END_TIME_OFFSET_SEC) {
+                i2
+            } else {
+                i1
+            }
+        } else if let Some(i1) = active_1 {
+            i1
+        } else {
+            // Unselected gap (< 7s) or post-outro: rest calmly at the most recently sung line (or 0 before intro)
+            let mut last_past: Option<usize> = None;
+            for (i, line) in lyrics.lines.iter().enumerate() {
+                if t_line >= line.start_sec {
+                    last_past = Some(i);
+                } else {
+                    break;
+                }
+            }
+            last_past.unwrap_or(0)
+        };
+
+        let scroll_ref_idx = anchor_idx;
+        let line_changed = self.layout_initialized && self.last_anchor_idx != anchor_idx;
+        self.primary_active_idx = active_1;
+        self.secondary_active_idx = active_2;
+        self.last_anchor_idx = anchor_idx;
+        self.last_viewport_h = viewport_h;
+
+        // Responsive vertical rhythm for large/fullscreen windows
+        let vp_scale = (viewport_h / 720.0).clamp(0.92, 1.55);
+        let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
+
+        // Compute cumulative vertical layout coordinates (reuses `rel_y_scratch` with 0 per-frame heap alloc!)
+        self.rel_y_scratch.clear();
+        self.rel_y_scratch.reserve(lyrics.lines.len());
+        let mut cursor = 0.0f32;
+        if interlude_after.is_none() && self.interlude_height_spring.value > 0.5 {
+            cursor += self.interlude_height_spring.value;
+        }
+        for i in 0..lyrics.lines.len() {
+            self.rel_y_scratch.push(cursor);
+            cursor += self.line_states[i].measured_height + dyn_line_spacing;
+            if interlude_after == Some(i) && self.interlude_height_spring.value > 0.5 {
+                cursor += self.interlude_height_spring.value;
+            }
+        }
+
+        let selected_screen_y = (viewport_h * 0.24).clamp(68.0, 380.0);
+        let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
+
+        for i in 0..lyrics.lines.len() {
+            let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
+            let st = &mut self.line_states[i];
+
+            if !self.layout_initialized {
+                st.y_spring.snap(desired_y);
+                st.pending_target_y = desired_y;
+                st.stagger_delay_rem = 0.0;
+            } else if (st.pending_target_y - desired_y).abs() > 0.5 {
+                st.pending_target_y = desired_y;
+                if line_changed && self.user_scroll_until.is_none() && active_1.is_some() {
+                    // Cascade wave stagger: lines from anchor downward stagger by 50ms each (`Specs.lineDelay = 0.05`)
+                    let rank = if i >= scroll_ref_idx {
+                        (i - scroll_ref_idx).min(9)
+                    } else {
+                        0
+                    };
+                    st.stagger_delay_rem = (rank as f32) * Self::LINE_DELAY_SEC;
+                } else if st.stagger_delay_rem <= 0.0 {
+                    st.y_spring.target = desired_y;
+                }
+            }
+
+            if st.stagger_delay_rem > 0.0 {
+                st.stagger_delay_rem = (st.stagger_delay_rem - dt_sec).max(0.0);
+                if st.stagger_delay_rem <= 0.0 {
+                    st.y_spring.target = st.pending_target_y;
+                }
+            } else {
+                st.y_spring.target = st.pending_target_y;
+            }
+
+            let line = &lyrics.lines[i];
+            let bg_active = !interlude_vis && line.is_bg_active_at(t_line);
+            let is_sel =
+                !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
+            st.active_blend.target = if is_sel { 1.0 } else { 0.0 };
+            st.scale_spring.target = if is_sel { 1.0 } else { Self::DESELECTED_SCALE };
+
+            // Optical depth-of-field blur target (0.0 when selected, bg-active, hovered, or manually scrolling)
+            let dist = (i as isize - anchor_idx as isize).unsigned_abs();
+            let is_hov = self.hovered_line == Some(i);
+            let target_sigma = if is_sel || is_hov || self.user_scroll_until.is_some() {
+                0.0
+            } else {
+                match dist {
+                    0 => 1.35,
+                    1 => 1.85,
+                    2 => 3.15,
+                    3 => 4.45,
+                    _ => 5.65,
+                }
+            };
+            if !self.layout_initialized {
+                st.blur_spring.snap(target_sigma);
+            } else {
+                st.blur_spring.target = target_sigma;
+            }
+
+            st.y_spring.step(dt_sec);
+            st.scale_spring.step(dt_sec);
+            st.press_spring.step(dt_sec);
+            st.active_blend.step(dt_sec);
+            st.blur_spring.step(dt_sec);
+
+            // Unified +0.10s word time (`synced_playhead + 0.10`, identical to sweep!) with per-line `<0.50s` monotonic clamp
+            let t_word = if is_sel {
+                let raw_tw = playhead_sec + Self::SWEEP_HEADSTART_SEC;
+                let clamped = st.clamped_word_time(raw_tw);
+                st.max_word_t = clamped;
+                clamped
+            } else {
+                if playhead_sec + 0.80 < line.vocal_start_sec() {
+                    st.max_word_t = -1.0;
+                }
+                playhead_sec + Self::SWEEP_HEADSTART_SEC
+            };
+
+            // Step per-syllable & per-unit lift springs ONLY for active lines OR recently-active lines
+            // settling back to 0.0 (skips 98%+ of idle offscreen lines in O(1)!).
+            if is_sel || st.has_active_lifts {
+                let lift_dt = if is_sel { dt_sec } else { (dt_sec * 2.5).min(0.05) };
+                let mut any_lift_active =
+                    is_sel && (line.has_word_sync || !line.bg_syllables.is_empty());
+
+                let lift_scale = self.lift_distance_scale.clamp(0.0, 1.0);
+                let syl_lift_px = Self::SYLLABLE_LIFT_PX * lift_scale;
+
+                if st.syllable_lifts.len() != line.syllables.len() {
+                    st.syllable_lifts = vec![Spring1D::syllable_lift(0.0); line.syllables.len()];
+                }
+                for (s_idx, syl) in line.syllables.iter().enumerate() {
+                    let lift_target = if is_sel && line.has_word_sync && t_word >= syl.start_sec {
+                        -syl_lift_px
+                    } else {
+                        0.0
+                    };
+                    let sp = &mut st.syllable_lifts[s_idx];
+                    sp.target = lift_target;
+                    if lift_target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                        sp.step(lift_dt);
+                        if sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                            any_lift_active = true;
+                        } else if lift_target == 0.0 {
+                            sp.value = 0.0;
+                            sp.velocity = 0.0;
+                        }
+                    }
+                }
+
+                if st.bg_syllable_lifts.len() != line.bg_syllables.len() {
+                    st.bg_syllable_lifts =
+                        vec![Spring1D::syllable_lift(0.0); line.bg_syllables.len()];
+                }
+                for (b_idx, bsyl) in line.bg_syllables.iter().enumerate() {
+                    let lift_target = if is_sel && t_word >= bsyl.start_sec {
+                        -(syl_lift_px * 0.8)
+                    } else {
+                        0.0
+                    };
+                    let sp = &mut st.bg_syllable_lifts[b_idx];
+                    sp.target = lift_target;
+                    if lift_target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                        sp.step(lift_dt);
+                        if sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                            any_lift_active = true;
+                        } else if lift_target == 0.0 {
+                            sp.value = 0.0;
+                            sp.velocity = 0.0;
+                        }
+                    }
+                }
+
+                // Step per-unit (`字` for CJK; `word` or `char` for Latin per user switch!) lift springs!
+                let char_lift_dist = Self::CHAR_LIFT_PX * lift_scale * vp_scale.clamp(0.95, 1.35);
+                let active_units = line.units_for_mode(self.latin_by_word);
+                if st.char_lifts.len() != active_units.len() {
+                    st.char_lifts = vec![Spring1D::char_lift(0.0); active_units.len()];
+                }
+                for (c_idx, cu) in active_units.iter().enumerate() {
+                    let lift_target = if is_sel && line.has_word_sync && t_word > cu.start_sec {
+                        let ramp = (cu.end_sec - cu.start_sec).clamp(0.035, 0.065);
+                        let u = ((t_word - cu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
+                        -char_lift_dist * (u * u * (3.0 - 2.0 * u))
+                    } else {
+                        0.0
+                    };
+                    let sp = &mut st.char_lifts[c_idx];
+                    sp.target = lift_target;
+                    if lift_target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                        sp.step(lift_dt);
+                        if sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                            any_lift_active = true;
+                        } else if lift_target == 0.0 {
+                            sp.value = 0.0;
+                            sp.velocity = 0.0;
+                        }
+                    }
+                }
+
+                let active_bg_units = line.bg_units_for_mode(self.latin_by_word);
+                if st.bg_char_lifts.len() != active_bg_units.len() {
+                    st.bg_char_lifts = vec![Spring1D::char_lift(0.0); active_bg_units.len()];
+                }
+                for (bc_idx, bcu) in active_bg_units.iter().enumerate() {
+                    let lift_target = if is_sel && t_word > bcu.start_sec {
+                        let ramp = (bcu.end_sec - bcu.start_sec).clamp(0.035, 0.065);
+                        let u = ((t_word - bcu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
+                        -(char_lift_dist * 0.80) * (u * u * (3.0 - 2.0 * u))
+                    } else {
+                        0.0
+                    };
+                    let sp = &mut st.bg_char_lifts[bc_idx];
+                    sp.target = lift_target;
+                    if lift_target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                        sp.step(lift_dt);
+                        if sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                            any_lift_active = true;
+                        } else if lift_target == 0.0 {
+                            sp.value = 0.0;
+                            sp.velocity = 0.0;
+                        }
+                    }
+                }
+
+                st.has_active_lifts = any_lift_active;
+            }
+        }
+
+        self.layout_initialized = true;
+    }
+}
+
+// ============================================================================
+// Parsers: TTML (Apple Music & AMLL), YRC (NetEase Word-by-Word), LRC
+// ============================================================================
+
+pub fn parse_timestamp_str(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let val = if let Some(ms_str) = s.strip_suffix("ms") {
+        ms_str.trim().parse::<f64>().ok().map(|v| v / 1000.0)
+    } else if let Some(sec_str) = s.strip_suffix('s') {
+        sec_str.trim().parse::<f64>().ok()
+    } else {
+        let parts: Vec<&str> = s.split(':').collect();
+        match parts.len() {
+            1 => parts[0].parse::<f64>().ok(),
+            2 => {
+                let m = parts[0].parse::<f64>().ok()?;
+                let sec = parts[1].parse::<f64>().ok()?;
+                if !m.is_finite() || !sec.is_finite() || m < 0.0 || sec < 0.0 {
+                    return None;
+                }
+                Some(m * 60.0 + sec)
+            }
+            3 => {
+                let h = parts[0].parse::<f64>().ok()?;
+                let m = parts[1].parse::<f64>().ok()?;
+                let sec = parts[2].parse::<f64>().ok()?;
+                if !h.is_finite()
+                    || !m.is_finite()
+                    || !sec.is_finite()
+                    || h < 0.0
+                    || m < 0.0
+                    || sec < 0.0
+                {
+                    return None;
+                }
+                Some(h * 3600.0 + m * 60.0 + sec)
+            }
+            4 => {
+                // W3C TTML `HH:MM:SS:FF` frame-qualified clock time (30fps nominal)
+                let h = parts[0].parse::<f64>().ok()?;
+                let m = parts[1].parse::<f64>().ok()?;
+                let sec = parts[2].parse::<f64>().ok()?;
+                let frames = parts[3].parse::<f64>().ok()?;
+                if !h.is_finite()
+                    || !m.is_finite()
+                    || !sec.is_finite()
+                    || !frames.is_finite()
+                    || h < 0.0
+                    || m < 0.0
+                    || sec < 0.0
+                    || frames < 0.0
+                {
+                    return None;
+                }
+                Some(h * 3600.0 + m * 60.0 + sec + frames / 30.0)
+            }
+            _ => None,
+        }
+    };
+    val.filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn contains_rtl_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+fn extract_xml_attr<'a>(tag_head: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag_head.as_bytes();
+    let name_b = attr_name.as_bytes();
+    if name_b.is_empty() || bytes.len() <= name_b.len() {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = tag_head[search_from..].find(attr_name) {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'"' | b'\'' | b'/'
+            );
+        let after_name = idx + name_b.len();
+        search_from = after_name;
+        if !boundary_ok {
+            continue;
+        }
+        let mut cur = after_name;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= bytes.len() || bytes[cur] != b'=' {
+            continue;
+        }
+        cur += 1;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= bytes.len() {
+            return None;
+        }
+        let q = bytes[cur];
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        let val_start = cur + 1;
+        let quote_ch = q as char;
+        if let Some(end_rel) = tag_head[val_start..].find(quote_ch) {
+            return Some(&tag_head[val_start..val_start + end_rel]);
+        }
+    }
+    None
+}
+
+fn strip_all_xml_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_xml_entities(&out)
+}
+
+fn is_combining_or_modifier(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x200D
+    )
+}
+
+/// Returns `true` for Chinese Hanzi / CJK Ideographs, Japanese Hiragana / Katakana,
+/// Korean Hangul / Jamo, and Bopomofo characters (which always animate per-`字`).
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF // Hangul Jamo
+            | 0x2E80..=0x2FDF // CJK Radicals / Kangxi
+            | 0x3005..=0x3007 // Ideographic iteration / zero (`々`, `〆`, `〇`)
+            | 0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3100..=0x312F // Bopomofo
+            | 0x3130..=0x318F // Hangul Compatibility Jamo
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7FF // Hangul Syllables & Extended-B
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF65..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x323AF // CJK Unified Ideographs Extensions B..G
+    )
+}
+
+/// Subdivides multi-character syllables/words into individual character (`字`) units across ALL scripts
+/// (used when the user explicitly disables English per-word mode).
+/// Also backfills parent-word boundaries (`parent_word_start_sec`, `parent_word_end_sec`, `word_dur_sec`,
+/// `word_char_idx`, `word_char_count`, `word_alnum_count`) across contiguous non-CJK characters so
+/// `lyrics_latin_long_word_float` stays 100% decoupled from `lyrics_latin_by_word == false`!
+pub fn build_char_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<LyricCharUnit> {
+    let mut out = Vec::new();
+    let mut meta: Vec<(bool, bool)> = Vec::new(); // (preceded_by_ws, is_cjk)
+    let mut saw_ws = true;
+    for syl in syllables {
+        if syl.utf16_len == 0 || syl.text.is_empty() {
+            continue;
+        }
+        let mut clusters: Vec<(u32, u32, String, f64, bool, bool)> = Vec::new();
+        let mut rel_u16 = 0u32;
+        for ch in syl.text.chars() {
+            let cu16 = ch.len_utf16() as u32;
+            if ch.is_whitespace() {
+                saw_ws = true;
+                rel_u16 += cu16;
+                continue;
+            }
+            if is_combining_or_modifier(ch) {
+                if let Some(last) = clusters.last_mut() {
+                    last.1 += cu16;
+                    last.2.push(ch);
+                    rel_u16 += cu16;
+                    continue;
+                }
+            }
+            let cjk = is_cjk_char(ch);
+            let w = if ch.is_alphanumeric() || cjk {
+                1.0
+            } else {
+                0.35
+            };
+            clusters.push((rel_u16, cu16, ch.to_string(), w, saw_ws, cjk));
+            saw_ws = false;
+            rel_u16 += cu16;
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        let span_dur = (syl.end_sec - syl.start_sec).max(0.03);
+        let total_w: f64 = clusters.iter().map(|c| c.3).sum::<f64>().max(0.01);
+        let mut acc_t = syl.start_sec;
+        for (rel_s, u16_len, ch_str, w, prec_ws, cjk) in clusters {
+            let dt = span_dur * (w / total_w);
+            let c_start = acc_t;
+            let c_end = (acc_t + dt).max(c_start + 0.015);
+            acc_t += dt;
+            let is_alnum_non_cjk = !cjk && ch_str.chars().any(|c| !is_cjk_char(c) && c.is_alphanumeric());
+            out.push(LyricCharUnit {
+                ch_str,
+                start_sec: c_start,
+                end_sec: c_end,
+                word_dur_sec: span_dur,
+                utf16_start: syl.utf16_start + rel_s,
+                utf16_len: u16_len,
+                is_sustained: syl.is_sustained,
+                is_explicit_emphasis: syl.is_explicit_emphasis,
+                sub_spans: Vec::new(),
+                parent_word_start_sec: c_start,
+                parent_word_end_sec: c_end,
+                word_char_idx: 0,
+                word_char_count: 1,
+                word_alnum_count: u16::from(is_alnum_non_cjk),
+            });
+            meta.push((prec_ws, cjk));
+        }
+    }
+
+    // Backfill parent-word timing & intra-word character position across contiguous non-CJK runs
+    // (matching the exact word boundaries of `build_word_cjk_units_from_syllables`, including
+    // multi-<span> melisma words like `lo`+`ve` and multi-word spans like `In the night`!).
+    let mut i = 0usize;
+    while i < out.len() {
+        if meta[i].1 {
+            out[i].parent_word_start_sec = out[i].start_sec;
+            out[i].parent_word_end_sec = out[i].end_sec;
+            out[i].word_char_idx = 0;
+            out[i].word_char_count = 1;
+            out[i].word_alnum_count = 0;
+            i += 1;
+            continue;
+        }
+        let g_start = i;
+        let mut g_end = i + 1;
+        while g_end < out.len()
+            && !meta[g_end].1
+            && !meta[g_end].0
+            && out[g_end - 1].utf16_start + out[g_end - 1].utf16_len == out[g_end].utf16_start
+        {
+            g_end += 1;
+        }
+        let w_start = out[g_start..g_end]
+            .iter()
+            .map(|u| u.start_sec)
+            .fold(f64::INFINITY, f64::min);
+        let w_end = out[g_start..g_end]
+            .iter()
+            .map(|u| u.end_sec)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let w_dur = (w_end - w_start).max(0.03);
+        let w_count = (g_end - g_start).min(u16::MAX as usize) as u16;
+        let w_alnum = out[g_start..g_end]
+            .iter()
+            .filter(|u| {
+                u.ch_str
+                    .chars()
+                    .any(|c| !is_cjk_char(c) && c.is_alphanumeric())
+            })
+            .count()
+            .min(u16::MAX as usize) as u16;
+        for (k, u) in out[g_start..g_end].iter_mut().enumerate() {
+            u.word_dur_sec = w_dur;
+            u.parent_word_start_sec = w_start;
+            u.parent_word_end_sec = w_end;
+            u.word_char_idx = k.min(u16::MAX as usize) as u16;
+            u.word_char_count = w_count;
+            u.word_alnum_count = w_alnum;
+        }
+        i = g_end;
+    }
+
+    out
+}
+
+/// Default hybrid unit builder:
+/// - CJK ideographic/syllabic scripts (Chinese, Japanese, Korean) subdivide into individual `字` units;
+/// - English / Latin / alphabetic scripts stay grouped as whole `word` units (even across multi-syllable
+///   TTML spans like `"beau"+"ti"+"ful"`, while splitting multi-word spans like `"In the night"` at whitespace!),
+///   preserving piecewise syllable timing keyframes (`sub_spans`) and per-syllable `is_sustained`!
+pub fn build_word_cjk_units_from_syllables(syllables: &[LyricSyllable]) -> Vec<LyricCharUnit> {
+    struct TimedAtom {
+        u16_start: u32,
+        u16_len: u32,
+        txt: String,
+        weight: f64,
+        start_sec: f64,
+        end_sec: f64,
+        word_dur_sec: f64,
+        is_sustained: bool,
+        is_explicit_emphasis: bool,
+        preceded_by_ws: bool,
+        is_cjk: bool,
+        is_punct_only: bool,
+    }
+
+    let mut atoms: Vec<TimedAtom> = Vec::new();
+    let mut saw_ws = true;
+
+    for syl in syllables {
+        if syl.utf16_len == 0 || syl.text.is_empty() {
+            continue;
+        }
+        let mut clusters: Vec<(u32, u32, String, f64, bool, bool, bool)> = Vec::new();
+        let mut rel_u16 = 0u32;
+        for ch in syl.text.chars() {
+            let cu16 = ch.len_utf16() as u32;
+            if ch.is_whitespace() {
+                saw_ws = true;
+                rel_u16 += cu16;
+                continue;
+            }
+            if is_combining_or_modifier(ch) {
+                if let Some(last) = clusters.last_mut() {
+                    last.1 += cu16;
+                    last.2.push(ch);
+                    rel_u16 += cu16;
+                    continue;
+                }
+            }
+            let cjk = is_cjk_char(ch);
+            let punct = !cjk && !ch.is_alphanumeric();
+            let w = if cjk || ch.is_alphanumeric() { 1.0 } else { 0.25 };
+            clusters.push((rel_u16, cu16, ch.to_string(), w, saw_ws, cjk, punct));
+            saw_ws = false;
+            rel_u16 += cu16;
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        let span_dur = (syl.end_sec - syl.start_sec).max(0.03);
+        let total_w: f64 = clusters.iter().map(|c| c.3).sum::<f64>().max(0.01);
+        let mut acc_t = syl.start_sec;
+        for (rel_s, u16_len, txt, w, prec_ws, cjk, punct) in clusters {
+            let dt = span_dur * (w / total_w);
+            let c_start = acc_t;
+            let c_end = (acc_t + dt).max(c_start + 0.012);
+            acc_t += dt;
+            atoms.push(TimedAtom {
+                u16_start: syl.utf16_start + rel_s,
+                u16_len,
+                txt,
+                weight: w,
+                start_sec: c_start,
+                end_sec: c_end,
+                word_dur_sec: span_dur,
+                is_sustained: syl.is_sustained,
+                is_explicit_emphasis: syl.is_explicit_emphasis,
+                preceded_by_ws: prec_ws,
+                is_cjk: cjk,
+                is_punct_only: punct,
+            });
+        }
+    }
+
+    let mut out: Vec<LyricCharUnit> = Vec::with_capacity(atoms.len());
+    let mut unit_atom_spans: Vec<Vec<(f64, f64, f64)>> = Vec::with_capacity(atoms.len());
+    let mut last_was_cjk = false;
+
+    for a in atoms {
+        if a.is_cjk {
+            // If immediately preceded by opening quote/bracket with no space (e.g. `「温`), attach prefix cleanly
+            let attach_open_punct = if let Some(prev) = out.last_mut() {
+                !last_was_cjk
+                    && !a.preceded_by_ws
+                    && prev.utf16_start + prev.utf16_len == a.u16_start
+                    && prev.ch_str.chars().all(|c| !c.is_alphanumeric() && !is_cjk_char(c))
+            } else {
+                false
+            };
+            if attach_open_punct {
+                let prev = out.last_mut().unwrap();
+                prev.ch_str.push_str(&a.txt);
+                prev.utf16_len += a.u16_len;
+                prev.end_sec = a.end_sec;
+                prev.word_dur_sec = a.word_dur_sec;
+                prev.is_sustained |= a.is_sustained;
+                prev.is_explicit_emphasis |= a.is_explicit_emphasis;
+                if let Some(sp) = unit_atom_spans.last_mut() {
+                    sp.push((a.weight, a.start_sec, a.end_sec));
+                }
+            } else {
+                out.push(LyricCharUnit {
+                    ch_str: a.txt,
+                    start_sec: a.start_sec,
+                    end_sec: a.end_sec,
+                    word_dur_sec: a.word_dur_sec,
+                    utf16_start: a.u16_start,
+                    utf16_len: a.u16_len,
+                    is_sustained: a.is_sustained,
+                    is_explicit_emphasis: a.is_explicit_emphasis,
+                    sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
+                });
+                unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
+            }
+            last_was_cjk = true;
+        } else if a.is_punct_only {
+            // Attach apostrophes/hyphens/trailing punctuation (`don't`, `Hello,`, `星空！`) to contiguous preceding unit
+            let can_attach = out.last().is_some_and(|prev| {
+                !a.preceded_by_ws && prev.utf16_start + prev.utf16_len == a.u16_start
+            });
+            if can_attach {
+                let prev = out.last_mut().unwrap();
+                prev.ch_str.push_str(&a.txt);
+                prev.utf16_len += a.u16_len;
+                prev.end_sec = prev.end_sec.max(a.end_sec);
+                prev.is_sustained |= a.is_sustained;
+                prev.is_explicit_emphasis |= a.is_explicit_emphasis;
+                if !last_was_cjk {
+                    prev.word_dur_sec = (prev.end_sec - prev.start_sec).max(prev.word_dur_sec);
+                }
+                if let Some(sp) = unit_atom_spans.last_mut() {
+                    sp.push((a.weight, a.start_sec, a.end_sec));
+                }
+            } else {
+                out.push(LyricCharUnit {
+                    ch_str: a.txt,
+                    start_sec: a.start_sec,
+                    end_sec: a.end_sec,
+                    word_dur_sec: a.word_dur_sec,
+                    utf16_start: a.u16_start,
+                    utf16_len: a.u16_len,
+                    is_sustained: a.is_sustained,
+                    is_explicit_emphasis: a.is_explicit_emphasis,
+                    sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
+                });
+                unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
+                last_was_cjk = false;
+            }
+        } else {
+            // Latin / alphabetic / numeric character: merge into current non-CJK word if no whitespace separates them!
+            let can_merge_word = out.last().is_some_and(|prev| {
+                !last_was_cjk
+                    && !a.preceded_by_ws
+                    && prev.utf16_start + prev.utf16_len == a.u16_start
+            });
+            if can_merge_word {
+                let prev = out.last_mut().unwrap();
+                prev.ch_str.push_str(&a.txt);
+                prev.utf16_len += a.u16_len;
+                prev.end_sec = a.end_sec.max(prev.end_sec);
+                let dur = (prev.end_sec - prev.start_sec).max(0.03);
+                prev.word_dur_sec = dur;
+                // Strictly preserve per-syllable sustained/explicit emphasis flags
+                prev.is_sustained |= a.is_sustained;
+                prev.is_explicit_emphasis |= a.is_explicit_emphasis;
+                if let Some(sp) = unit_atom_spans.last_mut() {
+                    sp.push((a.weight, a.start_sec, a.end_sec));
+                }
+            } else {
+                out.push(LyricCharUnit {
+                    ch_str: a.txt,
+                    start_sec: a.start_sec,
+                    end_sec: a.end_sec,
+                    word_dur_sec: a.word_dur_sec,
+                    utf16_start: a.u16_start,
+                    utf16_len: a.u16_len,
+                    is_sustained: a.is_sustained,
+                    is_explicit_emphasis: a.is_explicit_emphasis,
+                    sub_spans: Vec::new(),
+                    parent_word_start_sec: a.start_sec,
+                    parent_word_end_sec: a.end_sec,
+                    word_char_idx: 0,
+                    word_char_count: 1,
+                    word_alnum_count: 0,
+                });
+                unit_atom_spans.push(vec![(a.weight, a.start_sec, a.end_sec)]);
+            }
+            last_was_cjk = false;
+        }
+    }
+
+    for (unit, spans) in out.iter_mut().zip(unit_atom_spans.into_iter()) {
+        unit.parent_word_start_sec = unit.start_sec;
+        unit.parent_word_end_sec = unit.end_sec;
+        unit.word_char_idx = 0;
+        let non_ws_cnt = unit.ch_str.chars().filter(|c| !c.is_whitespace()).count();
+        let alnum_cnt = unit
+            .ch_str
+            .chars()
+            .filter(|c| !is_cjk_char(*c) && c.is_alphanumeric())
+            .count();
+        unit.word_char_count = non_ws_cnt.min(u16::MAX as usize) as u16;
+        unit.word_alnum_count = alnum_cnt.min(u16::MAX as usize) as u16;
+        if spans.len() > 1 {
+            let tot_w: f64 = spans.iter().map(|s| s.0).sum::<f64>().max(0.01);
+            let mut acc_w = 0.0f64;
+            let mut sub = Vec::with_capacity(spans.len());
+            for (w, s0, s1) in spans {
+                let f0 = (acc_w / tot_w) as f32;
+                acc_w += w;
+                let f1 = (acc_w / tot_w) as f32;
+                sub.push(LyricSubSpan {
+                    frac_start: f0,
+                    frac_end: f1,
+                    start_sec: s0,
+                    end_sec: s1,
+                });
+            }
+            unit.sub_spans = sub;
+        }
+    }
+
+    out
+}
+
+/// Plan A native TTML multi-syllable melisma minimum merged word duration (seconds).
+/// A contiguous non-CJK word split into `>= 2` raw non-punctuation `<span>` syllables whose
+/// merged duration reaches `>= 0.75s` is classified as native hard-marked emphasis
+/// (`is_explicit_emphasis = true`), active even when `lyrics_auto_emphasis == false`.
+pub const TTML_MELISMA_MIN_DUR_SEC: f64 = 0.75;
+/// Plan A raised `lyrics_auto_emphasis` minimum duration for a single CJK character (Han/Kana/Hangul).
+pub const AUTO_EMPH_CJK_MIN_DUR_SEC: f64 = 1.35;
+/// Maximum duration cap for mid-line auto-detected sustained notes (guards corrupted timestamps).
+pub const AUTO_EMPH_CJK_MAX_DUR_SEC: f64 = 12.0;
+/// Plan A raised `lyrics_auto_emphasis` minimum duration for a single-`<span>` Latin/alphabetic word.
+pub const AUTO_EMPH_LATIN_MIN_DUR_SEC: f64 = 1.45;
+/// Minimum alphabetic character count for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MIN_ALPHA_LEN: usize = 2;
+/// Maximum alphabetic character count for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MAX_ALPHA_LEN: usize = 8;
+/// Minimum average seconds per alphabetic character for single-`<span>` Latin auto-emphasis.
+pub const AUTO_EMPH_LATIN_MIN_AVG_CHAR_SEC: f64 = 0.30;
+/// Line-end trailing silence guard: final syllable of a line with duration `> 4.5s` is excluded
+/// from heuristic `sustained_by_dur` so inter-line silence gaps never false-flash.
+pub const AUTO_EMPH_LINE_END_SILENCE_GUARD_SEC: f64 = 4.5;
+
+#[inline]
+fn is_melisma_word_piece_syllable(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut has_alnum = false;
+    for ch in trimmed.chars() {
+        // CJK characters are written without spaces between adjacent `<span>`s (`慢` + `啊`),
+        // so they must NEVER be merged as a multi-syllable split of a single word.
+        if is_cjk_char(ch) {
+            return false;
+        }
+        if ch.is_alphanumeric() {
+            has_alnum = true;
+        }
+    }
+    has_alnum
+}
+
+#[inline]
+fn is_word_join_punct(ch: char) -> bool {
+    matches!(ch, '\'' | '’' | '-')
+}
+
+#[inline]
+fn is_pure_word_join_punct_syllable(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && trimmed.chars().all(is_word_join_punct)
+}
+
+#[inline]
+fn can_join_raw_syllables_without_ws(prev_text: &str, next_text: &str) -> bool {
+    let Some(prev_last) = prev_text.chars().last() else {
+        return false;
+    };
+    let Some(next_first) = next_text.chars().next() else {
+        return false;
+    };
+    if prev_last.is_whitespace() || next_first.is_whitespace() {
+        return false;
+    }
+    if is_cjk_char(prev_last) || is_cjk_char(next_first) {
+        return false;
+    }
+    let prev_ok = prev_last.is_alphanumeric() || is_word_join_punct(prev_last);
+    let next_ok = next_first.is_alphanumeric() || is_word_join_punct(next_first);
+    prev_ok && next_ok
+}
+
+/// Detects TTML native multi-syllable hard-split melismas at the RAW `LyricSyllable` (`<span>`)
+/// level BEFORE character splitting (never using `LyricCharUnit::sub_spans.len()`!).
+/// Any contiguous non-whitespace non-CJK word composed of `>= 2` non-pure-punctuation raw `<span>`
+/// syllables whose merged duration (`last_end - first_start`) is `>= 0.75s` marks every syllable
+/// in that word with `is_explicit_emphasis = true` and `is_sustained = true`.
+fn mark_ttml_melisma_explicit_emphasis(syllables: &mut [LyricSyllable]) {
+    let n = syllables.len();
+    let mut i = 0usize;
+    while i < n {
+        if !is_melisma_word_piece_syllable(&syllables[i].text) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut non_punct_count = 1usize;
+        while end + 1 < n {
+            let prev_txt = syllables[end].text.as_str();
+            let next_txt = syllables[end + 1].text.as_str();
+            if !can_join_raw_syllables_without_ws(prev_txt, next_txt) {
+                break;
+            }
+            if is_melisma_word_piece_syllable(next_txt) {
+                end += 1;
+                non_punct_count += 1;
+            } else if is_pure_word_join_punct_syllable(next_txt) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut eff_end = end;
+        while eff_end > start && !is_melisma_word_piece_syllable(&syllables[eff_end].text) {
+            eff_end -= 1;
+        }
+        if non_punct_count >= 2 {
+            let first_start = syllables[start..=eff_end]
+                .iter()
+                .map(|s| s.start_sec)
+                .fold(f64::INFINITY, f64::min);
+            let last_end = syllables[start..=eff_end]
+                .iter()
+                .map(|s| s.end_sec)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let merged_dur = last_end - first_start;
+            if merged_dur.is_finite() && (TTML_MELISMA_MIN_DUR_SEC..=30.0).contains(&merged_dur) {
+                for syl in &mut syllables[start..=eff_end] {
+                    syl.is_explicit_emphasis = true;
+                    syl.is_sustained = true;
+                }
+            }
+        }
+        i = end + 1;
+    }
+}
+
+fn recompute_utf16_offsets_ex(
+    text: &mut String,
+    syllables: &mut [LyricSyllable],
+    allow_auto_sustained: bool,
+) {
+    let mut rebuilt = String::new();
+    let mut u16_cursor = 0u32;
+    let last_non_empty_idx = syllables
+        .iter()
+        .rposition(|s| !s.text.trim().is_empty());
+
+    for (idx, syl) in syllables.iter_mut().enumerate() {
+        let u16_len = syl.text.encode_utf16().count() as u32;
+        syl.utf16_start = u16_cursor;
+        syl.utf16_len = u16_len;
+
+        if allow_auto_sustained {
+            let dur = syl.end_sec - syl.start_sec;
+            let is_line_end_trailing = last_non_empty_idx == Some(idx);
+            let max_dur = if is_line_end_trailing {
+                AUTO_EMPH_LINE_END_SILENCE_GUARD_SEC
+            } else {
+                AUTO_EMPH_CJK_MAX_DUR_SEC
+            };
+            let trimmed = syl.text.trim();
+            let cjk_chars = trimmed.chars().filter(|&c| is_cjk_char(c)).count();
+            let non_cjk_alpha_chars = trimmed
+                .chars()
+                .filter(|&c| !is_cjk_char(c) && c.is_alphabetic())
+                .count();
+            let sustained_by_dur = if !dur.is_finite() || dur <= 0.0 || dur > max_dur {
+                false
+            } else if cjk_chars == 1 && non_cjk_alpha_chars == 0 {
+                // Plan A raised CJK single-character auto-emphasis threshold: >= 1.35s
+                dur >= AUTO_EMPH_CJK_MIN_DUR_SEC
+            } else if cjk_chars == 0
+                && (AUTO_EMPH_LATIN_MIN_ALPHA_LEN..=AUTO_EMPH_LATIN_MAX_ALPHA_LEN)
+                    .contains(&non_cjk_alpha_chars)
+            {
+                // Plan A raised single-<span> Latin word auto-emphasis threshold:
+                // >= 1.45s AND alphabetic length 2..=8 AND avg >= 0.30s/char (single word only)
+                let is_single_word = !trimmed.chars().any(char::is_whitespace);
+                let avg_char_dur = dur / (non_cjk_alpha_chars as f64);
+                is_single_word
+                    && dur >= AUTO_EMPH_LATIN_MIN_DUR_SEC
+                    && avg_char_dur >= AUTO_EMPH_LATIN_MIN_AVG_CHAR_SEC
+            } else {
+                false
+            };
+            syl.is_sustained = syl.is_explicit_emphasis || syl.is_sustained || sustained_by_dur;
+        } else {
+            // Enhanced LRC infers ends from the next token start (not real vocal holds):
+            // NEVER set heuristic `sustained_by_dur = true`.
+            syl.is_sustained = syl.is_explicit_emphasis;
+        }
+
+        rebuilt.push_str(&syl.text);
+        u16_cursor += u16_len;
+    }
+    *text = rebuilt;
+}
+
+fn recompute_utf16_offsets(text: &mut String, syllables: &mut [LyricSyllable]) {
+    recompute_utf16_offsets_ex(text, syllables, true);
+}
+
+/// Subdivides a line `[start_sec, end_sec]` into natural grapheme/word syllables when explicitly requested
+pub fn synthesize_natural_syllables(text: &str, start_sec: f64, end_sec: f64) -> Vec<LyricSyllable> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+
+    for ch in text.chars() {
+        let is_cjk = matches!(
+            ch as u32,
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        );
+        if is_cjk {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            tokens.push(ch.to_string());
+        } else if ch.is_whitespace() {
+            cur.push(ch);
+            tokens.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let weights: Vec<f64> = tokens
+        .iter()
+        .map(|tok| {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                0.15
+            } else {
+                let c_len = trimmed.chars().count();
+                if c_len == 1
+                    && trimmed.chars().all(|c| {
+                        matches!(
+                            c as u32,
+                            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+                        )
+                    })
+                {
+                    1.0
+                } else {
+                    0.65 + (c_len as f64) * 0.14
+                }
+            }
+        })
+        .collect();
+
+    let total_w: f64 = weights.iter().sum::<f64>().max(0.01);
+    let active_span = ((end_sec - start_sec) * 0.90).clamp(0.25, 12.0);
+    let mut acc_t = start_sec;
+    let mut u16_pos = 0u32;
+    let mut out = Vec::with_capacity(tokens.len());
+
+    for (tok, w) in tokens.into_iter().zip(weights.into_iter()) {
+        let dur = active_span * (w / total_w);
+        let u16_len = tok.encode_utf16().count() as u32;
+        out.push(LyricSyllable {
+            text: tok,
+            start_sec: acc_t,
+            end_sec: acc_t + dur,
+            utf16_start: u16_pos,
+            utf16_len: u16_len,
+            is_sustained: false,
+            is_explicit_emphasis: false,
+        });
+        acc_t += dur;
+        u16_pos += u16_len;
+    }
+    out
+}
+
+/// Strips nested `<span ttm:role="x-translation">` and `<span ttm:role="x-roman">` blocks from a TTML fragment.
+fn strip_ttml_aux_role_spans(fragment: &str) -> String {
+    let mut cleaned = String::with_capacity(fragment.len());
+    let mut cursor = 0usize;
+    while let Some(rel_open) = fragment[cursor..].find("<span") {
+        let open_idx = cursor + rel_open;
+        cleaned.push_str(&fragment[cursor..open_idx]);
+        let Some(rel_gt) = fragment[open_idx..].find('>') else {
+            cleaned.push_str(&fragment[open_idx..]);
+            cursor = fragment.len();
+            break;
+        };
+        let head = &fragment[open_idx..open_idx + rel_gt + 1];
+        let role = extract_xml_attr(head, "ttm:role")
+            .or_else(|| extract_xml_attr(head, "role"))
+            .unwrap_or("");
+        if role == "x-translation" || role == "x-roman" {
+            if head.ends_with("/>") {
+                cursor = open_idx + rel_gt + 1;
+                continue;
+            }
+            let mut depth = 1i32;
+            let mut scan = open_idx + rel_gt + 1;
+            while scan < fragment.len() {
+                if fragment[scan..].starts_with("<span") {
+                    let sub_self_close = fragment[scan..]
+                        .find('>')
+                        .is_some_and(|g| fragment[scan..scan + g + 1].ends_with("/>"));
+                    if !sub_self_close {
+                        depth += 1;
+                    }
+                    scan += 5;
+                } else if fragment[scan..].starts_with("</span>") {
+                    depth -= 1;
+                    scan += 7;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    let ch_len = fragment[scan..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    scan += ch_len;
+                }
+            }
+            cursor = scan;
+        } else {
+            cleaned.push_str(head);
+            cursor = open_idx + rel_gt + 1;
+        }
+    }
+    if cursor < fragment.len() {
+        cleaned.push_str(&fragment[cursor..]);
+    }
+    cleaned
+}
+
+/// Parses Apple Music / AMLL TTML XML into `ParsedLyrics` (supporting syllable spans, x-bg backing vocals, x-translation, x-roman stripping, duet agents, and songwriters)
+pub fn parse_ttml_lyrics(ttml: &str, source_label: &str) -> Option<ParsedLyrics> {
+    static P_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<p\b([^>]*)>(.*?)</p>").expect("valid p regex"));
+    static STYLE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"(?s)<style\b([^>]*)/?>").expect("valid style regex"));
+    static SW_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?s)<songwriter\b[^>]*>(.*?)</songwriter>").expect("valid songwriter regex")
+    });
+    static TRANSLATIONS_CONTAINER_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?s)<translations(?:\s[^>]*?[^/])?>(.*?)</translations>")
+            .expect("valid translations container regex")
+    });
+    static TRANSLATION_LANG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?s)<translation(?:\s([^>]*?[^/]))?>(.*?)</translation>")
+            .expect("valid translation regex")
+    });
+    static TRANS_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?s)<text\b[^>]*\bfor=["']([^"']+)["'][^>]*>(.*?)</text>"#)
+            .expect("valid trans text regex")
+    });
+
+    let ttml = ttml.trim_start_matches('\u{feff}');
+
+    // Reject unsynced static TTML (`itunes:timing="None"`) when no timed `<p>` or `<span>` exists
+    if let Some(tt_open) = ttml.find("<tt") {
+        if let Some(tt_gt) = ttml[tt_open..].find('>') {
+            let tt_head = &ttml[tt_open..tt_open + tt_gt + 1];
+            if extract_xml_attr(tt_head, "itunes:timing")
+                .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut songwriters = Vec::new();
+    for cap in SW_RE.captures_iter(ttml) {
+        let name = strip_all_xml_tags(&cap[1]).trim().to_string();
+        if !name.is_empty() && !songwriters.contains(&name) {
+            songwriters.push(name);
+        }
+    }
+
+    // Collect any `<style xml:id="..." tts:fontWeight="bold" .../>` emphasis style IDs declared in `<styling>`
+    let mut emph_style_ids: Vec<String> = Vec::new();
+    for s_cap in STYLE_RE.captures_iter(ttml) {
+        let s_attrs = &s_cap[1];
+        if attrs_have_explicit_emphasis(s_attrs, &[]) {
+            if let Some(id) = extract_xml_attr(s_attrs, "xml:id")
+                .or_else(|| extract_xml_attr(s_attrs, "id"))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if !emph_style_ids.iter().any(|existing| existing == id) {
+                    emph_style_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    // Header `<translations><translation><text for="L1">...` map by `itunes:key`:
+    // STRICTLY scoped inside `<translations>...</translations>` so `<transliterations>` Romaji
+    // (`muteki no egao de...`) NEVER leaks into `header_translations`!
+    let mut zh_header_translations: HashMap<String, String> = HashMap::new();
+    let mut any_header_translations: HashMap<String, String> = HashMap::new();
+    for c_cap in TRANSLATIONS_CONTAINER_RE.captures_iter(ttml) {
+        let tr_container = &c_cap[1];
+        let mut had_lang_blocks = false;
+        for t_cap in TRANSLATION_LANG_RE.captures_iter(tr_container) {
+            had_lang_blocks = true;
+            let t_attrs = t_cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let t_body = &t_cap[2];
+            let is_zh = extract_xml_attr(t_attrs, "xml:lang")
+                .or_else(|| extract_xml_attr(t_attrs, "lang"))
+                .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("zh"));
+            for cap in TRANS_BLOCK_RE.captures_iter(t_body) {
+                let key = cap[1].trim().to_string();
+                let val = strip_all_xml_tags(&cap[2]).trim().to_string();
+                if !key.is_empty() && !val.is_empty() {
+                    if is_zh {
+                        zh_header_translations.entry(key.clone()).or_insert(val.clone());
+                    }
+                    any_header_translations.entry(key).or_insert(val);
+                }
+            }
+        }
+        if !had_lang_blocks {
+            for cap in TRANS_BLOCK_RE.captures_iter(tr_container) {
+                let key = cap[1].trim().to_string();
+                let val = strip_all_xml_tags(&cap[2]).trim().to_string();
+                if !key.is_empty() && !val.is_empty() {
+                    any_header_translations.entry(key).or_insert(val);
+                }
+            }
+        }
+    }
+    let header_translations = if !zh_header_translations.is_empty() {
+        zh_header_translations
+    } else {
+        any_header_translations
+    };
+
+    let mut primary_agent: Option<String> = None;
+    let mut any_word_sync = false;
+    let mut lines = Vec::new();
+
+    for cap in P_RE.captures_iter(ttml) {
+        let p_attrs = &cap[1];
+        let mut p_body = cap[2].to_string();
+
+        let p_begin = extract_xml_attr(p_attrs, "begin").and_then(parse_timestamp_str);
+        let p_dur = extract_xml_attr(p_attrs, "dur").and_then(parse_timestamp_str);
+        let p_end = extract_xml_attr(p_attrs, "end")
+            .and_then(parse_timestamp_str)
+            .or_else(|| p_begin.zip(p_dur).map(|(b, d)| b + d).filter(|v| v.is_finite()));
+        let itunes_key = extract_xml_attr(p_attrs, "itunes:key").map(|s| s.to_string());
+        let agent = extract_xml_attr(p_attrs, "ttm:agent").map(|s| s.to_string());
+
+        let is_duet_secondary = if let Some(ref ag) = agent {
+            if ag == "v2" || ag == "v2000" {
+                true
+            } else if let Some(ref prim) = primary_agent {
+                prim != ag
+            } else {
+                primary_agent = Some(ag.clone());
+                false
+            }
+        } else {
+            false
+        };
+
+        let p_outer_emph = attrs_have_explicit_emphasis(p_attrs, &emph_style_ids);
+
+        let mut inline_translation: Option<String> = None;
+        let mut bg_syllables: Vec<LyricSyllable> = Vec::new();
+        let mut bg_open_end_indices: Vec<usize> = Vec::new();
+        let mut bg_untimed_parts: Vec<String> = Vec::new();
+        let mut bg_explicit_end: Option<f64> = None;
+
+        // Extract nested `<span ttm:role="x-translation">`, `<span ttm:role="x-bg">`, and strip `<span ttm:role="x-roman">`,
+        // while tracking outer emphasis stack so `<span tts:fontWeight="bold"><span ttm:role="x-bg">...</span></span>` inherits too!
+        let mut cleaned_body = String::with_capacity(p_body.len());
+        let mut outer_emph_stack: Vec<bool> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < p_body.len() {
+            let Some(rel_lt) = p_body[cursor..].find('<') else {
+                cleaned_body.push_str(&p_body[cursor..]);
+                break;
+            };
+            let lt_idx = cursor + rel_lt;
+            cleaned_body.push_str(&p_body[cursor..lt_idx]);
+            let Some(rel_gt) = p_body[lt_idx..].find('>') else {
+                cleaned_body.push_str(&p_body[lt_idx..]);
+                break;
+            };
+            let tag_end = lt_idx + rel_gt + 1;
+            let head = &p_body[lt_idx..tag_end];
+            if is_ttml_span_close_tag(head) {
+                outer_emph_stack.pop();
+                cleaned_body.push_str(head);
+                cursor = tag_end;
+                continue;
+            }
+            if is_ttml_span_open_tag(head) {
+                let role = extract_xml_attr(head, "ttm:role")
+                    .or_else(|| extract_xml_attr(head, "role"))
+                    .unwrap_or("");
+                let self_close = is_self_closing_xml_tag(head);
+                if role == "x-translation" || role == "x-bg" || role == "x-roman" {
+                    if self_close {
+                        cursor = tag_end;
+                        continue;
+                    }
+                    // Find matching `</span>` accounting for nested syllable `<span>` inside `x-bg` / `x-roman`!
+                    let mut depth = 1i32;
+                    let mut scan = tag_end;
+                    let inner_start = scan;
+                    let mut inner_end = p_body.len();
+                    while scan < p_body.len() {
+                        if let Some(sub_rel_lt) = p_body[scan..].find('<') {
+                            let sub_lt = scan + sub_rel_lt;
+                            let Some(sub_rel_gt) = p_body[sub_lt..].find('>') else {
+                                scan = p_body.len();
+                                break;
+                            };
+                            let sub_end = sub_lt + sub_rel_gt + 1;
+                            let sub_tag = &p_body[sub_lt..sub_end];
+                            if is_ttml_span_open_tag(sub_tag) {
+                                if !is_self_closing_xml_tag(sub_tag) {
+                                    depth += 1;
+                                }
+                            } else if is_ttml_span_close_tag(sub_tag) {
+                                depth -= 1;
+                                if depth == 0 {
+                                    inner_end = sub_lt;
+                                    scan = sub_end;
+                                    break;
+                                }
+                            }
+                            scan = sub_end;
+                        } else {
+                            scan = p_body.len();
+                        }
+                    }
+                    let inner = &p_body[inner_start..inner_end];
+                    if role == "x-translation" {
+                        let tr = strip_all_xml_tags(inner).trim().to_string();
+                        if !tr.is_empty() {
+                            inline_translation = Some(tr);
+                        }
+                    } else if role == "x-bg" {
+                        let inherited_bg_emph = p_outer_emph
+                            || outer_emph_stack.last().copied().unwrap_or(false)
+                            || attrs_have_explicit_emphasis(head, &emph_style_ids);
+                        let bg_tag_begin =
+                            extract_xml_attr(head, "begin").and_then(parse_timestamp_str);
+                        let bg_tag_dur =
+                            extract_xml_attr(head, "dur").and_then(parse_timestamp_str);
+                        let bg_tag_end = extract_xml_attr(head, "end")
+                            .and_then(parse_timestamp_str)
+                            .or_else(|| {
+                                bg_tag_begin
+                                    .zip(bg_tag_dur)
+                                    .map(|(b, d)| b + d)
+                                    .filter(|v| v.is_finite())
+                            });
+                        if let Some(te) = bg_tag_end {
+                            bg_explicit_end =
+                                Some(bg_explicit_end.map_or(te, |prev| prev.max(te)));
+                        }
+                        let bg_vocal_only = strip_ttml_aux_role_spans(inner);
+                        let mut bg_syls = parse_ttml_inline_spans_ex(
+                            &bg_vocal_only,
+                            inherited_bg_emph,
+                            &emph_style_ids,
+                        );
+                        if bg_syls.is_empty() {
+                            let raw_bg = strip_all_xml_tags(&bg_vocal_only).trim().to_string();
+                            if !raw_bg.is_empty() {
+                                if let Some(b) = bg_tag_begin {
+                                    let e = match bg_tag_end {
+                                        Some(te) => te.max(b + 0.05),
+                                        None => {
+                                            // Defer `p_end` fallback until after `<p>`-relative
+                                            // normalization so relative `begin` never mixes with
+                                            // absolute `p_end`.
+                                            bg_open_end_indices.push(bg_syllables.len());
+                                            b + 0.05
+                                        }
+                                    };
+                                    bg_syls.push(LyricSyllable {
+                                        text: raw_bg,
+                                        start_sec: b,
+                                        end_sec: e,
+                                        utf16_start: 0,
+                                        utf16_len: 0,
+                                        is_sustained: inherited_bg_emph,
+                                        is_explicit_emphasis: inherited_bg_emph,
+                                    });
+                                } else {
+                                    bg_untimed_parts.push(raw_bg);
+                                }
+                            }
+                        }
+                        if !bg_syls.is_empty() {
+                            if let Some(prev_last) = bg_syllables.last_mut() {
+                                let needs_sp = !prev_last.text.ends_with(char::is_whitespace)
+                                    && !bg_syls[0].text.starts_with(char::is_whitespace);
+                                if needs_sp {
+                                    prev_last.text.push(' ');
+                                }
+                            }
+                            bg_syllables.extend(bg_syls);
+                        }
+                    }
+                    cursor = scan;
+                    continue;
+                }
+                if !self_close {
+                    let parent_emph = outer_emph_stack.last().copied().unwrap_or(false);
+                    let cur_emph =
+                        parent_emph || attrs_have_explicit_emphasis(head, &emph_style_ids);
+                    outer_emph_stack.push(cur_emph);
+                }
+            }
+            cleaned_body.push_str(head);
+            cursor = tag_end;
+        }
+        p_body = cleaned_body;
+
+        let mut syllables = parse_ttml_inline_spans_ex(&p_body, p_outer_emph, &emph_style_ids);
+        let has_word = !syllables.is_empty();
+        if has_word {
+            // Normalize `<p>`-relative span timestamps if authored relative to `p_begin`
+            if let Some(pb) = p_begin.filter(|&v| v > 1.0) {
+                let first_s = syllables[0].start_sec;
+                let last_e = syllables.last().map(|s| s.end_sec).unwrap_or(first_s);
+                let p_span = p_end.map(|pe| (pe - pb).max(0.5)).unwrap_or(15.0);
+                if first_s + 0.5 < pb && last_e <= p_span + 0.5 {
+                    let main_span = p_end
+                        .map(|pe| (pe - pb).max(0.5))
+                        .unwrap_or_else(|| last_e.max(0.5));
+                    let bg_rel_cap = (main_span + 10.0).max(15.5);
+                    for s in &mut syllables {
+                        s.start_sec += pb;
+                        s.end_sec += pb;
+                    }
+                    // Decide `<p>`-relative shifting for `bg_syllables` atomically as a group so
+                    // small `p_begin` never splits a multi-syllable `x-bg` phrase or misses
+                    // relative `x-bg` starting past `p_begin`, while already-absolute `x-bg` is
+                    // never double-shifted.
+                    let bg_should_shift = if bg_syllables.is_empty() {
+                        false
+                    } else {
+                        let bg_min_s = bg_syllables
+                            .iter()
+                            .map(|bs| bs.start_sec)
+                            .fold(f64::INFINITY, f64::min);
+                        let bg_max_e = bg_syllables
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, bs)| {
+                                if bg_open_end_indices.contains(&idx) {
+                                    bs.start_sec
+                                } else {
+                                    bs.end_sec
+                                }
+                            })
+                            .fold(0.0f64, f64::max);
+                        bg_max_e <= bg_rel_cap
+                            && (bg_min_s + 0.5 < pb || bg_min_s <= main_span + 0.5)
+                    };
+                    if bg_should_shift {
+                        for bs in &mut bg_syllables {
+                            bs.start_sec += pb;
+                            bs.end_sec += pb;
+                        }
+                    }
+                    if let Some(be) = bg_explicit_end.as_mut() {
+                        let shift_be = if bg_syllables.is_empty() {
+                            *be <= bg_rel_cap && (*be < pb || pb <= main_span + 2.0)
+                        } else {
+                            bg_should_shift && *be <= bg_rel_cap
+                        };
+                        if shift_be {
+                            *be += pb;
+                        }
+                    }
+                }
+            }
+            any_word_sync = true;
+        }
+
+        for idx in bg_open_end_indices {
+            if let Some(bs) = bg_syllables.get_mut(idx) {
+                bs.end_sec = p_end
+                    .unwrap_or(bs.start_sec + 2.0)
+                    .max(bs.start_sec + 0.05);
+            }
+        }
+
+        // Finalize attached background vocals (`x-bg`) after timestamp normalization so UTF-16
+        // offsets and `bg_text` remain 100% aligned even across multiple `x-bg` blocks!
+        let mut bg_text_opt: Option<String> = None;
+        if !bg_syllables.is_empty() {
+            while bg_syllables.first().is_some_and(|s| s.text.trim().is_empty()) {
+                bg_syllables.remove(0);
+            }
+            while bg_syllables.last().is_some_and(|s| s.text.trim().is_empty()) {
+                bg_syllables.pop();
+            }
+            if let Some(first_bg) = bg_syllables.first_mut() {
+                first_bg.text = first_bg.text.trim_start().to_string();
+            }
+            if let Some(last_bg) = bg_syllables.last_mut() {
+                last_bg.text = last_bg.text.trim_end().to_string();
+            }
+            if !bg_syllables.is_empty() {
+                mark_ttml_melisma_explicit_emphasis(&mut bg_syllables);
+                let mut bg_str = String::new();
+                recompute_utf16_offsets(&mut bg_str, &mut bg_syllables);
+                if !bg_str.trim().is_empty() {
+                    bg_text_opt = Some(bg_str);
+                } else {
+                    bg_syllables.clear();
+                }
+            }
+        } else if !bg_untimed_parts.is_empty() {
+            let joined = bg_untimed_parts.join(" ");
+            if !joined.trim().is_empty() {
+                bg_text_opt = Some(joined);
+            }
+        }
+
+        let bg_max_end = bg_syllables
+            .iter()
+            .filter(|s| s.end_sec.is_finite())
+            .map(|s| s.end_sec)
+            .chain(bg_explicit_end.into_iter().filter(|v| v.is_finite()))
+            .reduce(f64::max);
+
+        let mut main_text = String::new();
+        let (start_sec, end_sec) = if has_word {
+            mark_ttml_melisma_explicit_emphasis(&mut syllables);
+            recompute_utf16_offsets(&mut main_text, &mut syllables);
+            let s0 = p_begin.unwrap_or_else(|| syllables.first().map(|s| s.start_sec).unwrap_or(0.0));
+            let main_last_end = syllables.last().map(|s| s.end_sec).unwrap_or(s0 + 3.0);
+            let s1_base = p_end.map(|pe| pe.max(main_last_end)).unwrap_or(main_last_end);
+            let s1 = bg_max_end.map_or(s1_base, |be| s1_base.max(be));
+            (s0, s1.max(s0 + 0.1))
+        } else {
+            main_text = strip_all_xml_tags(&p_body).trim().to_string();
+            let s0 = match p_begin {
+                Some(v) => v,
+                None => continue,
+            };
+            let s1_base = p_end.unwrap_or(s0 + 4.0).max(s0 + 0.25);
+            let s1 = bg_max_end.map_or(s1_base, |be| s1_base.max(be));
+            (s0, s1)
+        };
+
+        if main_text.trim().is_empty() {
+            continue;
+        }
+
+        let translation = inline_translation.or_else(|| {
+            itunes_key
+                .as_ref()
+                .and_then(|k| header_translations.get(k).cloned())
+        });
+
+        let is_rtl = contains_rtl_chars(&main_text);
+        let (word_cjk_units, char_units) = if has_word {
+            (
+                build_word_cjk_units_from_syllables(&syllables),
+                build_char_units_from_syllables(&syllables),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let bg_word_cjk_units = build_word_cjk_units_from_syllables(&bg_syllables);
+        let bg_char_units = build_char_units_from_syllables(&bg_syllables);
+        lines.push(LyricLine {
+            start_sec,
+            end_sec,
+            text: main_text,
+            syllables,
+            word_cjk_units,
+            char_units,
+            has_word_sync: has_word,
+            bg_text: bg_text_opt,
+            bg_syllables,
+            bg_word_cjk_units,
+            bg_char_units,
+            translation,
+            is_duet_secondary,
+            is_rtl,
+        });
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+    // Cap line-only TTML `end_sec` cleanly when no explicit `end` was authored (never truncating timed `x-bg`!)
+    for i in 0..lines.len().saturating_sub(1) {
+        if !lines[i].has_word_sync {
+            let ns = lines[i + 1].start_sec;
+            let bg_floor = lines[i]
+                .bg_time_range()
+                .map(|(_, e)| e)
+                .unwrap_or(lines[i].start_sec + 0.25);
+            if lines[i].end_sec > ns {
+                lines[i].end_sec = ns.max(lines[i].start_sec + 0.25).max(bg_floor);
+            }
+        }
+    }
+
+    Some(ParsedLyrics {
+        source_name: source_label.to_string(),
+        is_syllable_synced: any_word_sync,
+        lines,
+        songwriters,
+    })
+}
+
+#[inline]
+fn is_ttml_span_open_tag(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    if b.len() < 6 || b[0] != b'<' || !b[1..5].eq_ignore_ascii_case(b"span") {
+        return false;
+    }
+    matches!(b[5], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+}
+
+#[inline]
+fn is_ttml_span_close_tag(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    if b.len() < 7 || b[0] != b'<' || b[1] != b'/' || !b[2..6].eq_ignore_ascii_case(b"span") {
+        return false;
+    }
+    matches!(b[6], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+}
+
+#[inline]
+fn is_self_closing_xml_tag(tag: &str) -> bool {
+    let trimmed = tag.trim_end();
+    trimmed.ends_with("/>")
+}
+
+fn attrs_have_explicit_emphasis(attrs: &str, emph_style_ids: &[String]) -> bool {
+    let lower_attrs = attrs.to_ascii_lowercase();
+    if lower_attrs.contains("emphasis") {
+        let explicit_none = extract_xml_attr(attrs, "tts:textEmphasis")
+            .or_else(|| extract_xml_attr(attrs, "textEmphasis"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+        if !explicit_none {
+            return true;
+        }
+    }
+    if extract_xml_attr(attrs, "tts:fontStyle")
+        .or_else(|| extract_xml_attr(attrs, "fontStyle"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("oblique")
+        })
+    {
+        return true;
+    }
+    if extract_xml_attr(attrs, "tts:fontWeight")
+        .or_else(|| extract_xml_attr(attrs, "fontWeight"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("bold")
+                || t.eq_ignore_ascii_case("bolder")
+                || t.parse::<u32>().is_ok_and(|w| w >= 600)
+        })
+    {
+        return true;
+    }
+    if extract_xml_attr(attrs, "ttm:role")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("x-emphasis"))
+    {
+        return true;
+    }
+    if !emph_style_ids.is_empty() {
+        if let Some(style_val) = extract_xml_attr(attrs, "style") {
+            if style_val
+                .split_whitespace()
+                .any(|tok| emph_style_ids.iter().any(|id| id == tok))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_inter_span_xml_text(raw: &str) -> String {
+    let unescaped = unescape_xml_entities(raw);
+    let mut norm = String::with_capacity(unescaped.len());
+    let mut prev_ws = false;
+    for ch in unescaped.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                norm.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
+            norm.push(ch);
+        }
+    }
+    norm
+}
+
+/// Proper recursive/stack-based TTML inline `<span>` traversal:
+/// - Propagates explicit emphasis (`tts:fontWeight="bold"`, `tts:fontStyle="italic"`,
+///   emphasis attributes, or `<style>` emphasis IDs) from ANY outer `<span>` (or `<p>`)
+///   down to all nested `<span begin="..." end="...">` syllable/word children!
+/// - Also supports inner untimed emphasis spans nested inside a timed `<span>`!
+/// - Preserves inter-span whitespace & punctuation verbatim and skips excluded auxiliary role subtrees.
+fn parse_ttml_inline_spans_ex(
+    fragment: &str,
+    inherited_emph: bool,
+    emph_style_ids: &[String],
+) -> Vec<LyricSyllable> {
+    struct SpanFrame {
+        emph: bool,
+        skip_subtree: bool,
+        timing: Option<(f64, f64)>,
+        emitted_child_syllable: bool,
+        own_text: String,
+        child_untimed_emph: bool,
+    }
+
+    let mut out: Vec<LyricSyllable> = Vec::new();
+    let mut stack: Vec<SpanFrame> = Vec::new();
+    let mut pending_prefix = String::new();
+    let mut pending_inter_text = String::new();
+
+    let flush_inter_text = |out: &mut Vec<LyricSyllable>, pending_inter: &mut String| {
+        if !pending_inter.is_empty() {
+            if let Some(prev) = out.last_mut() {
+                prev.text.push_str(pending_inter);
+            }
+            pending_inter.clear();
+        }
+    };
+
+    let mut pos = 0usize;
+    while pos < fragment.len() {
+        if fragment[pos..].starts_with("<!--") {
+            if let Some(end_rel) = fragment[pos + 4..].find("-->") {
+                pos += 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let next_lt = fragment[pos..].find('<');
+        let text_end = match next_lt {
+            Some(rel) => pos + rel,
+            None => fragment.len(),
+        };
+        if text_end > pos {
+            let raw_chunk = &fragment[pos..text_end];
+            let in_skip = stack.last().is_some_and(|f| f.skip_subtree);
+            if !in_skip {
+                let top_emph = stack.last().map(|f| f.emph).unwrap_or(inherited_emph);
+                let active_timed_idx = stack
+                    .iter()
+                    .rposition(|f| f.timing.is_some());
+                if let Some(t_idx) = active_timed_idx.filter(|&idx| !stack[idx].emitted_child_syllable)
+                {
+                    let unescaped = unescape_xml_entities(raw_chunk);
+                    if !unescaped.is_empty() {
+                        if top_emph && !unescaped.trim().is_empty() {
+                            stack[t_idx].child_untimed_emph = true;
+                        }
+                        stack[t_idx].own_text.push_str(&unescaped);
+                    }
+                } else {
+                    let norm = normalize_inter_span_xml_text(raw_chunk);
+                    if !norm.is_empty() {
+                        if !out.is_empty() {
+                            pending_inter_text.push_str(&norm);
+                        } else {
+                            let lead = norm.trim_start();
+                            if !lead.is_empty() {
+                                pending_prefix.push_str(lead);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = text_end;
+            continue;
+        }
+
+        // Handle `<...>` XML tag starting at `pos`
+        let Some(gt_rel) = fragment[pos..].find('>') else {
+            break;
+        };
+        let tag_end = pos + gt_rel + 1;
+        let tag = &fragment[pos..tag_end];
+        pos = tag_end;
+
+        if is_ttml_span_open_tag(tag) {
+            if is_self_closing_xml_tag(tag) {
+                continue;
+            }
+            let attrs_end = tag.len().saturating_sub(1);
+            let attrs = &tag[5..attrs_end];
+            let parent_skip = stack.last().is_some_and(|f| f.skip_subtree);
+            let role = extract_xml_attr(attrs, "ttm:role")
+                .or_else(|| extract_xml_attr(attrs, "role"))
+                .unwrap_or("");
+            let skip_subtree =
+                parent_skip || role == "x-translation" || role == "x-bg" || role == "x-roman";
+            let parent_emph = stack.last().map(|f| f.emph).unwrap_or(inherited_emph);
+            let self_emph = !skip_subtree && attrs_have_explicit_emphasis(attrs, emph_style_ids);
+            let emph = parent_emph || self_emph;
+            let timing = if skip_subtree {
+                None
+            } else {
+                extract_xml_attr(attrs, "begin")
+                    .and_then(parse_timestamp_str)
+                    .map(|b| {
+                        let e = extract_xml_attr(attrs, "end")
+                            .and_then(parse_timestamp_str)
+                            .or_else(|| {
+                                extract_xml_attr(attrs, "dur")
+                                    .and_then(parse_timestamp_str)
+                                    .map(|d| b + d)
+                                    .filter(|v| v.is_finite())
+                            })
+                            .unwrap_or(b + 0.22);
+                        (b, e.max(b + 0.03))
+                    })
+            };
+            if timing.is_some() {
+                flush_inter_text(&mut out, &mut pending_inter_text);
+            }
+            stack.push(SpanFrame {
+                emph,
+                skip_subtree,
+                timing,
+                emitted_child_syllable: false,
+                own_text: String::new(),
+                child_untimed_emph: false,
+            });
+        } else if is_ttml_span_close_tag(tag) {
+            if let Some(frame) = stack.pop() {
+                if !frame.skip_subtree && !frame.emitted_child_syllable {
+                    if let Some((b, e)) = frame.timing {
+                        let mut txt = frame.own_text;
+                        if !pending_prefix.is_empty() {
+                            pending_prefix.push_str(&txt);
+                            txt = std::mem::take(&mut pending_prefix);
+                        }
+                        if !txt.is_empty() {
+                            flush_inter_text(&mut out, &mut pending_inter_text);
+                            let explicit_emph = frame.emph || frame.child_untimed_emph;
+                            out.push(LyricSyllable {
+                                text: txt,
+                                start_sec: b,
+                                end_sec: e,
+                                utf16_start: 0,
+                                utf16_len: 0,
+                                is_sustained: explicit_emph,
+                                is_explicit_emphasis: explicit_emph,
+                            });
+                            for anc in &mut stack {
+                                if anc.timing.is_some() {
+                                    anc.emitted_child_syllable = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Any other inline XML tag (e.g. `<br/>`, `<ruby>`) is ignored cleanly
+    }
+
+    let tail = pending_inter_text.trim_end();
+    if !tail.is_empty() {
+        if let Some(last) = out.last_mut() {
+            last.text.push_str(tail);
+        }
+    }
+    out
+}
+
+/// Parses NetEase Cloud Music word-by-word YRC (`[lineStartMs,lineDurMs](wStartMs,wDurMs,0)字...`) + optional `tlyric`
+pub fn parse_yrc_lyrics(yrc: &str, tlyric: Option<&str>) -> Option<ParsedLyrics> {
+    static LINE_HDR_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").expect("valid yrc line regex"));
+    static WORD_TAG_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"\((\d+),(\d+),[^\)]*\)").expect("valid yrc word tag regex"));
+
+    let yrc = yrc.trim_start_matches('\u{feff}');
+    // Intentionally do NOT apply community `[offset:...]` tags (`0x22b047` / `0x22f379`)
+    let trans_map = tlyric.map(parse_lrc_timestamp_map).unwrap_or_default();
+    let mut trans_used = vec![false; trans_map.len()];
+    let mut trans_align = MonotonicTransCursor::default();
+    let mut lines = Vec::new();
+
+    for raw_line in yrc.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('{') {
+            continue;
+        }
+        let Some(cap) = LINE_HDR_RE.captures(trimmed) else {
+            continue;
+        };
+        let Ok(line_start_ms) = cap[1].parse::<f64>() else {
+            continue;
+        };
+        if !line_start_ms.is_finite() || line_start_ms < 0.0 {
+            continue;
+        }
+        let line_dur_ms: f64 = cap[2]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(2500.0);
+        let rest = &cap[3];
+
+        let tag_caps: Vec<_> = WORD_TAG_RE.captures_iter(rest).collect();
+        let mut syllables = Vec::with_capacity(tag_caps.len());
+        for idx in 0..tag_caps.len() {
+            let full_m = tag_caps[idx].get(0).unwrap();
+            let Some(ws_ms) = tag_caps[idx][1]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            else {
+                continue;
+            };
+            let wd_ms: f64 = tag_caps[idx][2]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(200.0);
+            let txt_start = full_m.end();
+            let txt_end = tag_caps
+                .get(idx + 1)
+                .map(|nc| nc.get(0).unwrap().start())
+                .unwrap_or(rest.len());
+            let w_txt = rest[txt_start..txt_end].to_string();
+            if w_txt.is_empty() {
+                continue;
+            }
+            let s0 = (ws_ms / 1000.0).max(0.0);
+            let s1 = ((ws_ms + wd_ms.max(30.0)) / 1000.0).max(s0 + 0.03);
+            if !s0.is_finite() || !s1.is_finite() {
+                continue;
+            }
+            syllables.push(LyricSyllable {
+                text: w_txt,
+                start_sec: s0,
+                end_sec: s1,
+                utf16_start: 0,
+                utf16_len: 0,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            });
+        }
+
+        if syllables.is_empty() {
+            continue;
+        }
+        let mut main_text = String::new();
+        recompute_utf16_offsets(&mut main_text, &mut syllables);
+        if main_text.trim().is_empty() {
+            continue;
+        }
+        let start_sec = (line_start_ms / 1000.0).max(0.0);
+        let raw_end_sec = ((line_start_ms + line_dur_ms.max(150.0)) / 1000.0).max(start_sec + 0.15);
+        if !start_sec.is_finite() || !raw_end_sec.is_finite() {
+            continue;
+        }
+        let max_syl_end = syllables
+            .iter()
+            .map(|s| s.end_sec)
+            .filter(|v| v.is_finite())
+            .fold(start_sec, f64::max);
+        let end_sec = raw_end_sec.max(max_syl_end);
+        let translation = find_closest_translation_monotonic_with_cursor(
+            &trans_map,
+            &mut trans_used,
+            &mut trans_align,
+            start_sec,
+            1.35,
+        );
+        let is_rtl = contains_rtl_chars(&main_text);
+        let word_cjk_units = build_word_cjk_units_from_syllables(&syllables);
+        let char_units = build_char_units_from_syllables(&syllables);
+
+        lines.push(LyricLine {
+            start_sec,
+            end_sec,
+            text: main_text,
+            syllables,
+            word_cjk_units,
+            char_units,
+            has_word_sync: true,
+            bg_text: None,
+            bg_syllables: Vec::new(),
+            bg_word_cjk_units: Vec::new(),
+            bg_char_units: Vec::new(),
+            translation,
+            is_duet_secondary: false,
+            is_rtl,
+        });
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    lines.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+    Some(ParsedLyrics {
+        source_name: "逐字同步歌词".to_string(),
+        is_syllable_synced: true,
+        lines,
+        songwriters: Vec::new(),
+    })
+}
+
+fn parse_lrc_timestamp_map_with_clears(lrc: &str) -> (Vec<(f64, String)>, Vec<f64>) {
+    static TAG_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"\[(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)\]").expect("lrc tag re"));
+
+    let lrc = lrc.trim_start_matches('\u{feff}');
+    // Intentionally do NOT apply community `[offset:...]` tags (`0x22b047` — prevents bogus uploader offsets!)
+    let mut out = Vec::new();
+    let mut clears = Vec::new();
+    for raw in lrc.lines() {
+        let mut times = Vec::new();
+        let mut last_end = 0usize;
+        for cap in TAG_RE.captures_iter(raw) {
+            let m = cap.get(0).unwrap();
+            last_end = m.end();
+            let fixed = if cap[1].matches(':').count() == 2 {
+                let p: Vec<&str> = cap[1].split(':').collect();
+                format!("{}:{}.{}", p[0], p[1], p[2])
+            } else {
+                cap[1].to_string()
+            };
+            if let Some(t) = parse_timestamp_str(&fixed) {
+                times.push(t.max(0.0));
+            }
+        }
+        if times.is_empty() {
+            continue;
+        }
+        let body = raw[last_end..].trim();
+        if body.is_empty() {
+            clears.extend(times);
+            continue;
+        }
+        if body == "//" {
+            continue;
+        }
+        for t in times {
+            out.push((t, body.to_string()));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    clears.sort_by(|a, b| a.total_cmp(b));
+    (out, clears)
+}
+
+fn parse_lrc_timestamp_map(lrc: &str) -> Vec<(f64, String)> {
+    parse_lrc_timestamp_map_with_clears(lrc).0
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MonotonicTransCursor {
+    cursor: usize,
+    prev_target: f64,
+}
+
+impl Default for MonotonicTransCursor {
+    fn default() -> Self {
+        Self {
+            cursor: 0,
+            prev_target: f64::NEG_INFINITY,
+        }
+    }
+}
+
+/// O(L + T) amortized two-pointer monotonic translation alignment on sorted `trans` timestamps.
+/// Falls back cleanly to O(log T) `partition_point` if a malformed file ever emits an out-of-order line.
+fn find_closest_translation_monotonic_with_cursor(
+    trans: &[(f64, String)],
+    used: &mut [bool],
+    state: &mut MonotonicTransCursor,
+    target_sec: f64,
+    max_diff_sec: f64,
+) -> Option<String> {
+    if trans.is_empty() {
+        return None;
+    }
+    let min_t = target_sec - max_diff_sec;
+    let max_t = target_sec + max_diff_sec;
+
+    if target_sec < state.prev_target {
+        state.cursor = trans.partition_point(|(t, _)| *t < min_t);
+    } else {
+        while state.cursor < trans.len()
+            && (used.get(state.cursor).copied().unwrap_or(false) || trans[state.cursor].0 < min_t)
+        {
+            state.cursor += 1;
+        }
+    }
+    state.prev_target = target_sec;
+
+    let mut best: Option<(f64, usize)> = None;
+    let mut idx = state.cursor;
+    while idx < trans.len() {
+        let t = trans[idx].0;
+        if t > max_t {
+            break;
+        }
+        if !used.get(idx).copied().unwrap_or(false) {
+            let diff = (t - target_sec).abs();
+            if diff <= max_diff_sec && best.is_none_or(|(bd, _)| diff < bd) {
+                best = Some((diff, idx));
+            }
+        }
+        idx += 1;
+    }
+
+    if let Some((_, best_idx)) = best {
+        if let Some(u) = used.get_mut(best_idx) {
+            *u = true;
+        }
+        while state.cursor < trans.len() && used.get(state.cursor).copied().unwrap_or(false) {
+            state.cursor += 1;
+        }
+        return Some(trans[best_idx].1.clone());
+    }
+    None
+}
+
+/// Parses standard or enhanced LRC (`[mm:ss.xx]` + optional `<mm:ss.xx>` word tags) + optional `tlyric`.
+/// Plain line-synced LRC sets `has_word_sync = false` (zero fake slow-motion karaoke!) and caps
+/// `end_sec = next_start.min(start_sec + 4.0)` (`0x229cb4`) so >= 7.0s interludes trigger cleanly.
+pub fn parse_lrc_lyrics(lrc: &str, tlyric: Option<&str>, source_label: &str) -> Option<ParsedLyrics> {
+    let (raw_pairs, clear_times) = parse_lrc_timestamp_map_with_clears(lrc);
+    if raw_pairs.is_empty() {
+        return None;
+    }
+    let ext_trans = tlyric.map(parse_lrc_timestamp_map).unwrap_or_default();
+    let mut ext_used = vec![false; ext_trans.len()];
+    let mut ext_align = MonotonicTransCursor::default();
+
+    // Merge consecutive lines with identical timestamps as `(primary, translation)`
+    let mut merged: Vec<(f64, String, Option<String>)> = Vec::with_capacity(raw_pairs.len());
+    for (t, txt) in raw_pairs {
+        if let Some(last) = merged.last_mut() {
+            if (last.0 - t).abs() < 0.02 && last.2.is_none() {
+                last.2 = Some(txt);
+                continue;
+            }
+        }
+        let tr = find_closest_translation_monotonic_with_cursor(
+            &ext_trans,
+            &mut ext_used,
+            &mut ext_align,
+            t,
+            1.35,
+        );
+        merged.push((t, txt, tr));
+    }
+
+    static INLINE_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"<(\d{1,4}:\d{1,2}(?:[\.:]\d{1,3})?)>").expect("inline word lrc tag re")
+    });
+
+    let mut any_word = false;
+    let mut lines = Vec::with_capacity(merged.len());
+    for i in 0..merged.len() {
+        let (start_sec, ref raw_txt, ref tr) = merged[i];
+        let next_line_start = if i + 1 < merged.len() {
+            merged[i + 1].0
+        } else {
+            start_sec + 4.0
+        };
+        let clear_idx = clear_times.partition_point(|&ct| ct <= start_sec + 0.02);
+        let clear_bound = clear_times
+            .get(clear_idx)
+            .copied()
+            .filter(|&ct| ct < next_line_start);
+        let next_start = clear_bound.unwrap_or(next_line_start);
+        let min_dur = if clear_bound.is_some() { 0.10 } else { 0.25 };
+        let mut end_sec = next_start.min(start_sec + 4.0).max(start_sec + min_dur);
+
+        let mut syllables = Vec::new();
+        let mut main_text = String::new();
+        let mut has_word = false;
+
+        let tag_caps: Vec<_> = INLINE_TAG_RE.captures_iter(raw_txt).collect();
+        if !tag_caps.is_empty() {
+            let parse_inline_t = |raw_tag: &str| -> Option<f64> {
+                let fixed = if raw_tag.matches(':').count() == 2 {
+                    let p: Vec<&str> = raw_tag.split(':').collect();
+                    format!("{}:{}.{}", p[0], p[1], p[2])
+                } else {
+                    raw_tag.to_string()
+                };
+                parse_timestamp_str(&fixed)
+            };
+
+            let first_m = tag_caps[0].get(0).unwrap();
+            if first_m.start() > 0 {
+                let lead_txt = &raw_txt[..first_m.start()];
+                if !lead_txt.is_empty() {
+                    let first_t = parse_inline_t(&tag_caps[0][1]).unwrap_or(start_sec + 0.25);
+                    syllables.push(LyricSyllable {
+                        text: lead_txt.to_string(),
+                        start_sec,
+                        end_sec: first_t.max(start_sec + 0.04),
+                        utf16_start: 0,
+                        utf16_len: 0,
+                        is_sustained: false,
+                        is_explicit_emphasis: false,
+                    });
+                }
+            }
+
+            for w_idx in 0..tag_caps.len() {
+                let m_cur = tag_caps[w_idx].get(0).unwrap();
+                let Some(ws) = parse_inline_t(&tag_caps[w_idx][1]) else {
+                    continue;
+                };
+                let txt_end = tag_caps
+                    .get(w_idx + 1)
+                    .map(|nc| nc.get(0).unwrap().start())
+                    .unwrap_or(raw_txt.len());
+                let seg_txt = &raw_txt[m_cur.end()..txt_end];
+                if seg_txt.is_empty() {
+                    // Trailing `<mm:ss.xx>` end-marker bounds the line's final word cleanly!
+                    end_sec = ws.max(start_sec + 0.20);
+                    continue;
+                }
+                let we = if w_idx + 1 < tag_caps.len() {
+                    parse_inline_t(&tag_caps[w_idx + 1][1]).unwrap_or(ws + 0.3)
+                } else {
+                    next_start.min(ws + 3.5).max(ws + 0.25)
+                };
+                syllables.push(LyricSyllable {
+                    text: seg_txt.to_string(),
+                    start_sec: ws,
+                    end_sec: we.max(ws + 0.04),
+                    utf16_start: 0,
+                    utf16_len: 0,
+                    is_sustained: false,
+                    is_explicit_emphasis: false,
+                });
+            }
+
+            if !syllables.is_empty() {
+                recompute_utf16_offsets_ex(&mut main_text, &mut syllables, false);
+                if !main_text.trim().is_empty() {
+                    has_word = true;
+                    any_word = true;
+                    if let Some(last_s) = syllables.last() {
+                        end_sec = end_sec
+                            .max(last_s.end_sec)
+                            .min(next_start.max(start_sec + min_dur));
+                    }
+                } else {
+                    syllables.clear();
+                    main_text.clear();
+                }
+            }
+        }
+
+        if !has_word {
+            main_text = if tag_caps.is_empty() {
+                raw_txt.trim().to_string()
+            } else {
+                INLINE_TAG_RE.replace_all(raw_txt, "").trim().to_string()
+            };
+        }
+
+        if main_text.trim().is_empty() {
+            continue;
+        }
+        let is_rtl = contains_rtl_chars(&main_text);
+        let (word_cjk_units, char_units) = if has_word {
+            (
+                build_word_cjk_units_from_syllables(&syllables),
+                build_char_units_from_syllables(&syllables),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        lines.push(LyricLine {
+            start_sec,
+            end_sec,
+            text: main_text,
+            syllables,
+            word_cjk_units,
+            char_units,
+            has_word_sync: has_word,
+            bg_text: None,
+            bg_syllables: Vec::new(),
+            bg_word_cjk_units: Vec::new(),
+            bg_char_units: Vec::new(),
+            translation: tr.clone(),
+            is_duet_secondary: false,
+            is_rtl,
+        });
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    Some(ParsedLyrics {
+        source_name: source_label.to_string(),
+        is_syllable_synced: any_word,
+        lines,
+        songwriters: Vec::new(),
+    })
+}
+
+/// Auto-detects `.ttml`, `.yrc`, or `.lrc` from a local file string
+pub fn parse_any_lyrics_file(content: &str) -> Option<ParsedLyrics> {
+    static YRC_LINE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"^\[\d+,\d+\]\(\d+,\d+,").expect("yrc sniff re"));
+
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+    if trimmed.contains("<tt") && trimmed.contains("<p") {
+        if let Some(parsed) = parse_ttml_lyrics(trimmed, "本地 TTML 逐词歌词") {
+            return Some(parsed);
+        }
+    }
+    if trimmed.lines().any(|l| YRC_LINE_RE.is_match(l.trim())) {
+        if let Some(mut parsed) = parse_yrc_lyrics(trimmed, None) {
+            parsed.source_name = "本地 YRC 逐字歌词".to_string();
+            return Some(parsed);
+        }
+    }
+    parse_lrc_lyrics(trimmed, None, "本地 LRC 歌词")
+}
+
+const LOCAL_TRACK_PATHS_MAX: usize = 8192;
+
+#[derive(Default)]
+struct BoundedLocalTrackPaths {
+    map: HashMap<String, std::path::PathBuf>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedLocalTrackPaths {
+    fn insert_bounded(&mut self, id: &str, path: std::path::PathBuf, max_entries: usize) {
+        if max_entries == 0 {
+            self.map.clear();
+            self.order.clear();
+            return;
+        }
+        if self.map.contains_key(id) {
+            self.map.insert(id.to_string(), path);
+            return;
+        }
+        while self.map.len() >= max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.insert(id.to_string(), path);
+        self.order.push_back(id.to_string());
+    }
+}
+
+static LOCAL_TRACK_PATHS: Lazy<std::sync::RwLock<BoundedLocalTrackPaths>> =
+    Lazy::new(|| std::sync::RwLock::new(BoundedLocalTrackPaths::default()));
+
+/// Registers the backing filesystem path for a local/SMB track ID (e.g. `local:<hash>`)
+/// so `fetch_lyrics_with_pref_ex` can discover sibling `.ttml`/`.yrc`/`.lrc` sidecar files
+/// with bounded memory across rescans.
+pub fn register_local_track_path(track_id: &str, path: std::path::PathBuf) {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    if let Ok(mut cache) = LOCAL_TRACK_PATHS.write() {
+        cache.insert_bounded(id, path, LOCAL_TRACK_PATHS_MAX);
+    }
+}
+
+fn lookup_local_track_path(track_id: &str) -> Option<std::path::PathBuf> {
+    let id = track_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = LOCAL_TRACK_PATHS.read() {
+        if let Some(path) = cache.map.get(id) {
+            return Some(path.clone());
+        }
+    }
+    crate::local_media::find_local_track_path(id)
+}
+
+fn decode_sidecar_lyrics_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Checks for sidecar `.ttml` / `.yrc` / `.lrc` lyric files sitting next to `audio_path`
+/// (e.g. `song.flac` -> `song.ttml` or `song.lrc`), preferring word-synced formats first.
+pub fn parse_sidecar_lyrics_for_audio_path(audio_path: &std::path::Path) -> Option<ParsedLyrics> {
+    const SIDECAR_EXTS: &[&str] = &["ttml", "yrc", "lrc"];
+    for ext in SIDECAR_EXTS {
+        let candidate = audio_path.with_extension(ext);
+        let Ok(bytes) = std::fs::read(&candidate) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = decode_sidecar_lyrics_bytes(&bytes);
+        if let Some(parsed) = parse_any_lyrics_file(&text) {
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when a Bilibili audio track title/album clearly denotes ASMR, white noise,
+/// sleep aid, audiobook, or talk radio/podcast so fuzzy online music-lyrics lookup is skipped.
+pub fn is_non_music_bili_audio(title: &str, album: &str) -> bool {
+    const NON_MUSIC_CUES: &[&str] = &[
+        "asmr",
+        "白噪音",
+        "助眠",
+        "雨声",
+        "雨聲",
+        "掏耳朵",
+        "触发音",
+        "觸發音",
+        "有声书",
+        "有聲書",
+        "故事",
+        "电台",
+        "電台",
+        "播客",
+        "催眠",
+        "哄睡",
+        "无人声",
+        "無人聲",
+        "环境音",
+        "環境音",
+    ];
+    let combined = format!("{} {}", title.to_lowercase(), album.to_lowercase());
+    NON_MUSIC_CUES.iter().any(|cue| combined.contains(cue))
+}
+
+// ============================================================================
+// Multi-Source Async Fetcher (Apple Music TTML -> AMLL TTML -> NetEase YRC -> LRCLIB)
+// ============================================================================
+
+const LYRICS_CACHE_CAP: usize = 48;
+
+struct LyricsLruCache {
+    entries: HashMap<String, (Option<ParsedLyrics>, u64)>,
+    clock: u64,
+}
+
+impl LyricsLruCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(LYRICS_CACHE_CAP),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Option<ParsedLyrics>> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.1 = self.clock;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: String, val: Option<ParsedLyrics>) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.0 = val;
+            existing.1 = stamp;
+            return;
+        }
+        while self.entries.len() >= LYRICS_CACHE_CAP {
+            let Some(evict_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&evict_k);
+        }
+        self.entries.insert(key, (val, stamp));
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static LYRICS_CACHE: Lazy<Mutex<LyricsLruCache>> =
+    Lazy::new(|| Mutex::new(LyricsLruCache::new()));
+
+static BUILTIN_AGENT_LYRICS_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_builtin_agent_lyrics_enabled(enabled: bool) {
+    BUILTIN_AGENT_LYRICS_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+static LYRICS_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(9))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .expect("lyrics http client")
+});
+
+pub fn make_lyrics_cache_key(adam_id: Option<&str>, title: &str, artist: &str) -> String {
+    if let Some(aid) = adam_id.filter(|s| !s.trim().is_empty()) {
+        format!("id:{}", aid.trim())
+    } else {
+        format!(
+            "meta:{}|{}",
+            title.trim().to_lowercase(),
+            artist.trim().to_lowercase()
+        )
+    }
+}
+
+pub fn put_custom_lyrics_in_cache(key: &str, parsed: ParsedLyrics) {
+    if let Ok(mut g) = LYRICS_CACHE.lock() {
+        g.insert(key.to_string(), Some(parsed));
+    }
+}
+
+pub fn get_cached_lyrics(key: &str) -> Option<Option<ParsedLyrics>> {
+    LYRICS_CACHE.lock().ok().and_then(|mut g| g.get(key))
+}
+
+pub fn lyrics_cache_len() -> usize {
+    LYRICS_CACHE.lock().map(|g| g.len()).unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricsSourcePref {
+    Auto,
+    AppleMusic,
+    AmllDb,
+    NetEase,
+    Lrclib,
+}
+
+impl LyricsSourcePref {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::AppleMusic,
+            Self::AppleMusic => Self::AmllDb,
+            Self::AmllDb => Self::NetEase,
+            Self::NetEase => Self::Lrclib,
+            Self::Lrclib => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动词源",
+            Self::AppleMusic => "Apple Music",
+            Self::AmllDb => "AMLL 词库",
+            Self::NetEase => "网易云逐字",
+            Self::Lrclib => "LRCLIB",
+        }
+    }
+}
+
+pub async fn fetch_best_lyrics(
+    adam_id: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    duration_sec: f64,
+    storefront: String,
+    user_token: Option<String>,
+) -> Option<ParsedLyrics> {
+    fetch_lyrics_with_pref(
+        LyricsSourcePref::Auto,
+        adam_id,
+        title,
+        artist,
+        album,
+        duration_sec,
+        storefront,
+        user_token,
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_lyrics_with_pref(
+    pref: LyricsSourcePref,
+    adam_id: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    duration_sec: f64,
+    storefront: String,
+    user_token: Option<String>,
+    bypass_cache: bool,
+) -> Option<ParsedLyrics> {
+    let connect_agent = BUILTIN_AGENT_LYRICS_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    fetch_lyrics_with_pref_ex(
+        pref,
+        adam_id,
+        title,
+        artist,
+        album,
+        duration_sec,
+        storefront,
+        user_token,
+        bypass_cache,
+        connect_agent,
+    )
+    .await
+}
+
+fn extract_ttml_strings_from_amp_json(json: &Value) -> (Option<String>, Option<String>) {
+    let base_ttml = json
+        .pointer("/data/0/attributes/ttml")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+
+    let loc_node = json.pointer("/data/0/attributes/ttmlLocalizations");
+    let loc_ttml = match loc_node {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Object(map)) => {
+            let preferred_keys = ["zh-Hans-CN", "zh-Hans", "zh-CN", "ja", "en-US"];
+            let mut found = None;
+            for pk in preferred_keys {
+                if let Some(v) = map.get(pk) {
+                    if let Some(s) = v
+                        .as_str()
+                        .or_else(|| v.get("ttml").and_then(Value::as_str))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        found = Some(s.to_string());
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for v in map.values() {
+                    if let Some(s) = v
+                        .as_str()
+                        .or_else(|| v.get("ttml").and_then(Value::as_str))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        found = Some(s.to_string());
+                        break;
+                    }
+                }
+            }
+            found
+        }
+        _ => None,
+    };
+
+    (loc_ttml, base_ttml)
+}
+
+fn parse_best_amp_ttml_pair(
+    loc_ttml: Option<&str>,
+    base_ttml: Option<&str>,
+    label: &str,
+) -> Option<ParsedLyrics> {
+    let p_loc = loc_ttml.and_then(|t| parse_ttml_lyrics(t, label));
+    let p_base = base_ttml.and_then(|t| parse_ttml_lyrics(t, label));
+
+    match (p_loc, p_base) {
+        (Some(mut loc), Some(mut base)) => {
+            if loc.is_syllable_synced {
+                return Some(loc);
+            }
+            if base.is_syllable_synced {
+                // O(L + T) two-pointer backfill of localized translations from sorted `loc.lines`
+                // onto sorted syllable-synced `base.lines` within 1.0s
+                let mut used = vec![false; loc.lines.len()];
+                let mut cursor = 0usize;
+                let mut prev_t = f64::NEG_INFINITY;
+                for bl in &mut base.lines {
+                    if bl.translation.is_some() {
+                        continue;
+                    }
+                    let min_t = bl.start_sec - 1.0;
+                    let max_t = bl.start_sec + 1.0;
+                    if bl.start_sec < prev_t {
+                        cursor = loc.lines.partition_point(|ll| ll.start_sec < min_t);
+                    } else {
+                        while cursor < loc.lines.len()
+                            && (used[cursor] || loc.lines[cursor].start_sec < min_t)
+                        {
+                            cursor += 1;
+                        }
+                    }
+                    prev_t = bl.start_sec;
+                    let mut best_tr: Option<(f64, usize)> = None;
+                    let mut idx = cursor;
+                    while idx < loc.lines.len() && loc.lines[idx].start_sec <= max_t {
+                        if !used[idx] {
+                            let diff = (loc.lines[idx].start_sec - bl.start_sec).abs();
+                            if diff <= 1.0 && best_tr.is_none_or(|(bd, _)| diff < bd) {
+                                best_tr = Some((diff, idx));
+                            }
+                        }
+                        idx += 1;
+                    }
+                    if let Some((_, idx)) = best_tr {
+                        used[idx] = true;
+                        while cursor < loc.lines.len() && used[cursor] {
+                            cursor += 1;
+                        }
+                        bl.translation = loc.lines[idx]
+                            .translation
+                            .clone()
+                            .or_else(|| {
+                                let lt = loc.lines[idx].text.trim();
+                                (!lt.is_empty() && lt != bl.text.trim()).then(|| lt.to_string())
+                            });
+                    }
+                }
+                return Some(base);
+            }
+            if loc.lines.iter().any(|l| l.translation.is_some()) {
+                Some(std::mem::take(&mut loc))
+            } else {
+                Some(base)
+            }
+        }
+        (Some(loc), None) => Some(loc),
+        (None, Some(base)) => Some(base),
+        (None, None) => None,
+    }
+}
+
+async fn resolve_numeric_catalog_adam_id(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+    sf: &str,
+    user_token: Option<String>,
+) -> Option<String> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    let q_raw = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} {}", title.trim(), artist.trim())
+    };
+    let enc: String = url::form_urlencoded::byte_serialize(q_raw.as_bytes()).collect();
+    let search_path = format!("v1/catalog/{sf}/search?term={enc}&types=songs&limit=8");
+    let json = crate::am_api::fetch_am_api(search_path, user_token, None, Some(sf.to_string()))
+        .await
+        .ok()?;
+    let arr = json.pointer("/results/songs/data")?.as_array()?;
+
+    let mut best: Option<(f64, String)> = None;
+    for item in arr {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let attrs = item.get("attributes").unwrap_or(item);
+        let c_title = attrs.get("name").and_then(Value::as_str).unwrap_or("");
+        let c_artist = attrs.get("artistName").and_then(Value::as_str).unwrap_or("");
+        let c_album = attrs.get("albumName").and_then(Value::as_str).unwrap_or("");
+        let c_dur = attrs
+            .get("durationInMillis")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0)
+            .unwrap_or(0.0);
+
+        if has_mismatched_edition_tag(title, album, &format!("{c_title} {c_album}")) {
+            continue;
+        }
+        let Some(mut sc) =
+            strict_catalog_match_score(title, artist, duration_sec, c_title, c_artist, c_dur)
+        else {
+            continue;
+        };
+        if !album.trim().is_empty() && !c_album.trim().is_empty() {
+            let a_low = album.trim().to_lowercase();
+            let ca_low = c_album.trim().to_lowercase();
+            if a_low == ca_low || ca_low.contains(&a_low) {
+                sc += 12.0;
+            }
+        }
+        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, id.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+pub async fn fetch_lyrics_with_pref_ex(
+    pref: LyricsSourcePref,
+    adam_id: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    duration_sec: f64,
+    storefront: String,
+    user_token: Option<String>,
+    bypass_cache: bool,
+    connect_agent_if_needed: bool,
+) -> Option<ParsedLyrics> {
+    let base_key = make_lyrics_cache_key(adam_id.as_deref(), &title, &artist);
+    let key = if pref == LyricsSourcePref::Auto {
+        base_key
+    } else {
+        format!("{base_key}#src:{:?}", pref)
+    };
+    let can_cache = adam_id.as_deref().is_some_and(|s| !s.trim().is_empty()) || duration_sec > 5.0;
+    if !bypass_cache && can_cache {
+        if let Some(Some(cached_parsed)) = get_cached_lyrics(&key) {
+            return Some(cached_parsed);
+        }
+    } else if !bypass_cache && pref == LyricsSourcePref::Auto {
+        // Still honor user-imported local lyrics on `base_key` even when `duration_sec <= 5.0`
+        if let Some(Some(cached_parsed)) = get_cached_lyrics(&key) {
+            if cached_parsed.source_name.contains("本地") {
+                return Some(cached_parsed);
+            }
+        }
+    }
+
+    let sf = if storefront.trim().is_empty() {
+        "cn".to_string()
+    } else {
+        storefront.trim().to_ascii_lowercase()
+    };
+
+    let try_am = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AppleMusic);
+    let try_amll = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::AmllDb);
+    let try_ne = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase);
+    let try_lrc = matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::Lrclib);
+
+    let clean_utok_opt = user_token
+        .as_deref()
+        .map(crate::am_api::normalize_user_token)
+        .filter(|s| !s.is_empty());
+
+    // Format-Tier-First Acquisition: NEVER let line-only Command 5023 (`displayType=2`) block
+    // official Apple Music `/syllable-lyrics`, `AMLL`, or `NetEase YRC` word-by-word lyrics!
+    let mut line_fallback: Option<ParsedLyrics> = None;
+
+    // Direct native-backend fast-paths:
+    // - `local:` / registered local path: check sibling `.ttml` / `.yrc` / `.lrc` sidecar files FIRST!
+    // - `bili:` with ASMR / white noise / podcast cues: skip noisy music-lyrics fuzzy search (try CC subtitle only)!
+    // - `ne:<id>` NetEase YRC / `qq:<mid>` QQ Music LRC / `kg:<hash>` KuGou LRC / `sp:<id>` Spotify color-lyrics
+    let mut title = title;
+    let is_bili_track = adam_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.starts_with("bili:"));
+    if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
+        if pref == LyricsSourcePref::Auto {
+            if let Some(local_path) = lookup_local_track_path(raw_aid) {
+                let parsed_opt = tokio::task::spawn_blocking(move || {
+                    parse_sidecar_lyrics_for_audio_path(&local_path)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(parsed) = parsed_opt {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+            }
+            if raw_aid.starts_with("bili:") && is_non_music_bili_audio(&title, &album) {
+                let bili_ck = crate::app_ui::active_bili_cookie();
+                if let Ok(Some(lrc)) =
+                    crate::bilibili_api::fetch_subtitle_lrc(raw_aid, bili_ck.as_deref()).await
+                {
+                    if let Some(parsed) = parse_lrc_lyrics(&lrc, None, "B 站字幕歌词") {
+                        if can_cache {
+                            put_cache_bounded(&key, Some(parsed.clone()));
+                        }
+                        return Some(parsed);
+                    }
+                }
+                return None;
+            }
+        }
+        if raw_aid.starts_with("bili:") {
+            let cleaned = crate::bilibili_api::clean_bili_music_title(&title);
+            if !cleaned.is_empty() {
+                title = cleaned;
+            }
+        }
+        if raw_aid.starts_with("ne:")
+            && matches!(pref, LyricsSourcePref::Auto | LyricsSourcePref::NetEase)
+        {
+            let ne_ck = crate::app_ui::active_netease_cookie();
+            if let Some(parsed) =
+                crate::netease_api::fetch_lyrics_by_id(raw_aid, ne_ck.as_deref()).await
+            {
+                if parsed.is_syllable_synced || pref == LyricsSourcePref::NetEase {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+                line_fallback = Some(parsed);
+            }
+        } else if raw_aid.starts_with("qq:") && pref == LyricsSourcePref::Auto {
+            let qq_ck = crate::app_ui::active_qq_cookie();
+            if let Some(parsed) =
+                crate::qq_api::fetch_lyrics_by_mid(raw_aid, qq_ck.as_deref()).await
+            {
+                if parsed.is_syllable_synced {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+                line_fallback = Some(parsed);
+            }
+        } else if raw_aid.starts_with("kg:") && pref == LyricsSourcePref::Auto {
+            if let Some(parsed) = crate::kugou_api::fetch_lyrics_by_id(raw_aid).await {
+                if parsed.is_syllable_synced {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+                line_fallback = Some(parsed);
+            }
+        } else if raw_aid.starts_with("sp:") && pref == LyricsSourcePref::Auto {
+            if let Some(parsed) = crate::spotify_api::fetch_lyrics_by_id(raw_aid).await {
+                if parsed.is_syllable_synced {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+                line_fallback = Some(parsed);
+            }
+        }
+    }
+
+    // Resolve numeric catalog `adam_id` up front when missing (SMTC) or non-numeric (`i.xxxx` library ID)
+    let numeric_aid: Option<String> = match adam_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(digits) => Some(digits.to_string()),
+        None if try_am || try_amll => {
+            resolve_numeric_catalog_adam_id(
+                &title,
+                &artist,
+                &album,
+                duration_sec,
+                &sf,
+                clean_utok_opt.clone(),
+            )
+            .await
+        }
+        None => None,
+    };
+
+    // Tier 1A: Official Apple Music REST `/syllable-lyrics` FIRST (word-by-word `displayType=3`)
+    if try_am {
+        if let (Some(ref aid), Some(ref clean_utok)) = (&numeric_aid, &clean_utok_opt) {
+            // Storefront-safe paths (`jp` / `us` / `cn`): try `l[lyrics]=zh-Hans-CN` localization first,
+            // then bare `/syllable-lyrics` (no invalid `l=` UI tag!).
+            let syl_paths = [
+                format!(
+                    "v1/catalog/{sf}/songs/{aid}/syllable-lyrics?l%5Blyrics%5D=zh-Hans-CN&l%5Bscript%5D=en-Latn&extend=ttmlLocalizations"
+                ),
+                format!("v1/catalog/{sf}/songs/{aid}/syllable-lyrics"),
+            ];
+            for path in syl_paths {
+                if let Ok(json) = crate::am_api::fetch_am_api(
+                    path,
+                    Some(clean_utok.clone()),
+                    None,
+                    Some(sf.clone()),
+                )
+                .await
+                {
+                    let (loc_ttml, base_ttml) = extract_ttml_strings_from_amp_json(&json);
+                    if let Some(mut parsed) = parse_best_amp_ttml_pair(
+                        loc_ttml.as_deref(),
+                        base_ttml.as_deref(),
+                        "Apple Music 逐词歌词",
+                    ) {
+                        if parsed.is_syllable_synced {
+                            if parsed.lines.iter().all(|l| l.translation.is_none())
+                                && !title.trim().is_empty()
+                            {
+                                backfill_netease_translations(
+                                    &mut parsed,
+                                    &title,
+                                    &artist,
+                                    &album,
+                                    duration_sec,
+                                )
+                                .await;
+                            }
+                            if can_cache {
+                                put_cache_bounded(&key, Some(parsed.clone()));
+                            }
+                            return Some(parsed);
+                        }
+                        parsed.source_name = "Apple Music 同步歌词".to_string();
+                        if line_fallback.is_none() {
+                            line_fallback = Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 1B: `AMPLibraryAgent` Command 5023 (`GetLyrics` -> `bag://musicSubscription/ttmlLyrics`)
+    // Only return immediately if it actually contains syllable/word spans OR user explicitly locked AppleMusic!
+    if try_am {
+        let mut agent_candidates: Vec<String> = Vec::new();
+        if let Some(aid_raw) = adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            agent_candidates.push(aid_raw.to_string());
+        }
+        if let Some(ref naid) = numeric_aid {
+            if !agent_candidates.iter().any(|x| x == naid) {
+                agent_candidates.push(naid.clone());
+            }
+        }
+        for aid_agent in agent_candidates {
+            if let Ok(Ok(Some((raw_body, is_ttml)))) = tokio::task::spawn_blocking(move || {
+                crate::am_agent::get_store_lyrics_via_agent(&aid_agent, connect_agent_if_needed)
+            })
+            .await
+            {
+                let parsed_opt = if is_ttml || raw_body.contains("<tt") {
+                    parse_ttml_lyrics(&raw_body, "Apple Music 逐词歌词")
+                } else {
+                    parse_any_lyrics_file(&raw_body).map(|mut p| {
+                        p.source_name = "Apple Music 同步歌词".to_string();
+                        p
+                    })
+                };
+                if let Some(mut parsed) = parsed_opt {
+                    if !parsed.is_syllable_synced {
+                        parsed.source_name = "Apple Music 同步歌词".to_string();
+                    }
+                    if parsed.is_syllable_synced || pref == LyricsSourcePref::AppleMusic {
+                        if parsed.lines.iter().all(|l| l.translation.is_none())
+                            && !title.trim().is_empty()
+                        {
+                            backfill_netease_translations(
+                                &mut parsed,
+                                &title,
+                                &artist,
+                                &album,
+                                duration_sec,
+                            )
+                            .await;
+                        }
+                        if can_cache {
+                            put_cache_bounded(&key, Some(parsed.clone()));
+                        }
+                        return Some(parsed);
+                    }
+                    if line_fallback.is_none() {
+                        line_fallback = Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 1C: AMLL Syllable TTML DB via fast CDN (`1.2s` crisp timeout, zero GFW hang!)
+    if try_amll {
+        if let Some(ref aid) = numeric_aid {
+            let url = format!(
+                "https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/{aid}.ttml"
+            );
+            if let Ok(resp) = LYRICS_HTTP
+                .get(&url)
+                .timeout(Duration::from_millis(1200))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(ttml) = resp.text().await {
+                        if let Some(mut parsed) = parse_ttml_lyrics(&ttml, "AMLL 逐词歌词") {
+                            if !parsed.is_syllable_synced {
+                                parsed.source_name = "AMLL 同步歌词".to_string();
+                            }
+                            if parsed.is_syllable_synced || pref == LyricsSourcePref::AmllDb {
+                                if parsed.lines.iter().all(|l| l.translation.is_none())
+                                    && !title.trim().is_empty()
+                                {
+                                    backfill_netease_translations(
+                                        &mut parsed,
+                                        &title,
+                                        &artist,
+                                        &album,
+                                        duration_sec,
+                                    )
+                                    .await;
+                                }
+                                if can_cache {
+                                    put_cache_bounded(&key, Some(parsed.clone()));
+                                }
+                                return Some(parsed);
+                            }
+                            if line_fallback.is_none() {
+                                line_fallback = Some(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 1D: NetEase Cloud Music Word-by-Word YRC + Chinese Translation (strict duration & edition guard!)
+    if try_ne && !title.trim().is_empty() {
+        if let Some(parsed) = fetch_netease_yrc_or_lrc(&title, &artist, &album, duration_sec).await {
+            if parsed.is_syllable_synced || pref == LyricsSourcePref::NetEase {
+                if can_cache {
+                    put_cache_bounded(&key, Some(parsed.clone()));
+                }
+                return Some(parsed);
+            }
+            if line_fallback.is_none() {
+                line_fallback = Some(parsed);
+            }
+        }
+    }
+
+    // Tier 2: Line-Synced Fallbacks (Official Apple `/lyrics` -> collected `line_fallback` -> LRCLIB)
+    if line_fallback.is_none() && try_am {
+        if let (Some(ref aid), Some(ref clean_utok)) = (&numeric_aid, &clean_utok_opt) {
+            let path = format!("v1/catalog/{sf}/songs/{aid}/lyrics");
+            if let Ok(json) = crate::am_api::fetch_am_api(
+                path,
+                Some(clean_utok.clone()),
+                None,
+                Some(sf.clone()),
+            )
+            .await
+            {
+                let (loc_ttml, base_ttml) = extract_ttml_strings_from_amp_json(&json);
+                if let Some(mut parsed) = parse_best_amp_ttml_pair(
+                    loc_ttml.as_deref(),
+                    base_ttml.as_deref(),
+                    "Apple Music 同步歌词",
+                ) {
+                    if !parsed.is_syllable_synced {
+                        parsed.source_name = "Apple Music 同步歌词".to_string();
+                    }
+                    line_fallback = Some(parsed);
+                }
+            }
+        }
+    }
+
+    if let Some(mut fb) = line_fallback {
+        if fb.lines.iter().all(|l| l.translation.is_none())
+            && fb.source_name.starts_with("Apple Music")
+            && !title.trim().is_empty()
+        {
+            backfill_netease_translations(&mut fb, &title, &artist, &album, duration_sec).await;
+        }
+        if can_cache {
+            put_cache_bounded(&key, Some(fb.clone()));
+        }
+        return Some(fb);
+    }
+
+    if try_lrc && !title.trim().is_empty() {
+        if let Some(parsed) = fetch_lrclib(&title, &artist, &album, duration_sec).await {
+            if can_cache {
+                put_cache_bounded(&key, Some(parsed.clone()));
+            }
+            return Some(parsed);
+        }
+    }
+
+    // Final fallback for Bilibili videos: official Bilibili CC subtitles (if present)
+    if is_bili_track && pref == LyricsSourcePref::Auto {
+        if let Some(raw_aid) = adam_id.as_deref().map(str::trim) {
+            let bili_ck = crate::app_ui::active_bili_cookie();
+            if let Ok(Some(lrc)) =
+                crate::bilibili_api::fetch_subtitle_lrc(raw_aid, bili_ck.as_deref()).await
+            {
+                if let Some(parsed) = parse_lrc_lyrics(&lrc, None, "B 站字幕歌词") {
+                    if can_cache {
+                        put_cache_bounded(&key, Some(parsed.clone()));
+                    }
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+
+    // Never store `None` permanently in `LYRICS_CACHE` so transient misses or 0.0s early fetches can retry!
+    None
+}
+
+fn put_cache_bounded(key: &str, val: Option<ParsedLyrics>) {
+    let Some(parsed) = val else {
+        return;
+    };
+    if let Ok(mut g) = LYRICS_CACHE.lock() {
+        g.insert(key.to_string(), Some(parsed));
+    }
+}
+
+/// 14-keyword LyricsBlossom edition set + CJK/J-Pop/Anime timing-altering edition modifiers
+const BRACKET_EDITION_KEYWORDS: &[&str] = &[
+    "remix",
+    "remaster",
+    "version",
+    "mix",
+    "karaoke",
+    "extended",
+    "radio edit",
+    "acoustic",
+    "live",
+    "demo",
+    "original",
+    "片段",
+    "伴奏",
+    "翻唱",
+    "现场",
+    "演唱会",
+    "音乐节",
+    "concert",
+    "instrumental",
+    "off vocal",
+    "less vocal",
+    "backing track",
+    "cover",
+    "unplugged",
+    "tv size",
+    "tv-size",
+    "tv ver",
+    "short ver",
+    "movie ver",
+    "sped up",
+    "slowed",
+    "加快",
+    "慢速",
+    "dj版",
+    "dj ",
+    "nightcore",
+    "串烧",
+    "铃声",
+    "纯享",
+];
+
+const TIMING_SHIFT_EDITION_TAGS: &[&str] = &[
+    "live",
+    "现场",
+    "演唱会",
+    "音乐节",
+    "concert",
+    "remix",
+    "伴奏",
+    "instrumental",
+    "karaoke",
+    "off vocal",
+    "less vocal",
+    "backing track",
+    "cover",
+    "翻唱",
+    "acoustic",
+    "unplugged",
+    "demo",
+    "radio edit",
+    "extended",
+    "tv size",
+    "tv-size",
+    "tv ver",
+    "short ver",
+    "movie ver",
+    "sped up",
+    "slowed",
+    "加快",
+    "慢速",
+    "dj版",
+    "dj ",
+    "nightcore",
+    "1.2x",
+    "0.8x",
+    "片段",
+    "串烧",
+    "铃声",
+    "纯享",
+];
+
+/// Word-boundary-aware edition keyword matcher so ASCII tags (`"demo"`, `"cover"`, `"live"`, `"mix"`)
+/// never false-positive inside normal words (`"Demon Slayer"`, `"Discovery"`, `"Deliver"`, `"Alive"`),
+/// while still matching `"(Live)"`, `"Live版"`, `"2021 Remastered"`, `"TV Version"`, and CJK tags (`"现场"`).
+fn contains_edition_keyword(haystack_lower: &str, kw: &str) -> bool {
+    if kw.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let check_left = kw.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric());
+    let check_right = kw.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric());
+
+    for (start, _) in haystack_lower.match_indices(kw) {
+        let end = start + kw.len();
+        let left_ok = !check_left || start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        if !left_ok {
+            continue;
+        }
+        let right_ok = if !check_right || end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+            true
+        } else if kw == "remaster" && haystack_lower[end..].starts_with("ed") {
+            end + 2 == bytes.len() || !bytes[end + 2].is_ascii_alphanumeric()
+        } else if kw.ends_with(" ver") && haystack_lower[end..].starts_with("sion") {
+            end + 4 == bytes.len() || !bytes[end + 4].is_ascii_alphanumeric()
+        } else {
+            false
+        };
+        if right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `candidate_meta` carries a live/remix/cover/instrumental/TV-size/sped-up edition tag
+/// that is NOT present on the playing track's own title or album (which would cause intro/tempo desync!).
+pub fn has_mismatched_edition_tag(track_title: &str, track_album: &str, candidate_meta: &str) -> bool {
+    let ref_low = format!("{} {}", track_title.to_lowercase(), track_album.to_lowercase());
+    let cand_low = candidate_meta.to_lowercase();
+    TIMING_SHIFT_EDITION_TAGS
+        .iter()
+        .any(|tag| contains_edition_keyword(&cand_low, tag) && !contains_edition_keyword(&ref_low, tag))
+}
+
+/// Strips balanced `(...)`, `[...]`, `【...】`, `（...）`, `［...］` non-edition noise (e.g. `(feat. X)`, `[Explicit]`),
+/// while preserving any bracketed segment containing one of the 14+ edition keywords (`0x240e50`).
+fn strip_non_edition_brackets(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().to_lowercase().chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let close_opt = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '【' => Some('】'),
+            '（' => Some('）'),
+            '［' => Some('］'),
+            _ => None,
+        };
+        if let Some(close_ch) = close_opt {
+            let open_ch = chars[i];
+            let mut depth = 1i32;
+            let mut j = i + 1;
+            let mut matched = None;
+            while j < chars.len() {
+                if chars[j] == open_ch {
+                    depth += 1;
+                } else if chars[j] == close_ch {
+                    depth -= 1;
+                    if depth == 0 {
+                        matched = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end_j) = matched {
+                let interior: String = chars[i + 1..end_j].iter().collect();
+                let is_edition = BRACKET_EDITION_KEYWORDS
+                    .iter()
+                    .any(|kw| contains_edition_keyword(&interior, kw));
+                if is_edition {
+                    for &c in &chars[i..=end_j] {
+                        out.push(c);
+                    }
+                }
+                i = end_j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compact_title_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || is_cjk_char(*c))
+        .collect()
+}
+
+fn split_artist_tokens(raw: &str) -> Vec<String> {
+    let mut norm = raw.trim().to_lowercase();
+    for kw in [" feat. ", " feat ", " ft. ", " ft ", " with ", " × ", " x "] {
+        norm = norm.replace(kw, ",");
+    }
+    norm.split(|c| matches!(c, ',' | '&' | '/' | '、' | ';' | '|' | '+' | '·'))
+        .map(|part| strip_non_edition_brackets(part))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Authoritative cross-provider candidate scorer enforcing:
+/// 1. `|query_dur_sec - cand_dur_sec| <= 2.2s` hard gate whenever both durations > 5.0s;
+/// 2. Bidirectional edition-modifier mismatch hard rejection (`0x240e50` / `0x1e2cb0`);
+/// 3. Normalized title equality or clean non-edition substring match (`0x241870`);
+/// 4. Hard artist token/substring overlap gate when `query_artist` is non-empty (`0x2483c4`).
+pub fn strict_catalog_match_score(
+    query_title: &str,
+    query_artist: &str,
+    query_dur_sec: f64,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur_sec: f64,
+) -> Option<f64> {
+    // 1. Strict duration hard gate (`<= 2.2s` blocks MV intros, TV-Size, Radio Edits & covers)
+    if query_dur_sec > 5.0 && cand_dur_sec > 5.0 && (query_dur_sec - cand_dur_sec).abs() > 2.2 {
+        return None;
+    }
+
+    // 2. Bidirectional timing-shift edition mismatch hard rejection
+    let q_low = query_title.trim().to_lowercase();
+    let c_low = cand_title.trim().to_lowercase();
+    for tag in TIMING_SHIFT_EDITION_TAGS {
+        if contains_edition_keyword(&c_low, tag) != contains_edition_keyword(&q_low, tag) {
+            return None;
+        }
+    }
+
+    // 3. Edition-preserving bracket strip & title match gate
+    let q_norm = strip_non_edition_brackets(query_title);
+    let c_norm = strip_non_edition_brackets(cand_title);
+    let q_comp = compact_title_key(&q_norm);
+    let c_comp = compact_title_key(&c_norm);
+    if q_comp.is_empty() || c_comp.is_empty() {
+        return None;
+    }
+
+    let mut score = if q_norm == c_norm || q_comp == c_comp {
+        60.0
+    } else if c_norm.contains(&q_norm) || q_norm.contains(&c_norm) {
+        let residual = if c_norm.len() >= q_norm.len() {
+            c_norm.replace(&q_norm, " ")
+        } else {
+            q_norm.replace(&c_norm, " ")
+        };
+        if BRACKET_EDITION_KEYWORDS
+            .iter()
+            .filter(|&&kw| kw != "remaster" && kw != "original")
+            .any(|kw| contains_edition_keyword(&residual, kw))
+        {
+            return None;
+        }
+        let min_chars = q_comp.chars().count().min(c_comp.chars().count());
+        let max_chars = q_comp.chars().count().max(c_comp.chars().count()).max(1);
+        if min_chars < 2 && max_chars > 2 {
+            return None;
+        }
+        32.0
+    } else {
+        return None;
+    };
+
+    // 4. Hard artist overlap gate (`0x2483c4` / `0x2a5eb2`)
+    if !query_artist.trim().is_empty() {
+        if cand_artist.trim().is_empty() {
+            return None;
+        }
+        let qa_full = query_artist.trim().to_lowercase();
+        let ca_full = cand_artist.trim().to_lowercase();
+        if qa_full == ca_full {
+            score += 45.0;
+        } else {
+            let q_toks = split_artist_tokens(query_artist);
+            let c_toks = split_artist_tokens(cand_artist);
+            let matched = (qa_full.chars().count() >= 2
+                && ca_full.chars().count() >= 2
+                && (qa_full.contains(&ca_full) || ca_full.contains(&qa_full)))
+                || q_toks.iter().any(|qt| {
+                    c_toks.iter().any(|ct| {
+                        qt == ct
+                            || (qt.chars().count() >= 2
+                                && ct.chars().count() >= 2
+                                && (qt.contains(ct) || ct.contains(qt)))
+                    })
+                });
+            if !matched {
+                return None;
+            }
+            score += 30.0;
+        }
+    }
+
+    // 5. Sub-second duration closeness reward
+    if query_dur_sec > 5.0 && cand_dur_sec > 5.0 {
+        let diff = (query_dur_sec - cand_dur_sec).abs();
+        score += (2.2 - diff).max(0.0) * 20.0;
+    }
+
+    Some(score)
+}
+
+async fn fetch_netease_matched_song_json(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+    timeout_ms: u64,
+) -> Option<Value> {
+    let query = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} {}", title.trim(), artist.trim())
+    };
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let search_url =
+        format!("https://music.163.com/api/search/get/?s={encoded}&type=1&limit=20&offset=0");
+
+    let resp = LYRICS_HTTP
+        .post(&search_url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Referer", "https://music.163.com/")
+        .header("Origin", "https://music.163.com")
+        .header("Cookie", "os=pc; appver=3.0.18.203152")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let songs = json.pointer("/result/songs")?.as_array()?;
+    if songs.is_empty() {
+        return None;
+    }
+
+    let album_low = album.trim().to_lowercase();
+    let mut best_id: Option<(f64, i64)> = None;
+
+    for s in songs {
+        let Some(sid) = s.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        let s_name = s
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let s_album = s
+            .pointer("/album/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let s_alias = s
+            .get("alias")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let s_dur = s.get("duration").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+
+        let cand_full = format!("{s_name} {s_album} {s_alias}");
+        if has_mismatched_edition_tag(title, album, &cand_full) {
+            continue;
+        }
+
+        let cand_artists = s
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+
+        let Some(mut score) =
+            strict_catalog_match_score(title, artist, duration_sec, s_name, &cand_artists, s_dur)
+        else {
+            continue;
+        };
+
+        let s_alb_low = s_album.to_lowercase();
+        if !album_low.is_empty()
+            && !s_alb_low.is_empty()
+            && (s_alb_low == album_low || s_alb_low.contains(&album_low))
+        {
+            score += 15.0;
+        }
+
+        if best_id.is_none_or(|(bs, _)| score > bs) {
+            best_id = Some((score, sid));
+        }
+    }
+
+    let (_, song_id) = best_id?;
+
+    let lyric_url = format!(
+        "https://music.163.com/api/song/lyric?os=pc&id={song_id}&lv=-1&kv=-1&tv=-1&yv=-1"
+    );
+    let lresp = LYRICS_HTTP
+        .get(&lyric_url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header("Referer", "https://music.163.com/")
+        .header("Cookie", "os=pc; appver=3.0.18.203152")
+        .send()
+        .await
+        .ok()?;
+    lresp.json().await.ok()
+}
+
+async fn backfill_netease_translations(
+    parsed: &mut ParsedLyrics,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) {
+    if parsed.lines.is_empty() || parsed.lines.iter().any(|l| l.translation.is_some()) {
+        return;
+    }
+    let Some(ljson) =
+        fetch_netease_matched_song_json(title, artist, album, duration_sec, 1500).await
+    else {
+        return;
+    };
+    let Some(tlyric) = ljson
+        .pointer("/tlyric/lyric")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let trans_map = parse_lrc_timestamp_map(tlyric);
+    if trans_map.is_empty() {
+        return;
+    }
+    let mut used = vec![false; trans_map.len()];
+    let mut align = MonotonicTransCursor::default();
+    for line in &mut parsed.lines {
+        if line.translation.is_some() {
+            continue;
+        }
+        line.translation = find_closest_translation_monotonic_with_cursor(
+            &trans_map,
+            &mut used,
+            &mut align,
+            line.start_sec,
+            1.35,
+        );
+    }
+}
+
+async fn fetch_netease_yrc_or_lrc(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<ParsedLyrics> {
+    let ljson = fetch_netease_matched_song_json(title, artist, album, duration_sec, 6500).await?;
+    let tlyric = ljson
+        .pointer("/tlyric/lyric")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    if let Some(yrc_raw) = ljson
+        .pointer("/yrc/lyric")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(parsed) = parse_yrc_lyrics(yrc_raw, tlyric) {
+            return Some(parsed);
+        }
+    }
+
+    if let Some(lrc_raw) = ljson
+        .pointer("/lrc/lyric")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(parsed) = parse_lrc_lyrics(lrc_raw, tlyric, "同步歌词") {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+async fn fetch_lrclib(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<ParsedLyrics> {
+    let mut u = url::Url::parse("https://lrclib.net/api/search").ok()?;
+    {
+        let mut qp = u.query_pairs_mut();
+        qp.append_pair("track_name", title.trim());
+        if !artist.trim().is_empty() {
+            qp.append_pair("artist_name", artist.trim());
+        }
+        if !album.trim().is_empty() {
+            qp.append_pair("album_name", album.trim());
+        }
+    }
+
+    let resp = LYRICS_HTTP.get(u).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let arr: Vec<Value> = resp.json().await.ok()?;
+    let album_low = album.trim().to_lowercase();
+    let mut best: Option<(f64, &str)> = None;
+
+    for item in &arr {
+        let Some(synced) = item
+            .get("syncedLyrics")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let d = item.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+        let cand_name = item
+            .get("trackName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let cand_artist = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let cand_alb = item
+            .get("albumName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        if has_mismatched_edition_tag(title, album, &format!("{cand_name} {cand_alb}")) {
+            continue;
+        }
+        let Some(mut score) =
+            strict_catalog_match_score(title, artist, duration_sec, cand_name, cand_artist, d)
+        else {
+            continue;
+        };
+        let c_alb_low = cand_alb.to_lowercase();
+        if !album_low.is_empty()
+            && !c_alb_low.is_empty()
+            && (c_alb_low == album_low || c_alb_low.contains(&album_low))
+        {
+            score += 12.0;
+        }
+
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, synced));
+        }
+    }
+
+    let (_, synced_lrc) = best?;
+    parse_lrc_lyrics(synced_lrc, None, "LRCLIB 同步歌词")
+}
+
+// ============================================================================
+// Smart Instrumental / No-Lyrics Classifier
+// ============================================================================
+
+fn is_instrumental_marker_line(raw: &str) -> bool {
+    let low = raw.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let compact: String = low
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '，' | ',' | '。' | '.' | '！' | '!' | '（' | '）' | '(' | ')' | '[' | ']' | '【' | '】' | '-' | '—' | '~' | '·'))
+        .collect();
+    if compact.is_empty() {
+        return false;
+    }
+    compact.contains("纯音乐")
+        || compact.contains("纯伴奏")
+        || compact.contains("纯器乐")
+        || compact.contains("没有填词")
+        || compact.contains("暂无歌词")
+        || compact.contains("没有歌词")
+        || compact == "伴奏"
+        || compact == "请欣赏"
+        || (compact.contains("请欣赏") && compact.chars().count() <= 16)
+        || compact == "instrumental"
+        || compact == "musiconly"
+        || compact == "nolyrics"
+        || low.contains("[instrumental]")
+        || low.contains("(instrumental)")
+        || (low.contains("instrumental") && low.chars().count() <= 28)
+}
+
+fn is_credit_or_meta_line(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_lowercase();
+    // Pure musical note / ellipsis / separator symbols
+    if low
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '♪' | '♫' | '♬' | '.' | '…' | '-' | '~' | '/' | '*' | '—'))
+    {
+        return true;
+    }
+    const CREDIT_PREFIXES: &[&str] = &[
+        "作词", "作詞", "作曲", "编曲", "編曲", "制作人", "製作人", "制作", "混音", "母带",
+        "录音", "錄音", "监制", "出品", "统筹", "企划", "演唱", "原唱", "和声", "吉他",
+        "贝斯", "弦乐", "鼓", "词", "曲", "编", "lyricist", "lyrics by", "composer",
+        "composed by", "arranged by", "arranger", "produced by", "producer", "written by",
+        "mixed by", "mastered by",
+    ];
+    if let Some(colon_pos) = low.find(':').or_else(|| low.find('：')) {
+        let head = low[..colon_pos].trim();
+        if head.chars().count() <= 14
+            && CREDIT_PREFIXES
+                .iter()
+                .any(|kw| head == *kw || head.ends_with(kw) || head.starts_with(kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the track has no lyrics, contains explicit instrumental prompts
+/// (`"纯音乐 请欣赏"`, `"纯音乐，请欣赏"`, `"Instrumental"`, etc.), or contains only 1-3
+/// songwriter/production credit lines with no real vocal lyrics.
+pub fn is_effectively_instrumental_or_empty(lyrics: Option<&ParsedLyrics>) -> bool {
+    let Some(lyr) = lyrics else {
+        return true;
+    };
+    if lyr.lines.is_empty() {
+        return true;
+    }
+
+    let mut inst_markers = 0usize;
+    let mut credit_lines = 0usize;
+    let mut vocal_lines = 0usize;
+
+    for line in &lyr.lines {
+        let s = line.text.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_instrumental_marker_line(s) {
+            inst_markers += 1;
+        } else if is_credit_or_meta_line(s) {
+            credit_lines += 1;
+        } else {
+            vocal_lines += 1;
+        }
+        if let Some(ref tr) = line.translation {
+            if is_instrumental_marker_line(tr) {
+                inst_markers += 1;
+            }
+        }
+    }
+
+    if vocal_lines == 0 {
+        return true;
+    }
+    if inst_markers > 0 && vocal_lines <= 2 {
+        return true;
+    }
+    if lyr.lines.len() <= 3 && credit_lines >= 1 && vocal_lines <= 1 {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod local_and_bili_lyrics_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_lyrics_reads_lrc_and_prefers_ttml_and_registers_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "am_light_sidecar_lyr_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let audio = dir.join("night_rain.flac");
+        let lrc = dir.join("night_rain.lrc");
+        let ttml = dir.join("night_rain.ttml");
+        let _ = std::fs::write(&audio, b"fLaC");
+        let _ = std::fs::write(&lrc, "[00:01.00]First line\n[00:05.00]Second line\n");
+
+        register_local_track_path("local:test_sidecar_01", audio.clone());
+        assert_eq!(
+            lookup_local_track_path("local:test_sidecar_01"),
+            Some(audio.clone())
+        );
+
+        let parsed_lrc =
+            parse_sidecar_lyrics_for_audio_path(&audio).expect("sidecar .lrc must parse");
+        assert_eq!(parsed_lrc.lines.len(), 2);
+        assert_eq!(parsed_lrc.lines[0].text, "First line");
+
+        // Adding a sibling `.ttml` should take precedence over `.lrc`
+        let sample_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:02.000">Hello </span><span begin="00:02.000" end="00:04.000">World</span></p></div></body></tt>"#;
+        let _ = std::fs::write(&ttml, sample_ttml);
+        let parsed_ttml =
+            parse_sidecar_lyrics_for_audio_path(&audio).expect("sidecar .ttml must parse");
+        assert!(parsed_ttml.is_syllable_synced);
+        assert!(parsed_ttml.source_name.contains("TTML"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bili_non_music_audio_filter_matches_asmr_and_allows_songs() {
+        assert!(is_non_music_bili_audio("【ASMR】超解压掏耳朵助眠触发音", ""));
+        assert!(is_non_music_bili_audio("雷雨白噪音 3小时无人声环境音", ""));
+        assert!(is_non_music_bili_audio("P1 第一章", "深夜电台睡前故事有声书"));
+        assert!(is_non_music_bili_audio("科技播客 Vol.42", ""));
+        assert!(!is_non_music_bili_audio("晴天", "周杰伦音乐合集"));
+        assert!(!is_non_music_bili_audio("稻香 (4K Hi-Res)", "音乐区热门"));
+    }
+}
+
+#[cfg(test)]
+mod bg_vocal_blur_regression_tests {
+    use super::*;
+
+    #[test]
+    fn ttml_bg_vocal_extends_end_sec_and_stays_unblurred_after_main_finishes() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:11.500">Main</span> <span begin="00:11.500" end="00:13.000">vocal</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:14.200">(echo</span> <span begin="00:14.200" end="00:16.000">part)</span></span>
+              </p>
+              <p begin="00:13.500" end="00:17.000">
+                <span begin="00:13.500" end="00:15.200">Next</span> <span begin="00:15.200" end="00:17.000">main line</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "Apple Music TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 2);
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.text, "Main vocal");
+        assert_eq!(l0.bg_text.as_deref(), Some("(echo part)"));
+        assert!((l0.start_sec - 10.0).abs() < 1e-6);
+        assert!(
+            (l0.main_end_sec() - 13.0).abs() < 1e-6,
+            "main_end_sec must stay at 13.0s, got {}",
+            l0.main_end_sec()
+        );
+        assert!(
+            (l0.vocal_end_sec() - 16.0).abs() < 1e-6 && (l0.end_sec - 16.0).abs() < 1e-6,
+            "attached x-bg ending at 16.0s must extend line vocal_end_sec/end_sec to 16.0s (end={}, vocal_end={})",
+            l0.end_sec,
+            l0.vocal_end_sec()
+        );
+        assert_eq!(l0.bg_time_range(), Some((12.5, 16.0)));
+        assert!(l0.is_bg_active_at(14.5));
+        assert!(!l0.is_bg_active_at(16.5));
+
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:bg_blur", &parsed);
+
+        // Simulate smooth playback from 10.5s -> 14.5s (main ends at 13.0s, next main starts at 13.5s, bg sings until 16.0s)
+        let mut t = 10.5;
+        while t <= 14.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(
+            anim.is_line_selected(0),
+            "Line 0 must remain active at t=14.5s while its attached bg vocal is still singing (12.5..16.0s)"
+        );
+        assert_eq!(
+            anim.line_states[0].blur_spring.target, 0.0,
+            "Line 0 blur target must remain 0.0 at t=14.5s"
+        );
+        assert!(
+            anim.line_states[0].blur_spring.value <= 1e-3,
+            "Line 0 must remain completely unblurred at t=14.5s, got {}",
+            anim.line_states[0].blur_spring.value
+        );
+        assert!(
+            anim.line_states[0].active_blend.value > 0.95,
+            "Line 0 active_blend must remain bright at t=14.5s, got {}",
+            anim.line_states[0].active_blend.value
+        );
+        assert!(
+            anim.line_states[0]
+                .bg_char_lifts
+                .iter()
+                .any(|sp| sp.value < -0.5),
+            "Line 0 bg vocal units must actively lift while singing at t=14.5s"
+        );
+        // Progressive word-by-word highlight on bg units at t_sweep = 14.6s
+        let bg_units = l0.bg_units_for_mode(true);
+        assert_eq!(bg_units.len(), 2);
+        assert!(bg_units[0].sweep_progress(14.6) >= 0.99);
+        let second_bg_prog = bg_units[1].sweep_progress(14.6);
+        assert!(
+            second_bg_prog > 0.15 && second_bg_prog < 0.85,
+            "second bg word '(part)' must be mid-sweep at 14.6s, got {second_bg_prog}"
+        );
+
+        // Next main line (Line 1) is simultaneously active & owns the focal scroll anchor
+        assert!(anim.is_line_selected(1));
+        assert_eq!(anim.primary_active_idx, Some(0));
+        assert_eq!(anim.anchor_idx(), 1);
+        assert_eq!(anim.line_states[1].blur_spring.target, 0.0);
+
+        // Frame-1 / resize height backfill during trailing x-bg handoff must snap to `anchor_idx` (Line 1),
+        // NOT bounce back to `primary_active_idx` (Line 0)!
+        anim.line_states[0].measured_height = 110.0;
+        anim.line_states[1].measured_height = 68.0;
+        anim.snap_y_layout_to_measured_heights(760.0);
+        let expected_focal_y = (760.0_f32 * 0.24).clamp(68.0, 380.0);
+        assert!(
+            (anim.line_states[1].y_spring.value - expected_focal_y).abs() < 0.5,
+            "snap_y_layout_to_measured_heights must anchor Line 1 at focal_y={expected_focal_y}, got {}",
+            anim.line_states[1].y_spring.value
+        );
+        assert!(
+            anim.line_states[0].y_spring.value < anim.line_states[1].y_spring.value,
+            "Line 0 must remain stacked cleanly above anchored Line 1 after height snap"
+        );
+
+        // Advance past bg_end (16.0s) to t=16.5s -> Line 0 must cleanly transition to normal past-line blur/dim!
+        while t <= 16.501 {
+            anim.step(&parsed, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(
+            !anim.is_line_selected(0),
+            "Line 0 must deselect once its bg vocal finishes at 16.0s"
+        );
+        assert_eq!(anim.line_states[0].active_blend.target, 0.0);
+        assert!(
+            anim.line_states[0].blur_spring.target >= 1.5,
+            "Line 0 must transition to normal past-line depth-of-field blur after 16.0s (got target={})",
+            anim.line_states[0].blur_spring.target
+        );
+        assert!(
+            anim.line_states[0].blur_spring.value > 1.0,
+            "Line 0 blur_spring should smoothly ramp up by t=16.5s (got value={})",
+            anim.line_states[0].blur_spring.value
+        );
+        assert!(anim.is_line_selected(1));
+    }
+
+    #[test]
+    fn bg_vocal_stays_unblurred_under_three_way_overlap_and_legacy_unextended_end_sec() {
+        // Construct a 3-line track where Line 0 has RAW `end_sec = 13.0` (simulating legacy cache or
+        // external construction without parser extension), bg vocal `12.5..16.0`, Line 1 `13.5..15.6`,
+        // and Line 2 `15.0..18.0` so all three overlap at t=15.2s!
+        let main0_syls = vec![LyricSyllable {
+            text: "Main zero".to_string(),
+            start_sec: 10.0,
+            end_sec: 13.0,
+            utf16_start: 0,
+            utf16_len: 9,
+            is_sustained: false,
+            is_explicit_emphasis: false,
+        }];
+        let bg0_syls = vec![
+            LyricSyllable {
+                text: "(hold ".to_string(),
+                start_sec: 12.5,
+                end_sec: 14.3,
+                utf16_start: 0,
+                utf16_len: 6,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            },
+            LyricSyllable {
+                text: "on)".to_string(),
+                start_sec: 14.3,
+                end_sec: 16.0,
+                utf16_start: 6,
+                utf16_len: 3,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            },
+        ];
+        let mk_simple = |txt: &str, s: f64, e: f64| {
+            let syls = vec![LyricSyllable {
+                text: txt.to_string(),
+                start_sec: s,
+                end_sec: e,
+                utf16_start: 0,
+                utf16_len: txt.encode_utf16().count() as u32,
+                is_sustained: false,
+                is_explicit_emphasis: false,
+            }];
+            let wc = build_word_cjk_units_from_syllables(&syls);
+            let ch = build_char_units_from_syllables(&syls);
+            LyricLine {
+                start_sec: s,
+                end_sec: e,
+                text: txt.to_string(),
+                syllables: syls,
+                word_cjk_units: wc,
+                char_units: ch,
+                has_word_sync: true,
+                bg_text: None,
+                bg_syllables: Vec::new(),
+                bg_word_cjk_units: Vec::new(),
+                bg_char_units: Vec::new(),
+                translation: None,
+                is_duet_secondary: false,
+                is_rtl: false,
+            }
+        };
+        let l0 = LyricLine {
+            start_sec: 10.0,
+            end_sec: 13.0, // intentionally NOT extended!
+            text: "Main zero".to_string(),
+            word_cjk_units: build_word_cjk_units_from_syllables(&main0_syls),
+            char_units: build_char_units_from_syllables(&main0_syls),
+            syllables: main0_syls,
+            has_word_sync: true,
+            bg_text: Some("(hold on)".to_string()),
+            bg_word_cjk_units: build_word_cjk_units_from_syllables(&bg0_syls),
+            bg_char_units: build_char_units_from_syllables(&bg0_syls),
+            bg_syllables: bg0_syls,
+            translation: None,
+            is_duet_secondary: false,
+            is_rtl: false,
+        };
+        let lyrics = ParsedLyrics {
+            source_name: "Legacy Cache TTML".to_string(),
+            is_syllable_synced: true,
+            lines: vec![
+                l0,
+                mk_simple("Overlap one", 13.5, 15.6),
+                mk_simple("Overlap two", 15.0, 18.0),
+            ],
+            songwriters: Vec::new(),
+        };
+
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:bg_3way", &lyrics);
+        let mut t = 11.0;
+        while t <= 15.201 {
+            anim.step(&lyrics, t, 760.0, 1.0 / 60.0);
+            if t >= 13.0 {
+                assert!(
+                    anim.is_line_selected(0) && anim.line_states[0].blur_spring.target == 0.0,
+                    "Line 0 must never blur while bg vocal sings at t={t:.2}s"
+                );
+            }
+            t += 1.0 / 60.0;
+        }
+        // At t=15.2s, all 3 lines overlap: Line 0 STILL stays active & sharp (blur == 0.0)!
+        assert!(anim.line_states[0].blur_spring.value <= 1e-3);
+        assert!(anim.is_line_selected(1));
+        assert!(anim.is_line_selected(2));
+
+        // Once bg vocal ends (t=16.5s), Line 0 blurs cleanly!
+        while t <= 16.501 {
+            anim.step(&lyrics, t, 760.0, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        assert!(!anim.is_line_selected(0));
+        assert!(anim.line_states[0].blur_spring.target > 1.5);
+        assert!(anim.line_states[0].blur_spring.value > 1.0);
+    }
+
+    #[test]
+    fn ttml_direct_timed_xbg_multiple_xbg_and_relative_bg_timestamps() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Direct bg</span>
+                <span ttm:role="x-bg" begin="00:12.500" end="00:16.000">(direct echo)</span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Relative main</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:02.500" end="00:04.000">(first</span>
+                </span>
+                <span ttm:role="x-bg">
+                  <span begin="00:04.200" end="00:06.000">second)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml variants");
+        assert_eq!(parsed.lines.len(), 2);
+
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_text.as_deref(), Some("(direct echo)"));
+        assert_eq!(l0.bg_time_range(), Some((12.5, 16.0)));
+        assert!((l0.end_sec - 16.0).abs() < 1e-6);
+        assert!((l0.main_end_sec() - 13.0).abs() < 1e-6);
+
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_text.as_deref(), Some("(first second)"));
+        assert_eq!(l1.bg_time_range(), Some((22.5, 26.0)));
+        assert!((l1.end_sec - 26.0).abs() < 1e-6);
+        assert!((l1.main_end_sec() - 23.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bg_vocal_prevents_premature_interlude_and_preserves_click_to_seek_and_single_part_blur() {
+        // 1. Gap from main_end (13.0) to Line 1 (21.0) is 8.0s >= 7.0s, but bg sings until 16.0s
+        //    so real vocal gap is 5.0s < 7.0s -> interlude dots must NOT interrupt active bg vocal!
+        let gap_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Main before gap</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:16.000">(long tail)</span></span>
+            </p>
+            <p begin="00:21.000" end="00:24.000">
+                <span begin="00:21.000" end="00:24.000">After short vocal gap</span>
+            </p>
+        </div></body></tt>"#;
+        let p_gap = parse_ttml_lyrics(gap_ttml, "TTML").expect("gap ttml");
+        let mut anim_gap = LyricsAnimator::default();
+        anim_gap.bind_lyrics("test:bg_gap", &p_gap);
+        anim_gap.step(&p_gap, 14.5, 760.0, 1.0 / 60.0);
+        assert!(
+            !anim_gap.interlude.visible,
+            "interlude dots must not interrupt active trailing bg vocal at t=14.5s"
+        );
+        assert!(anim_gap.is_line_selected(0));
+        assert_eq!(anim_gap.line_states[0].blur_spring.value, 0.0);
+
+        // 1b. Lead-in x-bg starting before Line 1's main `start_sec` must exit interlude dots early
+        //     and stay unblurred (not masked by interlude dots using raw `start_sec`)!
+        let leadin_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:04.000">Verse one</span></p>
+            <p begin="00:15.000" end="00:18.000">
+                <span ttm:role="x-bg"><span begin="00:13.200" end="00:14.800">(lead-in bg)</span></span>
+                <span begin="00:15.000" end="00:18.000">Verse two</span>
+            </p>
+        </div></body></tt>"#;
+        let p_lead = parse_ttml_lyrics(leadin_ttml, "TTML").expect("leadin ttml");
+        let mut anim_lead = LyricsAnimator::default();
+        anim_lead.bind_lyrics("test:bg_leadin", &p_lead);
+        anim_lead.step(&p_lead, 8.0, 760.0, 1.0 / 60.0);
+        assert!(anim_lead.interlude.visible, "real 9.2s gap before lead-in bg should show interlude");
+        anim_lead.step(&p_lead, 13.5, 760.0, 1.0 / 60.0);
+        assert!(
+            !anim_lead.interlude.visible,
+            "interlude must exit before lead-in x-bg at t=13.5s (main starts 15.0s, bg starts 13.2s)"
+        );
+        assert!(anim_lead.is_line_selected(1));
+        assert_eq!(anim_lead.line_states[1].blur_spring.target, 0.0);
+
+        // 2. Click-to-seek onto Line 1 (13.5s) while Line 0's bg sings 12.5..16.0s keeps Line 1
+        //    smoothly anchored with ZERO spurious stagger while Line 0's bg stays unblurred!
+        let seek_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+            <p begin="00:10.000" end="00:13.000">
+                <span begin="00:10.000" end="00:13.000">Main zero</span>
+                <span ttm:role="x-bg"><span begin="00:12.500" end="00:16.000">(bg zero)</span></span>
+            </p>
+            <p begin="00:13.500" end="00:17.000">
+                <span begin="00:13.500" end="00:17.000">Main one</span>
+            </p>
+            <p begin="00:17.000" end="00:20.000">
+                <span begin="00:17.000" end="00:20.000">Main two</span>
+            </p>
+        </div></body></tt>"#;
+        let p_seek = parse_ttml_lyrics(seek_ttml, "TTML").expect("seek ttml");
+        let mut anim_seek = LyricsAnimator::default();
+        anim_seek.bind_lyrics("test:bg_seek", &p_seek);
+        anim_seek.step(&p_seek, 10.5, 760.0, 1.0 / 60.0);
+        anim_seek.on_user_wheel(-180.0);
+        for _ in 0..10 {
+            anim_seek.step(&p_seek, 10.7, 760.0, 1.0 / 60.0);
+        }
+        anim_seek.commit_line_seek(1);
+        // Simulate seeking to `line[1].start_sec + click_margin - acoustic_lat` (~13.515s)
+        anim_seek.step(&p_seek, 13.515, 760.0, 1.0 / 60.0);
+        assert_eq!(anim_seek.anchor_idx(), 1);
+        assert_eq!(anim_seek.line_states[1].stagger_delay_rem, 0.0);
+        assert!(anim_seek.is_line_selected(1));
+        assert!(anim_seek.is_line_selected(0));
+        assert_eq!(anim_seek.line_states[0].blur_spring.target, 0.0);
+
+        // 3. Normal single-part lines (no bg vocal) still immediately transition to past-line blur!
+        let solo_ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="00:01.000" end="00:04.000"><span begin="00:01.000" end="00:04.000">Solo zero</span></p>
+            <p begin="00:04.000" end="00:07.000"><span begin="00:04.000" end="00:07.000">Solo one</span></p>
+        </div></body></tt>"#;
+        let p_solo = parse_ttml_lyrics(solo_ttml, "TTML").expect("solo ttml");
+        let mut anim_solo = LyricsAnimator::default();
+        anim_solo.bind_lyrics("test:solo_blur", &p_solo);
+        anim_solo.step(&p_solo, 2.0, 760.0, 1.0 / 60.0);
+        assert!(anim_solo.is_line_selected(0));
+        for step_i in 0..30 {
+            anim_solo.step(&p_solo, 4.02 + (step_i as f64) * (1.0 / 60.0), 760.0, 1.0 / 60.0);
+        }
+        assert!(!anim_solo.is_line_selected(0));
+        assert!(anim_solo.line_states[0].blur_spring.target >= 1.5);
+        assert!(anim_solo.line_states[0].blur_spring.value > 1.0);
+        assert!(anim_solo.is_line_selected(1));
+    }
+
+    #[test]
+    fn ttml_p_relative_xbg_small_p_begin_shifts_atomically_without_double_shifting_absolute() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:02.000" end="00:05.000">
+                <span begin="00:00.000" end="00:03.000">Early main</span>
+                <span ttm:role="x-bg" end="00:05.000">
+                  <span begin="00:02.500" end="00:05.000">(past pb)</span>
+                </span>
+              </p>
+              <p begin="00:04.000" end="00:07.000">
+                <span begin="00:00.000" end="00:03.000">Main</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:02.500" end="00:04.000">(part</span>
+                  <span begin="00:04.000" end="00:05.500">two)</span>
+                </span>
+              </p>
+              <p begin="00:10.000" end="00:13.000">
+                <span begin="00:00.000" end="00:03.000">Mixed mid</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:12.500" end="00:15.000">(abs within cap)</span>
+                </span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Mixed late</span>
+                <span ttm:role="x-bg" begin="00:22.500" end="00:26.000">
+                  <span begin="00:22.500" end="00:26.000">(already abs)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 4);
+
+        // 1. Small p_begin (2.0..5.0) with <p>-relative x-bg starting past p_begin (2.5..5.0)
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_syllables.len(), 1);
+        assert!((l0.bg_syllables[0].start_sec - 4.5).abs() < 1e-6);
+        assert!((l0.bg_syllables[0].end_sec - 7.0).abs() < 1e-6);
+        assert_eq!(l0.bg_time_range(), Some((4.5, 7.0)));
+        assert!((l0.end_sec - 7.0).abs() < 1e-6);
+        assert!((l0.main_end_sec() - 5.0).abs() < 1e-6);
+
+        // 2. Small p_begin (4.0..7.0) with multi-syllable <p>-relative x-bg crossing p_begin
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_syllables.len(), 2);
+        assert!((l1.bg_syllables[0].start_sec - 6.5).abs() < 1e-6);
+        assert!((l1.bg_syllables[0].end_sec - 8.0).abs() < 1e-6);
+        assert!((l1.bg_syllables[1].start_sec - 8.0).abs() < 1e-6);
+        assert!((l1.bg_syllables[1].end_sec - 9.5).abs() < 1e-6);
+        assert_eq!(l1.bg_time_range(), Some((6.5, 9.5)));
+        assert!((l1.end_sec - 9.5).abs() < 1e-6);
+        assert!((l1.main_end_sec() - 7.0).abs() < 1e-6);
+
+        // 3. Already-absolute x-bg (12.5..15.0) inside <p begin="10.0" end="13.0"> (even though <= bg_rel_cap)
+        let l2 = &parsed.lines[2];
+        assert_eq!(l2.bg_syllables.len(), 1);
+        assert!((l2.bg_syllables[0].start_sec - 12.5).abs() < 1e-6);
+        assert!((l2.bg_syllables[0].end_sec - 15.0).abs() < 1e-6);
+        assert_eq!(l2.bg_time_range(), Some((12.5, 15.0)));
+        assert!((l2.end_sec - 15.0).abs() < 1e-6);
+
+        // 4. Already-absolute x-bg (22.5..26.0) inside <p begin="20.0" end="23.0"> -> NOT double-shifted
+        let l3 = &parsed.lines[3];
+        assert_eq!(l3.bg_syllables.len(), 1);
+        assert!((l3.bg_syllables[0].start_sec - 22.5).abs() < 1e-6);
+        assert!((l3.bg_syllables[0].end_sec - 26.0).abs() < 1e-6);
+        assert_eq!(l3.bg_time_range(), Some((22.5, 26.0)));
+        assert!((l3.end_sec - 26.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ttml_direct_xbg_without_end_or_dur_respects_p_relative_and_absolute_frames() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:02.000" end="00:05.000">
+                <span begin="00:00.000" end="00:03.000">Small rel</span>
+                <span ttm:role="x-bg" begin="00:02.500">(early echo)</span>
+              </p>
+              <p begin="00:20.000" end="00:23.000">
+                <span begin="00:00.000" end="00:03.000">Rel open end</span>
+                <span ttm:role="x-bg" begin="00:02.500">(echo)</span>
+              </p>
+              <p begin="00:30.000" end="00:33.000">
+                <span begin="00:30.000" end="00:33.000">Abs open end</span>
+                <span ttm:role="x-bg" begin="00:32.500">(abs echo)</span>
+              </p>
+              <p begin="00:40.000">
+                <span begin="00:00.000" end="00:03.000">Rel no p end</span>
+                <span ttm:role="x-bg" begin="00:02.500">(tail echo)</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        assert_eq!(parsed.lines.len(), 4);
+
+        // 1. Small p_begin (2.0..5.0) + relative direct x-bg begin=2.5 (no end/dur) -> 4.5..5.0
+        let l0 = &parsed.lines[0];
+        assert_eq!(l0.bg_text.as_deref(), Some("(early echo)"));
+        assert_eq!(l0.bg_time_range(), Some((4.5, 5.0)));
+        assert!((l0.end_sec - 5.0).abs() < 1e-6);
+
+        // 2. Large p_begin (20.0..23.0) + relative direct x-bg begin=2.5 (no end/dur) -> 22.5..23.0 (NOT 2.5..23.0)
+        let l1 = &parsed.lines[1];
+        assert_eq!(l1.bg_text.as_deref(), Some("(echo)"));
+        assert_eq!(l1.bg_time_range(), Some((22.5, 23.0)));
+        assert!((l1.end_sec - 23.0).abs() < 1e-6);
+
+        // 3. Absolute p_begin (30.0..33.0) + absolute direct x-bg begin=32.5 (no end/dur) -> 32.5..33.0
+        let l2 = &parsed.lines[2];
+        assert_eq!(l2.bg_text.as_deref(), Some("(abs echo)"));
+        assert_eq!(l2.bg_time_range(), Some((32.5, 33.0)));
+        assert!((l2.end_sec - 33.0).abs() < 1e-6);
+
+        // 4. Relative p_begin (40.0, no p_end) + relative direct x-bg begin=2.5 (no end/dur) -> 42.5..44.5
+        let l3 = &parsed.lines[3];
+        assert_eq!(l3.bg_text.as_deref(), Some("(tail echo)"));
+        assert_eq!(l3.bg_time_range(), Some((42.5, 44.5)));
+        assert!((l3.end_sec - 44.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn animator_step_pause_jitter_preserves_word_clamps_and_anchor_while_explicit_seek_jumps() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">Line</span>
+                <span begin="00:07.500" end="00:10.000">zero</span>
+              </p>
+              <p begin="00:10.000" end="00:15.000">
+                <span begin="00:10.000" end="00:12.500">Line</span>
+                <span begin="00:12.500" end="00:15.000">one</span>
+              </p>
+              <p begin="00:15.000" end="00:20.000">
+                <span begin="00:15.000" end="00:17.500">Line</span>
+                <span begin="00:17.500" end="00:20.000">two</span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse ttml");
+        let mut anim = LyricsAnimator::default();
+        anim.bind_lyrics("test:pause_jitter", &parsed);
+
+        // Advance cleanly just past line 1 boundary (10.0s; with +0.10s headstart, 9.95 -> t_line=10.05)
+        anim.step(&parsed, 9.0, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 0);
+        anim.step(&parsed, 9.98, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        // Settle stagger delays after entering line 1
+        for _ in 0..20 {
+            anim.step(&parsed, 10.02, 760.0, 1.0 / 60.0);
+        }
+        assert_eq!(anim.anchor_idx(), 1);
+        let peak_word_t = anim.line_states[1].max_word_t;
+        assert!(peak_word_t >= 10.10);
+        assert_eq!(anim.line_states[1].stagger_delay_rem, 0.0);
+
+        // 1. Small backward jitter (< 0.25s, e.g. -0.20s crossing line boundary 10.02 -> 9.82):
+        //    MUST produce ZERO word-clamp reset, ZERO anchor_idx backward flip, and ZERO cascade stagger!
+        anim.step(&parsed, 9.82, 760.0, 1.0 / 60.0);
+        assert_eq!(
+            anim.anchor_idx(),
+            1,
+            "Small < 0.25s backward jitter near line boundary must NOT flip anchor_idx backward"
+        );
+        assert!(
+            (anim.line_states[1].max_word_t - peak_word_t).abs() < 1e-6,
+            "Small backward jitter must NOT reset max_word_t"
+        );
+        assert_eq!(
+            anim.line_states[2].stagger_delay_rem, 0.0,
+            "No cascade scroll stagger may trigger on < 0.25s pause jitter"
+        );
+
+        // 2. Mid-line backward jitter up to 0.75s (e.g. 12.50 -> 11.80, drop = 0.70s < 0.80s):
+        //    MUST preserve max_word_t without word-clamp reset!
+        anim.step(&parsed, 12.50, 760.0, 1.0 / 60.0);
+        let mid_word_t = anim.line_states[1].max_word_t;
+        assert!((mid_word_t - 12.60).abs() < 1e-6);
+        anim.step(&parsed, 11.80, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        assert!(
+            (anim.line_states[1].max_word_t - mid_word_t).abs() < 1e-6,
+            "Backward jitter < 0.80s must NOT reset max_word_t (got {}, expected {})",
+            anim.line_states[1].max_word_t,
+            mid_word_t
+        );
+
+        // 3. Large backward jump (>= 0.80s, e.g. 12.50 -> 8.50) resets max_word_t and jumps anchor cleanly!
+        anim.step(&parsed, 8.50, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 0);
+        assert!(
+            anim.line_states[1].max_word_t < 0.0,
+            "Large >= 0.80s backward jump must reset stale max_word_t"
+        );
+
+        // 4. Explicit seek via reset_word_clamps() jumps even for a tiny -0.15s backward seek!
+        anim.step(&parsed, 10.02, 760.0, 1.0 / 60.0);
+        assert_eq!(anim.anchor_idx(), 1);
+        anim.reset_word_clamps();
+        anim.step(&parsed, 9.85, 760.0, 1.0 / 60.0);
+        assert_eq!(
+            anim.anchor_idx(),
+            0,
+            "Explicit seek after reset_word_clamps() must jump immediately even for -0.17s"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_any_lyrics_file_accepts_lrc_lines_starting_with_paren_and_falls_through() {
+        let lrc_with_parens = "\
+[00:00.00](Intro)
+[00:14.50](Ooh yeah)
+[00:30.00](和声)
+[00:35.00]Normal vocal line
+";
+        let parsed = parse_any_lyrics_file(lrc_with_parens)
+            .expect("LRC with lines starting with '(' must not be rejected by YRC sniffer");
+        assert_eq!(parsed.lines.len(), 4);
+        assert_eq!(parsed.lines[0].text, "(Intro)");
+        assert_eq!(parsed.lines[1].text, "(Ooh yeah)");
+        assert_eq!(parsed.lines[2].text, "(和声)");
+        assert_eq!(parsed.lines[3].text, "Normal vocal line");
+
+        // LRC mentioning `<tt` and `<p` inside lyric text must also fall through to LRC cleanly
+        let lrc_with_xml_text = "[00:01.00]literal <tt and <p text\n[00:04.00]second line\n";
+        let parsed_xml_fallback = parse_any_lyrics_file(lrc_with_xml_text)
+            .expect("LRC containing <tt/<p substrings must fall through from TTML to LRC");
+        assert_eq!(parsed_xml_fallback.lines.len(), 2);
+
+        // Genuine YRC still parses as word-synced YRC
+        let yrc = "[1000,2000](1000,800,0)你(1800,1200,0)好\n";
+        let parsed_yrc = parse_any_lyrics_file(yrc).expect("valid YRC must parse");
+        assert!(parsed_yrc.is_syllable_synced);
+        assert_eq!(parsed_yrc.lines.len(), 1);
+        assert_eq!(parsed_yrc.lines[0].text, "你好");
+    }
+
+    #[test]
+    fn non_finite_and_negative_timestamps_are_rejected_without_sort_panic() {
+        for bad in [
+            "NaN",
+            "-NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "-1.5",
+            "-200ms",
+            "-3s",
+            "01:-5.0",
+            "NaN:00",
+            "1e309:00",
+            "1e308:00:00",
+        ] {
+            assert_eq!(
+                parse_timestamp_str(bad),
+                None,
+                "invalid timestamp `{bad}` must be rejected"
+            );
+        }
+        assert_eq!(parse_timestamp_str("00:01.500"), Some(1.5));
+        assert_eq!(parse_timestamp_str("1500ms"), Some(1.5));
+
+        // 35+ lines mixing NaN/inf/negative timestamps with out-of-order valid lines must never panic in driftsort
+        let mut ttml = String::from(r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>"#);
+        for i in 0..32usize {
+            let sec = 40.0 - (i as f64);
+            ttml.push_str(&format!(
+                r#"<p begin="{sec:.3}s" end="{:.3}s">Line {i}</p>"#,
+                sec + 1.0
+            ));
+            if i % 4 == 0 {
+                ttml.push_str(r#"<p begin="NaN" end="NaN">Bad NaN</p>"#);
+                ttml.push_str(r#"<p begin="inf" end="inf">Bad Inf</p>"#);
+                ttml.push_str(r#"<p begin="-5s" end="-1s">Bad Neg</p>"#);
+                ttml.push_str(
+                    r#"<p begin="10s" dur="1e309"><span begin="NaN" end="inf">Bad span</span></p>"#,
+                );
+            }
+        }
+        ttml.push_str("</div></body></tt>");
+
+        let parsed = parse_ttml_lyrics(&ttml, "TTML").expect("valid TTML lines must survive");
+        // 32 valid lines + 8 valid `<p begin="10s">` lines whose non-finite `dur` & `<span>`
+        // timings fell back safely to line-synced finite timestamps; all 24 NaN/Inf/Neg `<p>` lines dropped.
+        assert_eq!(parsed.lines.len(), 40);
+        for line in &parsed.lines {
+            assert!(
+                !matches!(line.text.as_str(), "Bad NaN" | "Bad Inf" | "Bad Neg"),
+                "malformed <p> line `{}` must be dropped",
+                line.text
+            );
+            assert!(line.start_sec.is_finite() && line.start_sec >= 0.0);
+            assert!(line.end_sec.is_finite() && line.end_sec >= line.start_sec);
+            if line.text == "Bad span" {
+                assert!(!line.has_word_sync);
+                assert!((line.start_sec - 10.0).abs() < 1e-6);
+            }
+        }
+        for w in parsed.lines.windows(2) {
+            assert!(w[0].start_sec <= w[1].start_sec);
+        }
+
+        // YRC with >308-digit overflow numbers (f64::INFINITY) must be skipped safely
+        let huge = "9".repeat(320);
+        let yrc_overflow = format!(
+            "[{huge},1000](1000,200,0)Overflow\n[2000,1000](2000,400,0)Good(2400,{huge},0)Ok\n"
+        );
+        let parsed_yrc = parse_yrc_lyrics(&yrc_overflow, None).expect("finite YRC line survives");
+        assert_eq!(parsed_yrc.lines.len(), 1);
+        assert!(parsed_yrc.lines[0].start_sec.is_finite());
+        assert!(parsed_yrc.lines[0].end_sec.is_finite());
+    }
+
+    #[test]
+    fn lrc_supports_100_plus_minutes_and_clearing_end_timestamps() {
+        let lrc = "\
+[ti:Long Podcast]
+[00:01.25]First cue
+[00:02.50]
+[00:15.00]Second cue
+[00:16.20]
+[100:00.50]Past 100 minutes
+[100:02.00]
+[125:30.00]<125:30.00>Long <125:31.00>karaoke<125:32.25>
+";
+        let parsed = parse_lrc_lyrics(lrc, None, "LRC").expect("parse long LRC");
+        assert_eq!(
+            parsed.lines.len(),
+            4,
+            "Empty clearing timestamps must bound preceding cues without emitting blank lines"
+        );
+        assert!((parsed.lines[0].start_sec - 1.25).abs() < 1e-6);
+        assert!(
+            (parsed.lines[0].end_sec - 2.50).abs() < 1e-6,
+            "Short cue must clear at [00:02.50], got {}",
+            parsed.lines[0].end_sec
+        );
+        assert!((parsed.lines[1].start_sec - 15.00).abs() < 1e-6);
+        assert!((parsed.lines[1].end_sec - 16.20).abs() < 1e-6);
+        assert!((parsed.lines[2].start_sec - 6000.50).abs() < 1e-6);
+        assert!((parsed.lines[2].end_sec - 6002.00).abs() < 1e-6);
+        assert_eq!(parsed.lines[2].text, "Past 100 minutes");
+        assert!((parsed.lines[3].start_sec - 7530.0).abs() < 1e-6);
+        assert!(parsed.lines[3].has_word_sync);
+        assert_eq!(parsed.lines[3].text, "Long karaoke");
+
+        // Round-trip Bilibili subtitle_body_to_lrc output with >= 100m cue and silence gap
+        let bili_body = serde_json::json!({
+            "body": [
+                { "from": 1.25, "to": 2.10, "content": "开场白" },
+                { "from": 6005.50, "to": 6007.00, "content": "百分钟以后" }
+            ]
+        });
+        let bili_lrc = crate::bilibili_api::subtitle_body_to_lrc(&bili_body, None)
+            .expect("bilibili subtitle converts to LRC");
+        let parsed_bili = parse_lrc_lyrics(&bili_lrc, None, "B站字幕").expect("parse bili lrc");
+        assert_eq!(parsed_bili.lines.len(), 2);
+        assert!((parsed_bili.lines[0].end_sec - 2.10).abs() < 1e-6);
+        assert!((parsed_bili.lines[1].start_sec - 6005.50).abs() < 1e-6);
+        assert!((parsed_bili.lines[1].end_sec - 6007.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn single_word_enhanced_lrc_keeps_word_sync_and_never_leaks_inline_tags() {
+        let lrc = "\
+[00:10.00]<00:10.00>Yeah<00:11.50>
+[00:15.00]Oh<00:16.25>
+[00:20.00]<00:20.00><00:21.00>
+[00:25.00]<00:25.00>Solo
+";
+        let parsed = parse_lrc_lyrics(lrc, None, "Enhanced LRC").expect("parse enhanced LRC");
+        assert_eq!(parsed.lines.len(), 3);
+        assert!(parsed.is_syllable_synced);
+
+        assert_eq!(parsed.lines[0].text, "Yeah");
+        assert!(!parsed.lines[0].text.contains('<'));
+        assert!(parsed.lines[0].has_word_sync);
+        assert_eq!(parsed.lines[0].syllables.len(), 1);
+        assert!((parsed.lines[0].end_sec - 11.50).abs() < 1e-6);
+
+        assert_eq!(parsed.lines[1].text, "Oh");
+        assert!(!parsed.lines[1].text.contains('<'));
+        assert!(parsed.lines[1].has_word_sync);
+        assert_eq!(parsed.lines[1].syllables.len(), 1);
+        assert!((parsed.lines[1].end_sec - 16.25).abs() < 1e-6);
+
+        assert_eq!(parsed.lines[2].text, "Solo");
+        assert!(!parsed.lines[2].text.contains('<'));
+        assert!(parsed.lines[2].has_word_sync);
+    }
+
+    #[test]
+    fn ttml_pretty_printed_indentation_collapses_to_single_space() {
+        assert_eq!(normalize_inter_span_xml_text("\n                "), " ");
+        assert_eq!(normalize_inter_span_xml_text("   \r\n\t   "), " ");
+        assert_eq!(normalize_inter_span_xml_text("  ,  "), " , ");
+
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body>
+            <div>
+              <p begin="00:05.000" end="00:10.000">
+                <span begin="00:05.000" end="00:07.500">Line</span>
+                <span begin="00:07.500" end="00:10.000">zero</span>
+                <span ttm:role="x-bg">
+                  <span begin="00:07.000" end="00:08.500">(part</span>
+                  <span begin="00:08.500" end="00:10.000">two)</span>
+                </span>
+              </p>
+            </div>
+          </body>
+        </tt>"#;
+
+        let parsed = parse_ttml_lyrics(ttml, "TTML").expect("parse pretty-printed ttml");
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "Line zero");
+        assert_eq!(parsed.lines[0].bg_text.as_deref(), Some("(part two)"));
+        assert!(!parsed.lines[0].text.contains("  "));
+        assert!(!parsed.lines[0].bg_text.as_deref().unwrap().contains("  "));
+    }
+
+    #[test]
+    fn yrc_extends_end_sec_to_last_syllable_and_sorts_out_of_order_lines() {
+        let yrc = "\
+[10000,0](10000,500,0)后(10500,1500,0)面
+[2000,100](2000,1000,0)前(3000,1500,0)面
+";
+        let parsed = parse_yrc_lyrics(yrc, None).expect("parse yrc");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "前面");
+        assert!((parsed.lines[0].start_sec - 2.0).abs() < 1e-6);
+        assert!(
+            (parsed.lines[0].end_sec - 4.5).abs() < 1e-6,
+            "YRC end_sec must extend to last syllable end (4.5s), got {}",
+            parsed.lines[0].end_sec
+        );
+        assert_eq!(parsed.lines[1].text, "后面");
+        assert!((parsed.lines[1].start_sec - 10.0).abs() < 1e-6);
+        assert!(
+            (parsed.lines[1].end_sec - 12.0).abs() < 1e-6,
+            "YRC line with dur=0 must extend end_sec to last syllable end (12.0s), got {}",
+            parsed.lines[1].end_sec
+        );
+    }
+
+    #[test]
+    fn local_track_paths_cache_evicts_oldest_entries_at_cap() {
+        let mut cache = BoundedLocalTrackPaths::default();
+        cache.insert_bounded("local:a", std::path::PathBuf::from("a.flac"), 2);
+        cache.insert_bounded("local:b", std::path::PathBuf::from("b.flac"), 2);
+        // Updating existing key must not evict or grow order queue
+        cache.insert_bounded("local:a", std::path::PathBuf::from("a2.flac"), 2);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert_eq!(
+            cache.map.get("local:a"),
+            Some(&std::path::PathBuf::from("a2.flac"))
+        );
+
+        // Inserting a 3rd key evicts the oldest entry (`local:a`) and stays bounded at 2
+        cache.insert_bounded("local:c", std::path::PathBuf::from("c.flac"), 2);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.order.len(), 2);
+        assert!(!cache.map.contains_key("local:a"));
+        assert!(cache.map.contains_key("local:b"));
+        assert!(cache.map.contains_key("local:c"));
+    }
+}

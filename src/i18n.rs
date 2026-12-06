@@ -1,0 +1,4889 @@
+use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AppLanguage {
+    #[default]
+    Auto,
+    ZhCn,
+    ZhTw,
+    En,
+    Ja,
+    Ko,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResolvedLang {
+    ZhCn = 0,
+    ZhTw = 1,
+    En = 2,
+    Ja = 3,
+    Ko = 4,
+}
+
+impl AppLanguage {
+    pub const ALL: [AppLanguage; 6] = [
+        AppLanguage::Auto,
+        AppLanguage::ZhCn,
+        AppLanguage::ZhTw,
+        AppLanguage::En,
+        AppLanguage::Ja,
+        AppLanguage::Ko,
+    ];
+
+    /// Native autonym displayed on the language selector pill so users of any locale can
+    /// always recognize and switch back to their own language immediately.
+    pub fn autonym(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ZhCn => "简体中文",
+            Self::ZhTw => "繁體中文",
+            Self::En => "English",
+            Self::Ja => "日本語",
+            Self::Ko => "한국어",
+        }
+    }
+
+    pub fn resolve(self) -> ResolvedLang {
+        match self {
+            Self::Auto => detect_system_language(),
+            Self::ZhCn => ResolvedLang::ZhCn,
+            Self::ZhTw => ResolvedLang::ZhTw,
+            Self::En => ResolvedLang::En,
+            Self::Ja => ResolvedLang::Ja,
+            Self::Ko => ResolvedLang::Ko,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::ZhCn => 1,
+            Self::ZhTw => 2,
+            Self::En => 3,
+            Self::Ja => 4,
+            Self::Ko => 5,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ZhCn,
+            2 => Self::ZhTw,
+            3 => Self::En,
+            4 => Self::Ja,
+            5 => Self::Ko,
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl ResolvedLang {
+    pub fn am_api_locale(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-Hans-CN",
+            Self::ZhTw => "zh-Hant-TW",
+            Self::En => "en-US",
+            Self::Ja => "ja-JP",
+            Self::Ko => "ko-KR",
+        }
+    }
+
+    fn idx(self) -> Option<usize> {
+        match self {
+            Self::ZhCn => None,
+            Self::ZhTw => Some(0),
+            Self::En => Some(1),
+            Self::Ja => Some(2),
+            Self::Ko => Some(3),
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ZhTw,
+            2 => Self::En,
+            3 => Self::Ja,
+            4 => Self::Ko,
+            _ => Self::ZhCn,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn GetUserDefaultUILanguage() -> u16;
+}
+
+pub fn detect_system_language() -> ResolvedLang {
+    #[cfg(target_os = "windows")]
+    {
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        map_win32_langid(lang_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ResolvedLang::En
+    }
+}
+
+/// Maps a Win32 `LANGID` returned by `GetUserDefaultUILanguage()` to a supported `ResolvedLang`.
+pub fn map_win32_langid(lang_id: u16) -> ResolvedLang {
+    let primary = lang_id & 0x03FF;
+    let sub = (lang_id >> 10) & 0x003F;
+    match primary {
+        0x04 => {
+            // Chinese: sublang 0x01 (TW), 0x03 (HK), 0x05 (MO) -> Traditional; 0x02 (CN), 0x04 (SG) -> Simplified
+            match sub {
+                0x01 | 0x03 | 0x05 => ResolvedLang::ZhTw,
+                _ => ResolvedLang::ZhCn,
+            }
+        }
+        0x11 => ResolvedLang::Ja,
+        0x12 => ResolvedLang::Ko,
+        _ => ResolvedLang::En,
+    }
+}
+
+static ACTIVE_APP_LANG: AtomicU8 = AtomicU8::new(0); // AppLanguage::Auto
+static ACTIVE_RESOLVED_LANG: AtomicU8 = AtomicU8::new(255); // 255 = uninitialized
+
+pub fn set_active_language(lang: AppLanguage) {
+    ACTIVE_APP_LANG.store(lang.to_u8(), Ordering::Release);
+    ACTIVE_RESOLVED_LANG.store(lang.resolve() as u8, Ordering::Release);
+}
+
+#[inline]
+pub fn active_language() -> AppLanguage {
+    AppLanguage::from_u8(ACTIVE_APP_LANG.load(Ordering::Acquire))
+}
+
+#[inline]
+pub fn active_resolved_language() -> ResolvedLang {
+    let v = ACTIVE_RESOLVED_LANG.load(Ordering::Acquire);
+    if v == 255 {
+        let resolved = AppLanguage::Auto.resolve();
+        ACTIVE_RESOLVED_LANG.store(resolved as u8, Ordering::Release);
+        resolved
+    } else {
+        ResolvedLang::from_u8(v)
+    }
+}
+
+pub fn am_api_locale() -> &'static str {
+    active_resolved_language().am_api_locale()
+}
+
+/// Exact UI dictionary: Simplified Chinese key -> `[Traditional Chinese, English, Japanese, Korean]`.
+static EXACT_TABLE: Lazy<HashMap<&'static str, [&'static str; 4]>> = Lazy::new(|| {
+    let entries: &[(&'static str, [&'static str; 4])] = &[
+        // --- Sidebar & Navigation ---
+        ("主页", ["首頁", "Home", "ホーム", "홈"]),
+        ("新发现", ["新發現", "New", "見つける", "새로운 음악"]),
+        ("广播", ["廣播", "Radio", "ラジオ", "라디오"]),
+        ("可视化", ["視覺化", "Visualizer", "ビジュアライザ", "시각화"]),
+        ("搜索", ["搜尋", "Search", "検索", "검색"]),
+        ("资料库", ["資料庫", "Library", "ライブラリ", "보관함"]),
+        ("最近添加", ["最近加入", "Recently Added", "最近追加した項目", "최근 추가된 항목"]),
+        ("艺人", ["藝人", "Artists", "アーティスト", "아티스트"]),
+        ("专辑", ["專輯", "Albums", "アルバム", "앨범"]),
+        ("歌曲", ["歌曲", "Songs", "曲", "노래"]),
+        ("专属推荐", ["專屬推薦", "Made For You", "あなたにおすすめ", "맞춤 추천"]),
+        ("已下载", ["已下載", "Downloaded", "ダウンロード済み", "다운로드됨"]),
+        ("播放列表", ["播放清單", "Playlists", "プレイリスト", "플레이리스트"]),
+        ("所有播放列表", ["所有播放清單", "All Playlists", "すべてのプレイリスト", "모든 플레이리스트"]),
+        ("设置", ["設定", "Settings", "設定", "설정"]),
+        ("编辑", ["編輯", "Edit", "編集", "편집"]),
+        ("完成", ["完成", "Done", "完了", "완료"]),
+        ("取消", ["取消", "Cancel", "キャンセル", "취소"]),
+        ("收起", ["收起", "Hide", "閉じる", "접기"]),
+        ("返回网格", ["返回網格", "Back to Grid", "グリッドへ戻る", "그리드로 돌아가기"]),
+
+        // --- Backend Headings & Labels ---
+        ("播放后端与音乐源", ["播放後端與音樂源", "Playback Backend & Music Source", "再生バックエンドと音源", "재생 백엔드 및 음원"]),
+        ("界面语言", ["介面語言", "Language", "言語", "언어"]),
+        ("跟随系统自动识别语言，或手动切换界面显示语言（立即生效）", [
+            "跟隨系統自動識別語言，或手動切換介面顯示語言（立即生效）",
+            "Follow OS locale automatically or switch UI language instantly without restarting",
+            "OSの言語に自動追従、または再起動なしで表示言語を即時切替",
+            "시스템 언어를 자동으로 따르거나 재시작 없이 UI 언어를 즉시 전환합니다"
+        ]),
+        ("Apple Music 原生", ["Apple Music 原生", "Apple Music Native", "Apple Music ネイティブ", "Apple Music 네이티브"]),
+        ("Apple Music 网页", ["Apple Music 網頁", "Apple Music Web", "Apple Music Web", "Apple Music 웹"]),
+        ("Apple Music 网页版", ["Apple Music 網頁版", "Apple Music Web", "Apple Music Web", "Apple Music 웹"]),
+        ("AM 网页 (不推荐)", ["AM 網頁 (不推薦)", "AM Web (Not Rec.)", "AM Web (非推奨)", "AM 웹 (비권장)"]),
+        ("Apple Music 网页版 (不推荐)", ["Apple Music 網頁版 (不推薦)", "Apple Music Web (Not Recommended)", "Apple Music Web (非推奨)", "Apple Music 웹 (비권장)"]),
+        ("网易云音乐", ["網易雲音樂", "NetEase Cloud", "NetEase Music", "넷이즈 클라우드"]),
+        ("QQ 音乐", ["QQ 音樂", "QQ Music", "QQ Music", "QQ 뮤직"]),
+        ("外置 SMTC", ["外置 SMTC", "External SMTC", "外部 SMTC", "외부 SMTC"]),
+        ("外置媒体接管", ["外置媒體接管", "External Media", "外部メディア連携", "외부 미디어 연동"]),
+        ("网易云 · 发现主页", ["網易雲 · 探索首頁", "NetEase · Home", "NetEase · ホーム", "넷이즈 · 홈"]),
+        ("QQ 音乐 · 推荐主页", ["QQ 音樂 · 推薦首頁", "QQ Music · Home", "QQ Music · ホーム", "QQ 뮤직 · 홈"]),
+        ("新碟与热歌广场", ["新碟與熱歌廣場", "New Releases & Hot", "新譜と人気チャート", "신곡 및 인기 차트"]),
+        ("新碟首发与广场", ["新碟首發與廣場", "New Albums & Plaza", "新着アルバム", "최신 앨범"]),
+        ("私人 FM 与电台", ["私人 FM 與電台", "Personal FM & Radio", "パーソナルFM・ラジオ", "개인 FM 및 라디오"]),
+        ("QQ 音乐电台", ["QQ 音樂電台", "QQ Music Radio", "QQ Music ラジオ", "QQ 뮤직 라디오"]),
+        ("私人 FM", ["私人 FM", "Personal FM", "パーソナルFM", "개인 FM"]),
+        ("每日推荐", ["每日推薦", "Daily Mix", "毎日のおすすめ", "오늘의 추천"]),
+        ("热歌榜", ["熱歌榜", "Hot Charts", "人気チャート", "인기 차트"]),
+        ("QQ 热歌榜", ["QQ 熱歌榜", "QQ Hot Charts", "QQ 人気チャート", "QQ 인기 차트"]),
+        ("QQ 电台", ["QQ 電台", "QQ Radio", "QQ ラジオ", "QQ 라디오"]),
+        ("网易云 · 每日推荐歌曲", ["網易雲 · 每日推薦歌曲", "NetEase · Daily Picks", "NetEase · 毎日のおすすめ曲", "넷이즈 · 오늘의 추천곡"]),
+        ("网易云 · 热门单曲", ["網易雲 · 熱門單曲", "NetEase · Top Tracks", "NetEase · 人気トラック", "넷이즈 · 인기 트랙"]),
+        ("QQ 音乐 · 巅峰热歌", ["QQ 音樂 · 巔峰熱歌", "QQ Music · Top Hits", "QQ Music · トップヒット", "QQ 뮤직 · 인기 차트"]),
+        ("资料库歌曲", ["資料庫歌曲", "Library Songs", "ライブラリの曲", "보관함 노래"]),
+
+        // --- Backend Descriptions & Search Placeholders ---
+        ("通过本机 Apple Music 后台服务播放 Hi-Res / 无损 ALAC，主页与资料库同步官方目录", [
+            "透過本機 Apple Music 背景服務播放 Hi-Res / 無損 ALAC，首頁與資料庫同步官方目錄",
+            "Plays Hi-Res / Lossless ALAC via the local Apple Music service with full official catalog & library sync",
+            "ローカルApple MusicサービスでHi-Res/ロスレスALAC再生、公式カタログとライブラリ同期に対応",
+            "로컬 Apple Music 서비스를 통해 Hi-Res / 무손실 ALAC 재생 및 공식 카탈로그·보관함 동기화"
+        ]),
+        ("通过内置 Edge MusicKit JS 网页引擎播放 Apple Music 完整曲库与电台，无需微软商店原版客户端", [
+            "透過內建 Edge MusicKit JS 網頁引擎播放 Apple Music 完整曲庫與電台，無需微軟商店原版用戶端",
+            "Plays full Apple Music catalog & radio via embedded Edge MusicKit JS — no Microsoft Store client required",
+            "内蔵Edge MusicKit JSでApple Music全曲とラジオを再生（ストア版クライアント不要）",
+            "내장 Edge MusicKit JS로 Apple Music 전체 음원 및 라디오 재생 (스토어 앱 불필요)"
+        ]),
+        ("不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端", [
+            "不推薦：透過內建 Edge 背景零渲染引擎（MusicKit JS / Widevine）播放，音質上限為 AAC 256kbps 且依賴瀏覽器處理程序；建議優先使用 Apple Music 原生無損後端",
+            "Not recommended: plays via embedded Edge Silent Background Audio Engine (MusicKit JS / Widevine), capped at AAC 256kbps and dependent on browser processes; prefer Apple Music Native Lossless",
+            "非推奨：内蔵 Edge バックグラウンド音声エンジン（MusicKit JS / Widevine）で再生。音質上限は AAC 256kbps でブラウザプロセスに依存するため、Apple Music ネイティブ（ロスレス）を推奨",
+            "비권장: 내장 Edge 백그라운드 제로 렌더 오디오 엔진(MusicKit JS / Widevine)으로 재생하며 음질이 AAC 256kbps로 제한되고 브라우저 프로세스에 의존합니다. Apple Music 네이티브 무손실 백엔드 사용을 권장합니다"
+        ]),
+        ("原生流媒体解码直出，主页/发现/电台/搜索全面切换为网易云曲库，支持内置扫码登录与 YRC 逐字歌词", [
+            "原生串流解碼直出，首頁/發現/電台/搜尋全面切換為網易雲曲庫，支援內建掃碼登入與 YRC 逐字歌詞",
+            "Native MediaFoundation + WASAPI playback for NetEase Cloud Music with built-in QR login & YRC word lyrics",
+            "NetEase MusicのネイティブWASAPI再生・QRログイン・YRC歌詞同期に対応",
+            "넷이즈 클라우드 뮤직 네이티브 WASAPI 재생, 내장 QR 로그인 및 YRC 가사 지원"
+        ]),
+        ("原生流媒体解码直出，主页/发现/电台/搜索全面切换为 QQ 音乐巅峰榜与歌单，支持 Cookie 解锁高音质", [
+            "原生串流解碼直出，首頁/發現/電台/搜尋全面切換為 QQ 音樂巔峰榜與歌單，支援 Cookie 解鎖高音質",
+            "Native MediaFoundation + WASAPI playback for QQ Music charts & playlists with Cookie high-quality unlock",
+            "QQ MusicのネイティブWASAPI再生、チャート・プレイリスト、Cookie高音質解除に対応",
+            "QQ 뮤직 네이티브 WASAPI 재생, 인기 차트·플레이리스트 및 쿠키 고음질 지원"
+        ]),
+        ("只读/控制当前系统正在播放的任意音乐软件（Spotify / 客户端 / 浏览器），专注歌词与音频可视化", [
+            "唯讀/控制目前系統正在播放的任意音樂軟體（Spotify / 用戶端 / 瀏覽器），專注歌詞與音訊視覺化",
+            "Follows & controls any active Windows SMTC player (Spotify, browser, desktop apps) with lyrics & visualizer",
+            "システム上で再生中の任意のプレイヤー（Spotify・ブラウザ等）と連携して歌詞・ビジュアライザを表示",
+            "시스템에서 재생 중인 모든 음악 앱(Spotify, 브라우저 등)과 연동하여 가사 및 시각화 제공"
+        ]),
+        ("搜索 Apple Music", ["搜尋 Apple Music", "Search Apple Music", "Apple Music を検索", "Apple Music 검색"]),
+        ("搜索网易云歌曲、专辑、歌单", ["搜尋網易雲歌曲、專輯、歌單", "Search NetEase songs, albums...", "NetEase の曲・アルバムを検索", "넷이즈 노래·앨범·플레이리스트 검색"]),
+        ("搜索 QQ 音乐歌曲、专辑、歌单", ["搜尋 QQ 音樂歌曲、專輯、歌單", "Search QQ Music songs, albums...", "QQ Music の曲・アルバムを検索", "QQ 뮤직 노래·앨범·플레이리스트 검색"]),
+        ("搜索曲库（切换对应后端播放）", ["搜尋曲庫（切換對應後端播放）", "Search catalog...", "カタログを検索...", "카탈로그 검색..."]),
+        ("在左侧搜索栏输入歌曲、艺人或专辑名称（支持中文输入法与 Ctrl+V 粘贴）。", [
+            "在左側搜尋欄輸入歌曲、藝人或專輯名稱（支援輸入法與 Ctrl+V 貼上）。",
+            "Type a song, artist, or album in the search box on the left (supports IME & Ctrl+V).",
+            "左の検索欄に曲名・アーティスト・アルバム名を入力してください。",
+            "왼쪽 검색창에 노래, 아티스트 또는 앨범 이름을 입력하세요."
+        ]),
+
+        // --- Playback, Transport, Detail & Artist Pages ---
+        ("播放", ["播放", "Play", "再生", "재생"]),
+        ("加载中", ["載入中", "Loading", "読込中", "로딩 중"]),
+        ("随机播放", ["隨機播放", "Shuffle", "シャッフル", "셔플"]),
+        ("立即播放全部", ["立即播放全部", "Play All", "すべて再生", "전체 재생"]),
+        ("下一首播放", ["下一首播放", "Play Next", "次に再生", "다음에 재생"]),
+        ("选择要前往的艺人", ["選擇要前往的藝人", "Choose Artist", "アーティストを選択", "아티스트 선택"]),
+        ("添加到歌单 ›", ["加入播放清單 ›", "Add to Playlist ›", "プレイリストに追加 ›", "플레이리스트에 추가 ›"]),
+        ("添加到歌单 ▾", ["加入播放清單 ▾", "Add to Playlist ▾", "プレイリストに追加 ▾", "플레이리스트에 추가 ▾"]),
+        ("添加到资料库", ["加入資料庫", "Add to Library", "ライブラリに追加", "보관함에 추가"]),
+        ("跨平台复制", ["跨平台複製", "Transfer", "別サービスへ複製", "플랫폼 복사"]),
+        ("跨平台复制歌单...", ["跨平台複製歌單...", "Transfer Playlist...", "プレイリストを複製...", "플레이리스트 복사..."]),
+        ("跨平台歌单复制", ["跨平台歌單複製", "Cross-Platform Playlist Transfer", "クロスプラットフォーム複製", "크로스 플랫폼 플레이리스트 복사"]),
+        ("选择目标平台：", ["選擇目標平台：", "Destination platform:", "コピー先プラットフォーム：", "대상 플랫폼 선택:"]),
+        ("开始跨平台复制", ["開始跨平台複製", "Start Transfer", "複製を開始", "복사 시작"]),
+        ("切换平台并播放", ["切換平台並播放", "Switch & Play", "切替えて再生", "전환 후 재생"]),
+        ("Apple Music 云端歌单", ["Apple Music 雲端歌單", "Apple Music Cloud", "Apple Music クラウド", "Apple Music 클라우드"]),
+        ("网易云云端歌单", ["網易雲雲端歌單", "NetEase Cloud", "NetEase クラウド", "넷이즈 클라우드"]),
+        ("QQ 音乐匹配队列", ["QQ 音樂配對佇列", "QQ Music Queue", "QQ Music キュー", "QQ 뮤직 재생목록"]),
+        ("未命中歌曲自动下载转码并上传 Apple Music 资料库", [
+            "未命中歌曲自動下載轉碼並上傳 Apple Music 資料庫",
+            "Auto-download & convert unmatched tracks (ALAC) to Apple Music Library",
+            "未一致曲を自動ダウンロード・ALAC変換して Apple Music ライブラリへ追加",
+            "미일치 곡 자동 다운로드·ALAC 변환 후 Apple Music 보관함에 추가"
+        ]),
+        ("从网易云/QQ流下载 · NCM解密 · FLAC转ALAC · 自动写入资料库目录", [
+            "從網易雲/QQ串流下載 · NCM解密 · FLAC轉ALAC · 自動寫入資料庫目錄",
+            "NetEase/QQ stream · NCM decrypt · FLAC→ALAC · Stage to Auto-Add folder",
+            "NetEase/QQ取得 · NCM復号 · FLAC→ALAC変換 · 自動追加フォルダへ出力",
+            "넷이즈/QQ 스트림 · NCM 복호화 · FLAC→ALAC · 자동 추가 폴더에 저장"
+        ]),
+        ("打开导入目录", ["開啟匯入目錄", "Open Import Folder", "追加フォルダを開く", "가져오기 폴더 열기"]),
+        ("上传本地音频", ["上傳本地音訊", "Upload Audio", "ローカル追加", "로컬 오디오 업로드"]),
+        ("上传转码中...", ["上傳轉碼中...", "Uploading...", "変換・送信中...", "변환 및 업로드 중..."]),
+        ("推送至 Apple Music", ["推送至 Apple Music", "Send to Apple Music", "Apple Music へ送信", "Apple Music으로 전송"]),
+        ("同步至 Apple Music", ["同步至 Apple Music", "Sync to Apple Music", "Apple Music と同期", "Apple Music에 동기화"]),
+        ("同步资料库", ["同步資料庫", "Sync Library", "ライブラリを同期", "보관함 동기화"]),
+        ("同步验证中...", ["同步驗證中...", "Syncing...", "同期・検証中...", "동기화 확인 중..."]),
+        ("取消同步", ["取消同步", "Cancel Sync", "同期をキャンセル", "동기화 취소"]),
+        ("重试同步此曲", ["重試同步此曲", "Retry Sync Track", "この曲を再同期", "이 곡 동기화 재시도"]),
+        ("移出虚拟歌单", ["移出虛擬歌單", "Remove from Virtual Playlist", "仮想プレイリストから削除", "가상 플레이리스트에서 제거"]),
+        ("移除待上传", ["移除待上傳", "Remove Pending Upload", "同期待ちから削除", "업로드 대기에서 제거"]),
+        ("删除虚拟歌单", ["刪除虛擬歌單", "Delete Virtual Playlist", "仮想プレイリストを削除", "가상 플레이리스트 삭제"]),
+        ("添加到其他歌单 ›", ["加入其他歌單 ›", "Add to Other Playlist ›", "他のプレイリストに追加 ›", "다른 플레이리스트에 추가 ›"]),
+        ("添加到其他歌单 ▾", ["加入其他歌單 ▾", "Add to Other Playlist ▾", "他のプレイリストに追加 ▾", "다른 플레이리스트에 추가 ▾"]),
+        ("被 Apple Music 拒收 (Not Added)", [
+            "被 Apple Music 拒收 (Not Added)",
+            "Rejected by Apple Music (Not Added)",
+            "Apple Music に拒否されました (Not Added)",
+            "Apple Music에서 거부됨 (Not Added)"
+        ]),
+        ("被拒收 · 重试", ["被拒收 · 重試", "Rejected · Retry", "拒否・再試行", "거부됨 · 재시도"]),
+        ("本地虚拟歌单", ["本機虛擬歌單", "Local Virtual Playlist", "ローカル仮想プレイリスト", "로컬 가상 플레이리스트"]),
+        ("混合播放列表", ["混合播放清單", "Hybrid Playlist", "ハイブリッドプレイリスト", "하이브리드 플레이리스트"]),
+        ("本地虚拟歌单（未登录云端）", [
+            "本機虛擬歌單（未登入雲端）",
+            "Local Virtual Playlist (Offline)",
+            "ローカル仮想プレイリスト（未ログイン）",
+            "로컬 가상 플레이리스트 (오프라인)"
+        ]),
+        ("已取消 Apple Music 资料库同步", [
+            "已取消 Apple Music 資料庫同步",
+            "Apple Music library sync cancelled",
+            "Apple Music ライブラリ同期をキャンセルしました",
+            "Apple Music 보관함 동기화가 취소되었습니다"
+        ]),
+        ("云端验证失败：Media-User-Token 已过期，请前往设置重新绑定", [
+            "雲端驗證失敗：Media-User-Token 已過期，請前往設定重新綁定",
+            "Cloud check failed: Media-User-Token expired — please re-bind in Settings",
+            "クラウド検証失敗：Media-User-Token の期限切れ。設定で再登録してください",
+            "클라우드 확인 실패: Media-User-Token 만료 — 설정에서 다시 연결하세요"
+        ]),
+        ("待同步 · 混合歌单曲目", [
+            "待同步 · 混合歌單曲目",
+            "Pending Sync · Hybrid Track",
+            "同期待ち · ハイブリッド曲",
+            "동기화 대기 · 하이브리드 트랙"
+        ]),
+        ("重试", ["重試", "Retry", "再試行", "재시도"]),
+        ("待同步", ["待同步", "Pending", "同期待ち", "동기화 대기"]),
+        ("同步中...", ["同步中...", "Syncing...", "同期中...", "동기화 중..."]),
+        ("等待云端确认", ["等待雲端確認", "Awaiting Cloud", "クラウド確認待ち", "클라우드 확인 대기"]),
+        ("未验证 · 重试", ["未驗證 · 重試", "Unverified · Retry", "未確認・再試行", "미확인 · 재시도"]),
+        ("Apple Music 资料库同步状态", [
+            "Apple Music 資料庫同步狀態",
+            "Apple Music Library Sync Status",
+            "Apple Music ライブラリ同期状態",
+            "Apple Music 보관함 동기화 상태"
+        ]),
+        ("转码并上传至 Apple Music 资料库", [
+            "轉碼並上傳至 Apple Music 資料庫",
+            "Convert & Upload to Apple Music Library",
+            "変換して Apple Music ライブラリへ追加",
+            "변환 후 Apple Music 보관함에 업로드"
+        ]),
+        ("添加到 Apple Music 歌单 ›", ["加入 Apple Music 播放清單 ›", "Add to Apple Music Playlist ›", "Apple Music プレイリストに追加 ›", "Apple Music 플레이리스트에 추가 ›"]),
+        ("添加到 Apple Music 歌单 ▾", ["加入 Apple Music 播放清單 ▾", "Add to Apple Music Playlist ▾", "Apple Music プレイリストに追加 ▾", "Apple Music 플레이리스트에 추가 ▾"]),
+        ("无版权", ["無版權", "Unavailable", "配信停止", "권한 없음"]),
+        ("VIP 试听", ["VIP 試聽", "VIP Preview", "VIP 試聴", "VIP 미리듣기"]),
+        ("付费试听", ["付費試聽", "Paid Preview", "有料試聴", "유료 미리듣기"]),
+        ("VIP·不可下", ["VIP·不可下", "VIP · No DL", "VIP・DL不可", "VIP·다운불가"]),
+        ("付费·不可下", ["付費·不可下", "Paid · No DL", "有料・DL不可", "유료·다운불가"]),
+        ("不可下载", ["不可下載", "No Download", "DL不可", "다운로드 불가"]),
+        ("数字专辑", ["數位專輯", "Digital Album", "デジタル", "디지털 앨범"]),
+        ("网易云音源 · 暂无版权 / 不可播放 / 不可下载", [
+            "網易雲音源 · 暫無版權 / 不可播放 / 不可下載",
+            "NetEase · Unavailable · Cannot Play or Download",
+            "NetEase · 権利制限 · 再生/DL不可",
+            "넷이즈 · 저작권 제한 · 재생/다운로드 불가"
+        ]),
+        ("网易云 VIP · 仅可试听片段 · 不可下载", [
+            "網易雲 VIP · 僅可試聽片段 · 不可下載",
+            "NetEase VIP · Preview Only · Cannot Download",
+            "NetEase VIP · 試聴のみ · DL不可",
+            "넷이즈 VIP · 미리듣기만 가능 · 다운로드 불가"
+        ]),
+        ("网易云数字专辑 · 仅可试听片段 · 不可下载", [
+            "網易雲數位專輯 · 僅可試聽片段 · 不可下載",
+            "NetEase Paid Album · Preview Only · Cannot Download",
+            "NetEase 有料アルバム · 試聴のみ · DL不可",
+            "넷이즈 유료 앨범 · 미리듣기만 가능 · 다운로드 불가"
+        ]),
+        ("网易云 VIP · 可完整播放 · 不可下载", [
+            "網易雲 VIP · 可完整播放 · 不可下載",
+            "NetEase VIP · Full Playback · Cannot Download",
+            "NetEase VIP · フル再生可 · DL不可",
+            "넷이즈 VIP · 전체 재생 가능 · 다운로드 불가"
+        ]),
+        ("网易云数字专辑 · 可完整播放 · 不可下载", [
+            "網易雲數位專輯 · 可完整播放 · 不可下載",
+            "NetEase Paid Album · Full Playback · Cannot Download",
+            "NetEase 有料アルバム · フル再生可 · DL不可",
+            "넷이즈 유료 앨범 · 전체 재생 가능 · 다운로드 불가"
+        ]),
+        ("网易云音源 · 可完整播放 · 不可下载", [
+            "網易雲音源 · 可完整播放 · 不可下載",
+            "NetEase · Full Playback · Cannot Download",
+            "NetEase · フル再生可 · DL不可",
+            "넷이즈 · 전체 재생 가능 · 다운로드 불가"
+        ]),
+        ("网易云 VIP · 可完整播放 · 可下载", [
+            "網易雲 VIP · 可完整播放 · 可下載",
+            "NetEase VIP · Full Playback · Downloadable",
+            "NetEase VIP · フル再生可 · DL可",
+            "넷이즈 VIP · 전체 재생 가능 · 다운로드 가능"
+        ]),
+        ("网易云数字专辑 · 可完整播放 · 可下载", [
+            "網易雲數位專輯 · 可完整播放 · 可下載",
+            "NetEase Paid Album · Full Playback · Downloadable",
+            "NetEase 有料アルバム · フル再生可 · DL可",
+            "넷이즈 유료 앨범 · 전체 재생 가능 · 다운로드 가능"
+        ]),
+        ("网易云音源 · 可完整播放 · 可下载", [
+            "網易雲音源 · 可完整播放 · 可下載",
+            "NetEase · Full Playback · Downloadable",
+            "NetEase · フル再生可 · DL可",
+            "넷이즈 · 전체 재생 가능 · 다운로드 가능"
+        ]),
+        ("热门歌曲", ["熱門歌曲", "Top Songs", "トップソング", "인기 노래"]),
+        ("专辑与单曲", ["專輯與單曲", "Albums & Singles", "アルバム＆シングル", "앨범 및 싱글"]),
+        ("全部", ["全部", "All", "すべて", "전체"]),
+        ("单曲与 EP", ["單曲與 EP", "Singles & EPs", "シングル＆EP", "싱글 및 EP"]),
+        ("现场专辑", ["現場專輯", "Live Albums", "ライブアルバム", "라이브 앨범"]),
+        ("合辑", ["合輯", "Compilations", "コンピレーション", "컴필레이션"]),
+        ("参与作品", ["參與作品", "Appears On", "参加作品", "참여 앨범"]),
+        ("查看全部", ["查看全部", "See All", "すべて表示", "모두 보기"]),
+        ("热门专辑", ["熱門專輯", "Top Albums", "人気アルバム", "인기 앨범"]),
+        ("热门单曲", ["熱門單曲", "Top Songs", "人気ソング", "인기 곡"]),
+        ("热门结果", ["熱門結果", "Top Results", "トップヒット", "상위 결과"]),
+        ("精选歌单", ["精選歌單", "Featured Playlists", "おすすめプレイリスト", "추천 플레이리스트"]),
+        ("精选推荐", ["精選推薦", "Featured", "ピックアップ", "추천"]),
+        ("更新歌单", ["更新歌單", "Updated Playlist", "更新プレイリスト", "업데이트됨"]),
+        ("新发行", ["新發行", "New Release", "ニューリリース", "신규 발매"]),
+        ("Apple Music 艺人", ["Apple Music 藝人", "Apple Music Artist", "Apple Music アーティスト", "Apple Music 아티스트"]),
+        ("资料库艺人 · 热门曲目与专辑", ["資料庫藝人 · 熱門曲目與專輯", "Library Artist · Top Songs & Albums", "ライブラリアーティスト", "보관함 아티스트"]),
+        ("正在载入曲目列表...", ["正在載入曲目清單...", "Loading tracklist...", "トラックを読み込み中...", "트랙 목록 불러오는 중..."]),
+        ("未能载入内容，请点击右上角刷新重试。", ["未能載入內容，請點擊右上角重新整理重試。", "Failed to load content. Click Refresh to retry.", "読み込みに失敗しました。更新ボタンを押して再試行してください。", "콘텐츠를 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."]),
+        ("暂无内容或正在加载中...", ["暫無內容或正在載入中...", "Loading or no items available...", "読み込み中、または項目がありません...", "항목이 없거나 불러오는 중..."]),
+        ("暂无可写入歌单（请先登录）", ["暫無可寫入歌單（請先登入）", "No writable playlists (Sign in first)", "書込先プレイリストなし（要ログイン）", "추가할 플레이리스트 없음 (로그인 필요)"]),
+        ("未在播放", ["未在播放", "Not Playing", "停止中", "재생 중이 아님"]),
+        ("选择任意歌曲即可开始播放", ["選擇任意歌曲即可開始播放", "Pick any track to start listening", "曲を選んで再生を開始", "노래를 선택하여 재생하세요"]),
+        ("选择曲目开始聆听", ["選擇曲目開始聆聽", "Choose a track to listen", "曲を選んで聴き始める", "트랙을 선택해 감상하세요"]),
+        ("当前待播列表为空", ["目前待播清單為空", "Up Next queue is empty", "再生キューは空です", "재생 대기열이 비어 있습니다"]),
+        ("打开音频与可视化设置...", ["開啟音訊與視覺化設定...", "Open Audio & Visualizer Settings...", "オーディオ・設定を開く...", "오디오 및 시각화 설정 열기..."]),
+        ("连接个人资料库", ["連結個人資料庫", "Connect Personal Library", "ライブラリに接続", "개인 보관함 연결"]),
+        ("前往设置", ["前往設定", "Open Settings", "設定を開く", "설정으로 이동"]),
+        ("同步资料库歌曲...", ["同步資料庫歌曲...", "Syncing library songs...", "ライブラリ曲を同期中...", "보관함 노래 동기화 중..."]),
+        ("正在同步资料库歌曲...", ["正在同步資料庫歌曲...", "Syncing library songs...", "ライブラリ曲を同期中...", "보관함 노래 동기화 중..."]),
+        ("本地目录暂无已缓存的离线音频文件。", ["本機目錄暫無已快取的離線音訊檔案。", "No cached offline audio files found locally.", "キャッシュされたオフライン音源がありません。", "로컬에 캐시된 오프라인 오디오 파일이 없습니다."]),
+        ("打开本地目录", ["開啟本機目錄", "Open Local Folder", "フォルダを開く", "로컬 폴더 열기"]),
+        ("暂停下载队列", ["暫停下載佇列", "Pause Downloads", "ダウンロード一時停止", "다운로드 일시중지"]),
+        ("恢复下载队列", ["恢復下載佇列", "Resume Downloads", "ダウンロード再開", "다운로드 재개"]),
+        ("默认媒体目录", ["預設媒體目錄", "Default Media Folder", "既定メディアフォルダ", "기본 미디어 폴더"]),
+        ("未知标题", ["未知標題", "Unknown Title", "タイトル不明", "제목 없음"]),
+
+        // --- Lyrics Overlay & Controls ---
+        ("Auralis · 正在匹配同步歌词...", ["Auralis · 正在配對同步歌詞...", "Auralis · Matching synced lyrics...", "Auralis · 同期歌詞を検索中...", "Auralis · 싱크 가사 매칭 중..."]),
+        ("Auralis · 纯音乐", ["Auralis · 純音樂", "Auralis · Instrumental", "Auralis · インストゥルメンタル", "Auralis · 연주곡"]),
+        ("正在匹配逐字同步歌词...", ["正在配對逐字同步歌詞...", "Matching word-by-word lyrics...", "タイム同期歌詞を検索中...", "글자별 싱크 가사 매칭 중..."]),
+        ("暂无歌词", ["暫無歌詞", "No Lyrics Available", "歌詞がありません", "가사 없음"]),
+        ("纯音乐", ["純音樂", "Instrumental", "インスト", "연주곡"]),
+        ("译", ["譯", "Tr", "訳", "번역"]),
+        ("流光", ["流光", "Aurora", "オーロラ", "오로라"]),
+        ("柔焦", ["柔焦", "Soft", "ソフト", "소프트"]),
+        ("沉浸", ["沉浸", "Focus", "没入", "몰입"]),
+        ("导入", ["匯入", "Import", "読込", "불러오기"]),
+        ("导入本地歌词 (.lrc / .ttml)...", ["匯入本機歌詞 (.lrc / .ttml)...", "Import Local Lyrics (.lrc / .ttml)...", "ローカル歌詞を読込 (.lrc/.ttml)...", "로컬 가사 불러오기 (.lrc/.ttml)..."]),
+        ("开启歌词沉浸模式", ["開啟歌詞沉浸模式", "Enable Immersive Lyrics", "没入モードをオン", "가사 몰입 모드 켜기"]),
+        ("关闭歌词沉浸模式", ["關閉歌詞沉浸模式", "Disable Immersive Lyrics", "没入モードをオフ", "가사 몰입 모드 끄기"]),
+        ("自动词源", ["自動詞源", "Auto Src", "自動取得", "자동 소스"]),
+        ("网易云逐字", ["網易雲逐字", "NetEase", "NetEase", "넷이즈"]),
+        ("AMLL 词库", ["AMLL 詞庫", "AMLL DB", "AMLL", "AMLL"]),
+        ("Apple Music 同步歌词", ["Apple Music 同步歌詞", "Apple Music Lyrics", "Apple Music 歌詞", "Apple Music 가사"]),
+        ("Apple Music 逐词歌词", ["Apple Music 逐詞歌詞", "Apple Music Syllable Lyrics", "Apple Music タイム歌詞", "Apple Music 음절 가사"]),
+        ("AMLL 同步歌词", ["AMLL 同步歌詞", "AMLL Synced Lyrics", "AMLL 同期歌詞", "AMLL 싱크 가사"]),
+        ("AMLL 逐词歌词", ["AMLL 逐詞歌詞", "AMLL Word Lyrics", "AMLL ワード歌詞", "AMLL 단어 가사"]),
+        ("LRCLIB 同步歌词", ["LRCLIB 同步歌詞", "LRCLIB Synced Lyrics", "LRCLIB 同期歌詞", "LRCLIB 싱크 가사"]),
+        ("本地 TTML 逐词歌词", ["本機 TTML 逐詞歌詞", "Local TTML Lyrics", "ローカル TTML 歌詞", "로컬 TTML 가사"]),
+        ("本地 YRC 逐字歌词", ["本機 YRC 逐字歌詞", "Local YRC Lyrics", "ローカル YRC 歌詞", "로컬 YRC 가사"]),
+        ("本地 LRC 歌词", ["本機 LRC 歌詞", "Local LRC Lyrics", "ローカル LRC 歌詞", "로컬 LRC 가사"]),
+
+        // --- Settings Sections & Controls ---
+        ("Apple Music 账号与地区", ["Apple Music 帳號與地區", "Apple Music Account & Region", "Apple Music アカウントと地域", "Apple Music 계정 및 지역"]),
+        ("网页版 Apple Music 播放引擎 (Edge MusicKit JS)", ["網頁版 Apple Music 播放引擎 (Edge MusicKit JS)", "Apple Music Web Engine (Edge MusicKit JS)", "Apple Music Web エンジン (Edge MusicKit JS)", "Apple Music 웹 엔진 (Edge MusicKit JS)"]),
+        ("网页版 Apple Music 播放引擎 (后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (背景零渲染引擎)", "Apple Music Web Engine (Silent Background Audio Engine)", "Apple Music Web エンジン (バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (백그라운드 제로 렌더 오디오 엔진)"]),
+        ("网页版 Apple Music 播放引擎 (不推荐 · 后台零渲染引擎)", ["網頁版 Apple Music 播放引擎 (不推薦 · 背景零渲染引擎)", "Apple Music Web Engine (Not Recommended · Silent Background Audio Engine)", "Apple Music Web エンジン (非推奨 · バックグラウンド音声エンジン)", "Apple Music 웹 엔진 (비권장 · 백그라운드 제로 렌더 오디오 엔진)"]),
+        ("启动 / 网页登录", ["啟動 / 網頁登入", "Launch / Sign In", "起動 / ログイン", "실행 / 로그인"]),
+        ("显示网页窗口", ["顯示網頁視窗", "Show Web Window", "ウィンドウ表示", "웹 창 표시"]),
+        ("隐藏网页窗口", ["隱藏網頁視窗", "Hide Web Window", "ウィンドウ非表示", "웹 창 숨기기"]),
+        ("切回后台无窗", ["切回背景無窗", "Background Mode", "バックグラウンドへ", "백그라운드 전환"]),
+        ("同步网页 Token", ["同步網頁 Token", "Sync Web Token", "Token同期", "웹 토큰 동기화"]),
+        ("关闭引擎", ["關閉引擎", "Stop Engine", "エンジン停止", "엔진 종료"]),
+        ("使用本机 Edge 独立配置文件运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动同步个人资料库 Token）", [
+            "使用本機 Edge 獨立設定檔執行 MusicKit JS（支援 Widevine 完整曲庫與電台，登入後自動同步個人資料庫 Token）",
+            "Runs MusicKit JS in an isolated Edge profile with Widevine full catalog & radio; auto-syncs your library token after sign-in",
+            "独立EdgeプロファイルでMusicKit JSを実行（Widevine全曲・ラジオ対応、ログイン後にTokenを自動同期）",
+            "독립 Edge 프로필에서 MusicKit JS를 실행하며 로그인 후 보관함 토큰을 자동 동기화합니다"
+        ]),
+        ("默认使用无窗后台模式运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动切换至后台零渲染引擎并同步 Token）", [
+            "預設使用無窗背景模式執行 MusicKit JS（支援 Widevine 完整曲庫與電台，登入後自動切換至背景零渲染引擎並同步 Token）",
+            "Runs MusicKit JS in Silent Background Audio Engine mode by default (Widevine full catalog & radio; auto-hides after sign-in and syncs token)",
+            "既定でバックグラウンド無窓モードの MusicKit JS を使用（Widevine 全曲・ラジオ対応、ログイン後に自動でバックグラウンド切替＆Token同期）",
+            "기본적으로 무창 백그라운드 모드로 MusicKit JS 실행 (Widevine 전체 음원·라디오 지원, 로그인 후 백그라운드 제로 렌더 엔진 자동 전환 및 토큰 동기화)"
+        ]),
+        ("不推荐：音质上限为 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用 Apple Music 原生无损后端。默认无窗后台运行 MusicKit JS（Widevine 完整曲库），登录后自动切回后台零渲染引擎并同步 Token。", [
+            "不推薦：音質上限為 AAC 256kbps 且依賴本機 Edge 處理程序，建議優先使用 Apple Music 原生無損後端。預設無窗背景執行 MusicKit JS（Widevine 完整曲庫），登入後自動切回背景零渲染引擎並同步 Token。",
+            "Not recommended: capped at AAC 256kbps and depends on local Edge processes; prefer Apple Music Native Lossless when available. Runs MusicKit JS silently in the background (Widevine full catalog), auto-hiding after sign-in and syncing Token.",
+            "非推奨：音質上限は AAC 256kbps でローカル Edge プロセスに依存するため、可能な限り Apple Music ネイティブ（ロスレス）を推奨します。既定で無窓バックグラウンドの MusicKit JS（Widevine 全曲対応）で動作し、ログイン後に自動でバックグラウンドへ戻り Token を同期します。",
+            "비권장: 음질이 AAC 256kbps로 제한되며 로컬 Edge 프로세스에 의존하므로 가능하면 Apple Music 네이티브 무손실 백엔드를 권장합니다. 기본적으로 무창 백그라운드 MusicKit JS(Widevine 전체 음원)로 실행되며 로그인 후 자동으로 백그라운드 전환 및 토큰 동기화를 수행합니다."
+        ]),
+        ("未启动（点击「启动 / 网页登录」或在曲库点击播放自动拉起后台零渲染引擎）", [
+            "未啟動（點擊「啟動 / 網頁登入」或在曲庫點擊播放自動拉起背景零渲染引擎）",
+            "Not started (click \"Launch / Sign In\" or play any track to start the Silent Background Audio Engine)",
+            "未起動（「起動 / ログイン」または曲の再生でバックグラウンド音声エンジンを自動起動）",
+            "시작되지 않음 ('실행 / 로그인'을 누르거나 곡을 재생하면 백그라운드 오디오 엔진이 자동 시작됩니다)"
+        ]),
+        ("正在启动后台无窗零渲染音频引擎...", [
+            "正在啟動背景無窗零渲染音訊引擎...",
+            "Starting Silent Background Audio Engine...",
+            "バックグラウンド音声エンジンを起動しています...",
+            "백그라운드 무창 오디오 엔진을 시작하는 중..."
+        ]),
+        ("正在加载 music.apple.com MusicKit JS 引擎...", [
+            "正在載入 music.apple.com MusicKit JS 引擎...",
+            "Loading music.apple.com MusicKit JS engine...",
+            "music.apple.com MusicKit JS エンジンを読み込み中...",
+            "music.apple.com MusicKit JS 엔진을 불러오는 중..."
+        ]),
+        ("后台无窗零渲染引擎已就绪（未登录 Apple ID：可播官方试听，点击「启动 / 网页登录」解锁完整版）", [
+            "背景無窗零渲染引擎已就緒（未登入 Apple ID：可播官方試聽，點擊「啟動 / 網頁登入」解鎖完整版）",
+            "Silent Background Audio Engine ready (not signed in: official previews available; click \"Launch / Sign In\" for full tracks)",
+            "バックグラウンド音声エンジン準備完了（未ログイン：公式試聴可、「起動 / ログイン」でフル再生）",
+            "백그라운드 오디오 엔진 준비됨 (미로그인: 미리듣기 가능, '실행 / 로그인'으로 전체 재생)"
+        ]),
+        ("引擎已就绪（未登录 Apple ID：可播放官方试听，点击「启动 / 网页登录」解锁完整版）", [
+            "引擎已就緒（未登入 Apple ID：可播放官方試聽，點擊「啟動 / 網頁登入」解鎖完整版）",
+            "Engine ready (not signed in: official previews available; click \"Launch / Sign In\" for full tracks)",
+            "エンジン準備完了（未ログイン：公式試聴可、「起動 / ログイン」でフル再生）",
+            "엔진 준비됨 (미로그인: 미리듣기 가능, '실행 / 로그인'으로 전체 재생)"
+        ]),
+        ("正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）...", [
+            "正在開啟 Apple Music 網頁登入視窗（登入成功後將自動切回無窗背景模式）...",
+            "Opening Apple Music web sign-in window (will auto-switch to Silent Background Audio Engine after sign-in)...",
+            "Apple Music Web ログインウィンドウを開いています（ログイン完了後に自動でバックグラウンドへ切替）...",
+            "Apple Music 웹 로그인 창을 여는 중 (로그인 완료 후 백그라운드 모드로 자동 전환)..."
+        ]),
+        ("正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）...", [
+            "正在開啟 Apple Music 網頁登入視窗（請在彈出視窗登入 Apple ID）...",
+            "Opening Apple Music web sign-in window (please sign in with your Apple ID in the popup window)...",
+            "Apple Music Web ログインウィンドウを開いています（ポップアップウィンドウで Apple ID にログインしてください）...",
+            "Apple Music 웹 로그인 창을 여는 중 (팝업 창에서 Apple ID로 로그인해 주세요)..."
+        ]),
+        ("已打开 Apple Music 网页登录窗口，登录成功后将自动切换至后台零渲染引擎", [
+            "已開啟 Apple Music 網頁登入視窗，登入成功後將自動切換至背景零渲染引擎",
+            "Apple Music sign-in window opened - will automatically switch to Silent Background Audio Engine once signed in",
+            "Apple Music ログインウィンドウを開きました。ログイン後に自動でバックグラウンド音声エンジンへ切り替わります",
+            "Apple Music 웹 로그인 창이 열렸습니다. 로그인 후 자동으로 백그라운드 오디오 엔진으로 전환됩니다"
+        ]),
+        ("已打开 Apple Music 网页登录窗口，登录后可点击「切回后台无窗」进入静默后台播放", [
+            "已開啟 Apple Music 網頁登入視窗，登入後可點擊「切回背景無窗」進入靜默背景播放",
+            "Apple Music sign-in window opened - click \"Background Mode\" after sign-in for silent playback",
+            "Apple Music ログインウィンドウを開きました。ログイン後に「バックグラウンドへ」で静かに再生できます",
+            "Apple Music 웹 로그인 창이 열렸습니다. 로그인 후 '백그라운드 전환'으로 조용히 재생할 수 있습니다"
+        ]),
+        ("已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎", [
+            "已偵測到 Apple ID 登入成功，已自動切換至背景無窗零渲染音訊引擎",
+            "Apple ID sign-in detected - switched automatically to Silent Background Audio Engine",
+            "Apple ID のログインを確認し、バックグラウンド音声エンジンへ自動切替しました",
+            "Apple ID 로그인이 확인되어 백그라운드 무창 오디오 엔진으로 자동 전환되었습니다"
+        ]),
+        ("正在切换为可见网页窗口...", [
+            "正在切換為可見網頁視窗...",
+            "Switching to interactive web window...",
+            "Web ウィンドウ表示に切り替え中...",
+            "웹 창 모드로 전환 중..."
+        ]),
+        ("正在切换至后台零渲染引擎...", [
+            "正在切換至背景零渲染引擎...",
+            "Switching to Silent Background Audio Engine...",
+            "バックグラウンド音声エンジンに切り替え中...",
+            "백그라운드 오디오 엔진으로 전환 중..."
+        ]),
+        ("已切换为可见网页交互窗口", [
+            "已切換為可見網頁互動視窗",
+            "Switched to interactive web window",
+            "Web ウィンドウ表示に切り替えました",
+            "웹 대화형 창 모드로 전환되었습니다"
+        ]),
+        ("已切换至后台零渲染引擎（无窗后台模式）", [
+            "已切換至背景零渲染引擎（無窗背景模式）",
+            "Switched to Silent Background Audio Engine",
+            "バックグラウンド音声エンジン（無窓モード）に切り替えました",
+            "백그라운드 제로 렌더 오디오 엔진으로 전환되었습니다"
+        ]),
+        ("已尝试从网页版 Apple Music 同步登录状态与 Token", [
+            "已嘗試從網頁版 Apple Music 同步登入狀態與 Token",
+            "Synced sign-in status & token from Apple Music Web",
+            "Apple Music Web からログイン状態と Token を同期しました",
+            "Apple Music 웹에서 로그인 상태 및 토큰을 동기화했습니다"
+        ]),
+        ("正在关闭网页版 Apple Music 引擎...", [
+            "正在關閉網頁版 Apple Music 引擎...",
+            "Stopping Apple Music Web engine...",
+            "Apple Music Web エンジンを終了しています...",
+            "Apple Music 웹 엔진을 종료하는 중..."
+        ]),
+        ("已关闭网页版 Apple Music 引擎进程", [
+            "已關閉網頁版 Apple Music 引擎處理程序",
+            "Stopped Apple Music Web engine process",
+            "Apple Music Web エンジンを終了しました",
+            "Apple Music 웹 엔진을 종료했습니다"
+        ]),
+        ("网页 Apple Music 引擎已关闭", [
+            "網頁 Apple Music 引擎已關閉",
+            "Apple Music Web engine has been stopped",
+            "Apple Music Web エンジンは終了しました",
+            "Apple Music 웹 엔진이 종료되었습니다"
+        ]),
+        ("网易云音乐账号与音质", ["網易雲音樂帳號與音質", "NetEase Account & Quality", "NetEase アカウントと音質", "넷이즈 계정 및 음질"]),
+        ("网易云账号", ["網易雲帳號", "NetEase Account", "NetEase アカウント", "넷이즈 계정"]),
+        ("网易云音质", ["網易雲音質", "NetEase Quality", "NetEase 音質", "넷이즈 음질"]),
+        ("扫码登录", ["掃碼登入", "QR Login", "QRログイン", "QR 로그인"]),
+        ("粘贴 Cookie", ["貼上 Cookie", "Paste Cookie", "Cookie貼付", "쿠키 붙여넣기"]),
+        ("网页端", ["網頁端", "Web", "Web", "웹"]),
+        ("退出", ["登出", "Sign Out", "ログアウト", "로그아웃"]),
+        ("刷新二维码", ["重新整理二維碼", "Refresh QR", "QR更新", "QR 새로고침"]),
+        ("打开手机「网易云音乐」扫一扫", ["開啟手機「網易雲音樂」掃一掃", "Scan with NetEase Cloud Music App", "スマホ版 NetEase Music でスキャン", "모바일 넷이즈 뮤직 앱으로 스캔"]),
+        ("扫码确认后自动获取 MUSIC_U 并同步你的自建/收藏歌单、每日推荐与 VIP 音质。", [
+            "掃碼確認後自動取得 MUSIC_U 並同步你的自建/收藏歌單、每日推薦與 VIP 音質。",
+            "Automatically retrieves MUSIC_U and syncs your playlists, Daily Picks, and VIP audio quality after scanning.",
+            "スキャン確認後にMUSIC_Uを自動取得し、プレイリスト・おすすめ・VIP音質を同期します。",
+            "스캔 확인 후 MUSIC_U를 자동 저장하고 플레이리스트, 오늘의 추천 및 VIP 음질을 동기화합니다."
+        ]),
+        ("音频通过 MediaFoundation + WASAPI 原生直出，自动优先加载网易云精确曲目 ID 逐字歌词 (YRC) 与翻译。", [
+            "音訊透過 MediaFoundation + WASAPI 原生直出，自動優先載入網易雲精確曲目 ID 逐字歌詞 (YRC) 與翻譯。",
+            "Direct MediaFoundation + WASAPI output; automatically prioritizes exact-ID NetEase YRC word-by-word lyrics & translations.",
+            "MediaFoundation + WASAPIで直接出力し、曲ID一致のYRC逐字歌詞と翻訳を優先読み込みします。",
+            "MediaFoundation + WASAPI 직출력으로 정확한 곡 ID 기반 YRC 가사와 번역을 우선 불러옵니다."
+        ]),
+        ("QQ 音乐账号与音质", ["QQ 音樂帳號與音質", "QQ Music Account & Quality", "QQ Music アカウントと音質", "QQ 뮤직 계정 및 음질"]),
+        ("QQ 音乐账号", ["QQ 音樂帳號", "QQ Music Account", "QQ Music アカウント", "QQ 뮤직 계정"]),
+        ("QQ 音乐音质", ["QQ 音樂音質", "QQ Music Quality", "QQ Music 音質", "QQ 뮤직 음질"]),
+        ("清除", ["清除", "Clear", "クリア", "지우기"]),
+        ("打开 y.qq.com", ["開啟 y.qq.com", "Open y.qq.com", "y.qq.com を開く", "y.qq.com 열기"]),
+        ("粘贴包含 uin 与 qm_keyst 的浏览器 Cookie 可同步个人「我喜欢」与歌单；若选高音质无权限会自动平滑降级播放。", [
+            "貼上包含 uin 與 qm_keyst 的瀏覽器 Cookie 可同步個人「我喜歡」與歌單；若選高音質無權限會自動平滑降級播放。",
+            "Paste browser cookies containing uin & qm_keyst to sync playlists; gracefully falls back to available quality if VIP is required.",
+            "uinとqm_keystを含むCookieを貼り付けるとプレイリスト同期が可能（権限不足時は自動で再生可能音質に切替）。",
+            "uin과 qm_keyst가 포함된 쿠키를 붙여넣으면 플레이리스트를 동기화하며 권한 부족 시 재생 가능한 음질로 자동 전환됩니다."
+        ]),
+        ("通用外置播放器接管 (Windows SMTC)", ["通用外置播放器接管 (Windows SMTC)", "External Media Session Bridge (Windows SMTC)", "外部プレイヤー連携 (Windows SMTC)", "외부 플레이어 연동 (Windows SMTC)"]),
+        ("此模式不会抢占音频焦点，完整保留 Auralis 的逐字滚动歌词与实时音频可视化分析。", [
+            "此模式不會搶佔音訊焦點，完整保留 Auralis 的逐字滾動歌詞與即時音訊視覺化分析。",
+            "Non-intrusive mode: never steals audio focus while preserving Auralis's synced lyrics & real-time audio visualizer.",
+            "オーディオフォーカスを奪わず、Auralisの同期歌詞とリアルタイム可視化をそのまま利用できます。",
+            "오디오 포커스를 뺏지 않고 Auralis의 싱크 가사와 실시간 오디오 시각화를 그대로 유지합니다."
+        ]),
+        ("原装客户端账号", ["原裝用戶端帳號", "Official Account", "公式アカウント", "공식 계정"]),
+        ("未检测到桌面版 Apple Music 登录记录", [
+            "未偵測到桌面版 Apple Music 登入紀錄",
+            "Official Apple Music login not detected",
+            "公式 Apple Music のログイン未検出",
+            "데스크톱 Apple Music 로그인 기록 없음"
+        ]),
+        ("同步原装端", ["同步原裝端", "Sync Client", "公式端同期", "클라이언트 동기화"]),
+        ("内容地区", ["內容地區", "Storefront", "ストア地域", "스토어 지역"]),
+        ("个人资料库授权 (Media-User-Token)：未配置", ["個人資料庫授權 (Media-User-Token)：未設定", "Library Token (Media-User-Token): Not configured", "ライブラリToken (Media-User-Token)：未設定", "보관함 토큰 (Media-User-Token): 미설정"]),
+        ("打开网页端", ["開啟網頁端", "Open Web", "Webを開く", "웹 열기"]),
+        ("粘贴保存", ["貼上儲存", "Paste & Save", "貼付して保存", "붙여넣기 저장"]),
+        ("验证", ["驗證", "Verify", "検証", "확인"]),
+        ("点击此处按 Ctrl+V 粘贴 Media-User-Token（用于同步云端歌单与收藏专辑）", [
+            "點擊此處按 Ctrl+V 貼上 Media-User-Token（用於同步雲端歌單與收藏專輯）",
+            "Click here and press Ctrl+V to paste Media-User-Token (for cloud playlists & library)",
+            "ここをクリックして Ctrl+V で Media-User-Token を貼り付け（クラウド同期用）",
+            "여기를 클릭하고 Ctrl+V로 Media-User-Token 붙여넣기 (클라우드 동기화)"
+        ]),
+        ("播放故障诊断与 DRM 修复", ["播放故障診斷與 DRM 修復", "Playback Diagnostics & DRM Repair", "再生トラブル診断・DRM修復", "재생 진단 및 DRM 복구"]),
+        ("原版 Apple Music 无法播放 / 点歌秒切修复", ["原版 Apple Music 無法播放 / 點歌秒切修復", "Fix Apple Music 0:00 Skip / DRM Permission Issue", "Apple Music 再生不可・0秒スキップ修復", "Apple Music 0초 스킵 / DRM 권한 복구"]),
+        ("支持无管理员权限快速检测，或一键备份并修复目录写入权限与第三方重定向", [
+            "支援無管理員權限快速檢測，或一鍵備份並修復目錄寫入權限與第三方重新導向",
+            "Read-only check without elevation, or 1-click backup & repair of Apple Computer ACLs and third-party DRM redirects",
+            "管理者権限なしで即時診断、またはワンクリックで権限修復とバックアップを実行",
+            "관리자 권한 없이 즉시 진단하거나 원클릭으로 백업 및 DRM 권한 복구 수행"
+        ]),
+        ("重新检测", ["重新檢測", "Re-check", "再診断", "다시 검사"]),
+        ("一键修复", ["一鍵修復", "1-Click Repair", "ワンクリック修復", "원클릭 복구"]),
+        ("修复中...", ["修復中...", "Repairing...", "修復中...", "복구 중..."]),
+        ("项目主页", ["專案首頁", "Repair Repo", "詳細ページ", "복구 저장소"]),
+
+        // --- Settings: Audio, Lyrics, Visualizer, Appearance, About ---
+        ("音频与播放", ["音訊與播放", "Audio & Playback", "オーディオと再生", "오디오 및 재생"]),
+        ("播放方式", ["播放方式", "Playback Engine", "再生エンジン", "재생 방식"]),
+        ("内置播放服务", ["內建播放服務", "Built-in Service", "内蔵サービス", "내장 서비스"]),
+        ("Apple Music 应用", ["Apple Music 應用", "Apple Music App", "Apple Music アプリ", "Apple Music 앱"]),
+        ("释放会话", ["釋放工作階段", "Disconnect", "セッション解放", "세션 해제"]),
+        ("内置服务已连接", ["內建服務已連線", "Service Connected", "サービス接続中", "서비스 연결됨"]),
+        ("按需自动连接", ["按需自動連線", "Auto-connect on play", "再生時に自動接続", "재생 시 자동 연결"]),
+        ("音频质量", ["音訊品質", "Audio Quality", "オーディオ品質", "오디오 품질"]),
+        ("高效 AAC", ["高效 AAC", "HE-AAC", "高効率 AAC", "고효율 AAC"]),
+        ("高质量 AAC", ["高品質 AAC", "High Quality AAC", "高音質 AAC", "고음질 AAC"]),
+        ("无损 (24/48)", ["無損 (24/48)", "Lossless (24/48)", "ロスレス (24/48)", "무손실 (24/48)"]),
+        ("Hi-Res 无损 (24/192)", ["Hi-Res 無損 (24/192)", "Hi-Res (24/192)", "ハイレゾ (24/192)", "Hi-Res (24/192)"]),
+        ("标准 128k", ["標準 128k", "Standard 128k", "標準 128k", "표준 128k"]),
+        ("极高 320k", ["極高 320k", "HQ 320k", "高音質 320k", "고음질 320k"]),
+        ("无损 FLAC", ["無損 FLAC", "Lossless FLAC", "ロスレス FLAC", "무손실 FLAC"]),
+        ("Hi-Res 无损", ["Hi-Res 無損", "Hi-Res Lossless", "ハイレゾロスレス", "Hi-Res 무손실"]),
+        ("SQ 无损 FLAC", ["SQ 無損 FLAC", "SQ Lossless FLAC", "SQ ロスレス FLAC", "SQ 무손실 FLAC"]),
+        ("标准 128k MP3", ["標準 128k MP3", "Standard 128k MP3", "標準 128k MP3", "표준 128k MP3"]),
+        ("M4A 标准", ["M4A 標準", "M4A Standard", "M4A 標準", "M4A 표준"]),
+        ("音频输出设备", ["音訊輸出裝置", "Audio Output Device", "オーディオ出力デバイス", "오디오 출력 장치"]),
+        ("系统默认输出设备", ["系統預設輸出裝置", "System Default Output", "システム既定デバイス", "시스템 기본 출력 장치"]),
+        ("默认输出设备", ["預設輸出裝置", "Default Output", "既定デバイス", "기본 출력 장치"]),
+        ("切换设备", ["切換裝置", "Switch", "切替", "전환"]),
+        ("音量平衡", ["音量平衡", "Sound Check", "サウンドチェック", "음량 자동 조절"]),
+        ("歌曲交叉渐入渐出", ["歌曲交叉漸入漸出", "Crossfade Songs", "クロスフェード", "크로스페이드"]),
+
+        ("歌词显示与动效", ["歌詞顯示與動效", "Lyrics Display & Motion", "歌詞表示とアニメーション", "가사 표시 및 애니메이션"]),
+        ("歌词页面刷新率", ["歌詞頁面更新率", "Lyrics Refresh Rate", "歌詞画面リフレッシュレート", "가사 화면 주사율"]),
+        ("可视化与动态封面", ["視覺化與動態封面", "Visualizer & Motion Art", "ビジュアライザと動的アート", "시각화 및 모션 커버"]),
+        ("可视化页面刷新率", ["視覺化頁面更新率", "Visualizer Refresh Rate", "ビジュアライザ更新レート", "시각화 화면 주사율"]),
+        ("自适应 [60/72]", ["自適應 [60/72]", "Adaptive [60/72]", "自動 [60/72]", "자동 [60/72]"]),
+        ("垂直同步", ["垂直同步", "VSync", "VSync", "수직동기화"]),
+        ("自定义", ["自訂", "Custom", "カスタム", "사용자 지정"]),
+        ("后台失焦时歌词页自动降频（60/72 自适应）", [
+            "背景失焦時歌詞頁自動降頻（60/72 自適應）",
+            "Throttle lyrics FPS when unfocused (60/72 Adaptive)",
+            "非アクティブ時に歌詞画面のFPSを自動制限 (60/72)",
+            "백그라운드 시 가사 화면 주사율 자동 절전 (60/72)"
+        ]),
+        ("默认关闭（窗口失去焦点仍满帧渲染）；开启后失焦自动切换为 60/72 自适应省电", [
+            "預設關閉（視窗失去焦點仍滿幀算繪）；開啟後失焦自動切換為 60/72 自適應省電",
+            "Off by default (full FPS even unfocused); enable to drop to 60/72 Adaptive for power saving",
+            "既定オフ（非アクティブでもフルFPS）。オンで省電力モードへ自動切替",
+            "기본 꺼짐(비활성 시에도 최대 FPS 유지). 켜면 60/72 절전 모드로 자동 전환"
+        ]),
+        ("西文歌词按词律动", ["西文歌詞按詞律動", "Latin Word-by-Word Motion", "欧文歌詞を単語単位でアニメーション", "영문 가사 단어 단위 모션"]),
+        ("英文以完整单词为单位扫光与上浮，关闭后按单字母细分", [
+            "英文以完整單字為單位掃光與上浮，關閉後按單字母細分",
+            "Sweep glow & lift per whole word for Latin lyrics; turn off for per-letter animation",
+            "英単語単位で光と浮き上がりを描画（オフで1文字単位）",
+            "영문 가사를 단어 단위로 강조 및 모션 처리 (끄면 글자 단위)"
+        ]),
+        ("自动检测歌词强调", ["自動偵測歌詞強調", "Auto Emphasis Detection", "強調フレーズ自動検出", "강조 가사 자동 감지"]),
+        ("开启时对长拖音自动触发光效；关闭仅保留歌词原标记强调", [
+            "開啟時對長拖音自動觸發光效；關閉僅保留歌詞原標記強調",
+            "Automatically adds glow on long sustained notes; off keeps explicit lyric emphasis tags only",
+            "長い伸ばし音に自動で光彩を付与（オフで元タグのみ）",
+            "긴 여음에 자동으로 빛 효과 적용 (끄면 원본 강조 태그만 유지)"
+        ]),
+        ("歌词进度边界弹性波浪", ["歌詞進度邊界彈性波浪", "Frontier Elastic Wave", "進捗フロンティア弾性ウェーブ", "가사 경계 탄성 웨이브"]),
+        ("沿高亮前沿微倾上浮防中文字割裂，关闭则整字整体上浮", [
+            "沿高亮前沿微傾上浮防中文字割裂，關閉則整字整體上浮",
+            "Smooth frontier tilt-lift that prevents CJK glyph tearing; off lifts whole characters uniformly",
+            "ハイライト境界に沿って滑らかに傾き上昇（文字割れを防止）",
+            "강조 경계를 따라 부드럽게 상승하여 글자 깨짐을 방지합니다"
+        ]),
+        ("歌词页流动封面纹理 (FreeBlur)", ["歌詞頁流動封面紋理 (FreeBlur)", "Flowing Cover Mesh (FreeBlur)", "流動アートワーク背景 (FreeBlur)", "유동 커버 배경 (FreeBlur)"]),
+        ("开启后减轻背景模糊以保留流动封面轮廓；关闭为默认柔和扩散流光", [
+            "開啟後減輕背景模糊以保留流動封面輪廓；關閉為預設柔和擴散流光",
+            "Lighter blur that preserves flowing cover contours; off uses soft diffused aurora glow",
+            "ぼかしを弱めてジャケットの流動感を強調（オフで柔らかなオーロラ）",
+            "블러를 줄여 앨범 커버의 유동적인 윤곽을 유지합니다"
+        ]),
+        ("末尾停留整词渐亮", ["末尾停留整詞漸亮", "End-Hold Full-Word Glow", "語尾ホールド全体発光", "끝 머무름 전체 발광"]),
+        ("高亮进度停在强调字词末尾时，整词发光逐渐增强至前沿亮度", [
+            "高亮進度停在強調字詞末尾時，整詞發光逐漸增強至前沿亮度",
+            "Gradually brightens the entire emphasized word while holding at its trailing boundary",
+            "強調ワードの末尾で一時停止中、単語全体の発光を徐々に強めます",
+            "강조 단어 끝에 머무를 때 단어 전체의 빛이 점진적으로 밝아집니다"
+        ]),
+        ("未唱歌词轻度降采样节能", ["未唱歌詞輕度降採樣節能", "Downsample Inactive Lyrics", "未再生歌詞の軽量ダウンサンプリング", "비활성 가사 저전력 다운샘플링"]),
+        ("关闭为原生 1× 高清景深模糊；开启后未唱行 0.75× 渲染节能", [
+            "關閉為原生 1× 高清景深模糊；開啟後未唱行 0.75× 算繪節能",
+            "Off renders crisp 1× depth-of-field blur; on renders inactive lines at 0.75× to save GPU power",
+            "オフで1×高精細ぼかし、オンで非アクティブ行を0.75×描画して省電力化",
+            "끄면 1× 선명한 심도 블러, 켜면 비활성 행을 0.75×로 렌더링해 GPU 절약"
+        ]),
+        ("歌词页沉浸模式", ["歌詞頁沉浸模式", "Lyrics Immersive Mode", "歌詞没入モード", "가사 몰입 모드"]),
+        ("开启后隐藏歌词页四角所有控件，仅保留背景、封面、播放控制与歌词；鼠标移近角落自动渐显", [
+            "開啟後隱藏歌詞頁四角所有控制項，僅保留背景、封面、播放控制與歌詞；滑鼠移近角落自動漸顯",
+            "Hides all corner chrome on the lyrics screen, keeping only cover, playback, lyrics & aurora; hover near a corner to reveal",
+            "四隅のUIを非表示にして背景・ジャケット・再生・歌詞のみを表示（カーソル接近で自動表示）",
+            "네 모서리 UI를 숨기고 배경·커버·재생 컨트롤·가사만 표시 (마우스 접근 시 자동 표시)"
+        ]),
+        ("非强调歌词附加发光 / 放大", ["非強調歌詞附加發光 / 放大", "Non-Emphasis Glow / Scale", "通常歌詞の発光・拡大", "일반 가사 발광 / 확대"]),
+        ("默认仅上浮，仅强调词句高亮放大与发光", [
+            "預設僅上浮，僅強調詞句高亮放大與發光",
+            "Subtle lift only by default; glow & scale reserved for emphasized phrases",
+            "既定では浮き上がりのみ。強調フレーズに発光・拡大を適用",
+            "기본은 상승 모션만 적용되며 강조 구절에만 발광/확대가 적용됩니다"
+        ]),
+        ("关闭（默认）", ["關閉（預設）", "Off (Default)", "オフ（既定）", "꺼짐 (기본)"]),
+        ("仅发光", ["僅發光", "Glow Only", "発光のみ", "발광만"]),
+        ("仅放大", ["僅放大", "Scale Only", "拡大のみ", "확대만"]),
+        ("发光 + 放大", ["發光 + 放大", "Glow + Scale", "発光＋拡大", "발광 + 확대"]),
+        ("动态封面（实验性）", ["動態封面（實驗性）", "Motion Artwork", "モーションアートワーク", "모션 아트워크"]),
+        ("仅在主页与歌词页启用纯 Win32 硬件解码动态封面，新发现与广播保持静态高清封面", [
+            "僅在首頁與歌詞頁啟用純 Win32 硬體解碼動態封面，新發現與廣播保持靜態高清封面",
+            "Hardware-decoded animated album covers on Home, Album/Playlist Detail & Lyrics; static HD covers elsewhere",
+            "ホーム・詳細・歌詞画面でハードウェアデコード動的カバーを再生",
+            "홈, 상세 페이지 및 가사 화면에서 하드웨어 디코딩 모션 커버 재생"
+        ]),
+        ("实时频谱播放图标", ["即時頻譜播放圖示", "Live EQ Icon Spectrum", "リアルタイムEQアイコン", "실시간 스펙트럼 아이콘"]),
+        ("未打开可视化页时，播放封面五条竖线与侧栏可视化图标仍随实际音频实时跳动；关闭可停用后台采样", [
+            "未開啟視覺化頁時，播放封面五條豎線與側欄視覺化圖示仍隨實際音訊即時跳動；關閉可停用背景採樣",
+            "Animates playing cover bars & sidebar Visualizer icon to live audio even when Visualizer is closed",
+            "ビジュアライザ非表示時も再生バーとアイコンを実音声に連動（オフでバックグラウンド計測停止）",
+            "시각화 페이지가 닫혀 있어도 커버 이퀄라이저와 아이콘이 실시간 오디오에 반응합니다"
+        ]),
+        ("歌词页封面清晰度", ["歌詞頁封面清晰度", "Lyrics Cover Clarity", "歌詞画面のカバー画質", "가사 화면 커버 선명도"]),
+        ("仅作用于歌词页（自动：2K 及以上物理分辨率关闭压缩，切歌时生效）", [
+            "僅作用於歌詞頁（自動：2K 及以上實體解析度關閉壓縮，切歌時生效）",
+            "Lyrics page only (Auto: disables compression at 2K+ physical resolution; applies on next track)",
+            "歌詞画面のみ適用（自動：物理解像度2K以上で圧縮オフ、次の曲から反映）",
+            "가사 화면에만 적용 (자동: 2K 이상 물리 해상도에서 압축 끄기, 다음 곡부터 적용)"
+        ]),
+        ("开启压缩", ["開啟壓縮", "Compressed", "圧縮オン", "압축 켜기"]),
+        ("关闭压缩", ["關閉壓縮", "Uncompressed", "圧縮オフ", "압축 끄기"]),
+
+        ("外观、性能与内存", ["外觀、效能與記憶體", "Appearance, Performance & Memory", "外観・パフォーマンス・メモリ", "외관, 성능 및 메모리"]),
+        ("沉浸式窗口边框圆角", ["沉浸式視窗邊框圓角", "Window Corner Radius", "ウィンドウ角丸半径", "창 모서리 둥글기"]),
+        ("直角 0px", ["直角 0px", "Sharp 0px", "直角 0px", "직각 0px"]),
+        ("默认 12px", ["預設 12px", "Default 12px", "既定 12px", "기본 12px"]),
+        ("大圆角 22px", ["大圓角 22px", "Rounded 22px", "大角丸 22px", "둥글게 22px"]),
+        ("液态玻璃材质", ["液態玻璃材質", "Liquid Glass Material", "リキッドガラス質感", "리퀴드 글래스 재질"]),
+        ("默认关闭；开启后侧栏与控件启用实时折射与流光边", [
+            "預設關閉；開啟後側欄與控制項啟用即時折射與流光邊",
+            "Off by default; enables live backdrop refraction and specular rims on sidebar & floating controls",
+            "既定オフ。オンでサイドバーとボタンにリアルタイム屈折ガラスを適用",
+            "기본 꺼짐. 켜면 사이드바와 컨트롤에 실시간 굴절 유리 효과를 적용합니다"
+        ]),
+        ("减弱动态效果", ["減弱動態效果", "Reduce Motion", "視差・アニメ軽減", "동작 줄이기"]),
+        ("收敛弹簧、封面展开与粒子运动（不影响歌词页流光背景）", [
+            "收斂彈簧、封面展開與粒子運動（不影響歌詞頁流光背景）",
+            "Dampens springs, cover transitions & particle motion (preserves lyrics aurora background)",
+            "スプリング・展開アニメ・粒子を抑制（歌詞背景のオーロラは維持）",
+            "스프링, 커버 전환 및 파티클 동작을 줄입니다 (가사 오로라 배경 유지)"
+        ]),
+        ("降低透明度", ["降低透明度", "Reduce Transparency", "透明度を下げる", "투명도 줄이기"]),
+        ("将侧栏与浮层切换为纯色表面（不影响歌词页流光背景）", [
+            "將側欄與浮層切換為純色表面（不影響歌詞頁流光背景）",
+            "Switches sidebar & popovers to solid surfaces (preserves lyrics aurora background)",
+            "サイドバーやポップオーバーを不透明表示に変更（歌詞オーロラ背景は維持）",
+            "사이드바와 팝오버를 불투명 표면으로 전환합니다 (가사 오로라 배경 유지)"
+        ]),
+        ("增强内存释放", ["增強記憶體釋放", "Aggressive Memory Trim", "メモリ解放強化", "메모리 해제 강화"]),
+        ("高频回收封面/缓存并压缩工作集（推荐与减弱动态效果一并开启）", [
+            "高頻回收封面/快取並壓縮工作集（推薦與減弱動態效果一併開啟）",
+            "Frequently trims artwork/GPU caches & working set to minimize RAM usage",
+            "アートワーク・GPUキャッシュとワーキングセットを積極的に解放して省メモリ化",
+            "커버·GPU 캐시와 작업 집합을 자주 정리하여 메모리 사용량을 최소화합니다"
+        ]),
+
+        // --- Spatial Audio Disclosure ---
+        ("空间音频与声场选项", ["空間音訊與聲場選項", "Spatial Audio & Soundstage", "空間オーディオと音場設定", "공간 음향 및 사운드스테이지"]),
+        ("杜比全景声", ["杜比全景聲", "Dolby Atmos", "Dolby Atmos", "Dolby Atmos"]),
+        ("(搁置功能 大概率不能用)", [
+            "(擱置功能 大機率不能用)",
+            "(Shelved feature, likely non-functional)",
+            "(保留機能・動作しない可能性が高いです)",
+            "(보류된 기능, 작동하지 않을 가능성이 높음)"
+        ]),
+        ("自动", ["自動", "Auto", "自動", "자동"]),
+        ("始终开启", ["始終開啟", "Always On", "常にオン", "항상 켜기"]),
+        ("关闭", ["關閉", "Off", "オフ", "끄기"]),
+        ("本地双耳空间渲染 (HRTF)", ["本機雙耳空間算繪 (HRTF)", "Local Binaural HRTF", "ローカルバイノーラル (HRTF)", "로컬 바이노럴 (HRTF)"]),
+        ("对立体声信号进行外化头影与早期反射渲染（需两路可用输出端点）", [
+            "對立體聲訊號進行外化頭影與早期反射算繪（需兩路可用輸出端點）",
+            "Externalizes stereo audio with HRTF head-shadow & early reflections (requires 2 endpoints)",
+            "ステレオ信号にHRTF頭部伝達関数と初期反射を適用",
+            "스테레오 신호에 HRTF 및 초기 반사 공간 렌더링 적용"
+        ]),
+        ("直通中", ["直通中", "Bypassed", "バイパス中", "바이패스 중"]),
+        ("直通对比", ["直通對比", "Bypass A/B", "バイパス比較", "바이패스 비교"]),
+        ("声场风味预设", ["聲場風味預設", "Spatial Presets", "音場プリセット", "음장 프리셋"]),
+        ("影院空间", ["影院空間", "Cinema", "シネマ", "시네마"]),
+        ("近场监听", ["近場監聽", "Nearfield", "ニアフィールド", "니어필드"]),
+        ("音乐厅", ["音樂廳", "Concert Hall", "コンサートホール", "콘서트홀"]),
+        ("人声聚焦", ["人聲聚焦", "Intimate Vocal", "ボーカル重視", "보컬 포커스"]),
+
+        // --- About & Updates ---
+        ("关于与更新", ["關於與更新", "About & Updates", "情報とアップデート", "정보 및 업데이트"]),
+        ("检查更新", ["檢查更新", "Check Updates", "更新確認", "업데이트 확인"]),
+        ("正在检查...", ["正在檢查...", "Checking...", "確認中...", "확인 중..."]),
+        ("GitHub 仓库", ["GitHub 儲存庫", "GitHub Repo", "GitHub リポジトリ", "GitHub 저장소"]),
+        ("上游仓库", ["上游儲存庫", "Upstream Repository", "上流リポジトリ", "업스트림 저장소"]),
+        ("前往下载新版本", ["前往下載新版本", "Download Update", "新版をダウンロード", "업데이트 다운로드"]),
+        ("点击「检查更新」向 GitHub Releases 查询最新版本", [
+            "點擊「檢查更新」向 GitHub Releases 查詢最新版本",
+            "Click 'Check Updates' to query the latest release on GitHub Releases",
+            "「更新確認」をクリックして GitHub Releases の最新版を確認",
+            "'업데이트 확인'을 눌러 GitHub Releases의 최신 버전을 확인하세요"
+        ]),
+        ("歌词动效与同步参考了 LyricsBlossom 及其作者分享的资料", [
+            "歌詞動效與同步參考了 LyricsBlossom 及其作者分享的資料",
+            "Lyrics motion & sync inspired by LyricsBlossom and its author's technical insights",
+            "歌詞アニメーションは LyricsBlossom の設計思想を参考にしています",
+            "가사 모션 및 동기화는 LyricsBlossom의 설계를 참고했습니다"
+        ]),
+
+        // --- Visualizer Modes, Audio Inspector & Badges ---
+        ("音质鉴真", ["音質鑑真", "Audio Inspector", "音質鑑定", "음질 감별"]),
+        ("频谱与示波", ["頻譜與示波", "Spectrum & Scope", "スペクトラム", "스펙트럼"]),
+        ("声场图", ["聲場圖", "Soundstage", "音場マップ", "사운드스테이지"]),
+        ("反应堆芯", ["反應堆芯", "Reactor Core", "リアクター", "리액터 코어"]),
+        ("流光丝绸", ["流光絲綢", "Silk Aurora", "シルクオーロラ", "실크 오로라"]),
+        ("律动圆环", ["律動圓環", "Rhythm Ring", "リズムリング", "리듬 링"]),
+        ("迷幻极光 (WMP Alchemy)", ["迷幻極光 (WMP Alchemy)", "Alchemy Aurora", "アルケミー極光", "알케미 오로라"]),
+        ("条形和波浪: 翠绿电光 (Emerald)", ["條形和波浪: 翠綠電光 (Emerald)", "Bars & Waves: Emerald", "バー＆ウェーブ: エメラルド", "바 & 웨이브: 에메랄드"]),
+        ("条形和波浪: 烈焰 (Fire)", ["條形和波浪: 烈焰 (Fire)", "Bars & Waves: Fire", "バー＆ウェーブ: ファイア", "바 & 웨이브: 파이어"]),
+        ("XP 复古", ["XP 復古", "XP Retro", "XP レトロ", "XP 레트로"]),
+        ("系统声音 (System)", ["系統聲音 (System)", "System Audio", "システム音声", "시스템 오디오"]),
+        ("采样中", ["採樣中", "Sampling", "計測中", "샘플링 중"]),
+        ("分析中", ["分析中", "Analyzing", "分析中", "분석 중"]),
+        ("分析中...", ["分析中...", "Analyzing...", "分析中...", "분석 중..."]),
+        ("等待音频", ["等待音訊", "Awaiting Audio", "音声待機中", "오디오 대기 중"]),
+        ("等待音频瞬态包络", ["等待音訊瞬態包絡", "Awaiting audio transients", "音声トランジェント待機中", "오디오 신호 대기 중"]),
+        ("静音待命", ["靜音待命", "Silent Standby", "無音待機", "무음 대기"]),
+        ("正在监听系统音频流", ["正在監聽系統音訊串流", "Monitoring system audio stream", "システム音声ストリームを監視中", "시스템 오디오 스트림 모니터링 중"]),
+        ("冻结", ["凍結", "Freeze", "一時停止", "정지"]),
+        ("恢复", ["恢復", "Resume", "再開", "재개"]),
+        ("重测", ["重測", "Reset", "リセット", "재측정"]),
+        ("自动清零", ["自動清零", "Auto Reset", "自動リセット", "자동 초기화"]),
+        ("保持", ["保持", "Hold", "保持", "유지"]),
+        ("单色", ["單色", "Mono", "単色", "단색"]),
+        ("低", ["低", "Sub", "低域", "저음"]),
+        ("中低", ["中低", "Low", "中低", "중저"]),
+        ("中", ["中", "Mid", "中域", "중음"]),
+        ("中高", ["中高", "High", "中高", "중고"]),
+        ("高", ["高", "Air", "高域", "고음"]),
+        ("慢速", ["慢速", "Slow", "低速", "느림"]),
+        ("加快", ["加快", "Fast", "高速", "빠름"]),
+        ("控制棒视图 · 点击画面切换立体发光堆芯", [
+            "控制棒視圖 · 點擊畫面切換立體發光堆芯",
+            "Control Rods · Click canvas for 3D Core",
+            "制御棒ビュー・クリックで立体コアへ切替",
+            "제어봉 뷰 · 클릭하여 3D 코어로 전환"
+        ]),
+        ("立体发光堆芯 · 点击画面切换控制棒视图", [
+            "立體發光堆芯 · 點擊畫面切換控制棒視圖",
+            "3D Reactor Core · Click canvas for Control Rods",
+            "立体コア・クリックで制御棒ビューへ切替",
+            "3D 코어 · 클릭하여 제어봉 뷰로 전환"
+        ]),
+        ("高解析度无损", ["高解析度無損", "Hi-Res Lossless", "ハイレゾロスレス", "고해상도 무손실"]),
+        ("无损", ["無損", "Lossless", "ロスレス", "무손실"]),
+        ("无损 Lossless", ["無損 Lossless", "Lossless", "ロスレス", "무손실"]),
+        ("CD 无损", ["CD 無損", "CD Lossless", "CD ロスレス", "CD 무손실"]),
+        ("无损 PCM", ["無損 PCM", "Lossless PCM", "ロスレス PCM", "무손실 PCM"]),
+        ("无损音频", ["無損音訊", "Lossless Audio", "ロスレスオーディオ", "무손실 오디오"]),
+        ("高码率有损", ["高碼率有損", "High-Bitrate Lossy", "高ビットレート非可逆", "고비트레이트 손실"]),
+        ("标准有损", ["標準有損", "Standard Lossy", "標準非可逆", "표준 손실"]),
+        ("中等有损", ["中等有損", "Medium Lossy", "中ビットレート非可逆", "중간 손실"]),
+        ("低码率有损", ["低碼率有損", "Low-Bitrate Lossy", "低ビットレート非可逆", "저비트레이트 손실"]),
+        ("声学段落", ["聲學段落", "Acoustic Passage", "アコースティック区間", "어쿠스틱 구간"]),
+        ("2.0 立体声", ["2.0 立體聲", "2.0 Stereo", "2.0 ステレオ", "2.0 스테레오"]),
+        ("16ch JOC 空间音频", ["16ch JOC 空間音訊", "16ch JOC Spatial", "16ch JOC 空間オーディオ", "16ch JOC 공간 음향"]),
+        ("高效省流 AAC", ["高效省流 AAC", "High-Efficiency AAC", "高効率 AAC", "고효율 AAC"]),
+        ("开始播放后将实时采样输出信号，分析有效频谱上限、MDCT 子带连续度与量化位深特征。", [
+            "開始播放後將即時採樣輸出訊號，分析有效頻譜上限、MDCT 子帶連續度與量化位深特徵。",
+            "Start playback to sample real-time audio output, measuring bandwidth ceiling, MDCT continuity & bit-depth.",
+            "再生を開始するとリアルタイムに信号を計測し、帯域上限・MDCT連続性・ビット深度を解析します。",
+            "재생을 시작하면 실시간 오디오 출력을 분석하여 대역폭 상한, MDCT 연속성 및 비트 심도를 측정합니다."
+        ]),
+
+        // --- Common Status & Banner Notices ---
+        ("正在缓冲音频流…", ["正在緩衝音訊串流…", "Buffering audio stream...", "オーディオをバッファリング中...", "오디오 스트림 버퍼링 중..."]),
+        ("正在连接音源准备播放…", ["正在連線音源準備播放…", "Connecting audio source...", "音源に接続中...", "음원 연결 중..."]),
+        ("已添加到资料库", ["已加入資料庫", "Added to Library", "ライブラリに追加しました", "보관함에 추가되었습니다"]),
+        ("已开启歌词沉浸模式（鼠标移近四角时自动显示控件）", [
+            "已開啟歌詞沉浸模式（滑鼠移近四角時自動顯示控制項）",
+            "Immersive lyrics enabled (hover near corners to reveal controls)",
+            "歌詞没入モードをオンにしました（四隅にカーソルを近づけると表示）",
+            "가사 몰입 모드가 켜졌습니다 (모서리에 마우스를 대면 컨트롤 표시)"
+        ]),
+        ("已关闭歌词沉浸模式", ["已關閉歌詞沉浸模式", "Immersive lyrics disabled", "歌詞没入モードをオフにしました", "가사 몰입 모드가 꺼졌습니다"]),
+        ("已载入本地同步歌词文件", ["已載入本機同步歌詞檔案", "Loaded local synced lyrics", "ローカル同期歌詞を読み込みました", "로컬 싱크 가사를 불러왔습니다"]),
+        ("已从剪贴板载入同步歌词", ["已從剪貼簿載入同步歌詞", "Loaded synced lyrics from clipboard", "クリップボードから歌詞を読み込みました", "클립보드에서 싱크 가사를 불러왔습니다"]),
+        ("未登录网易云账号（游客模式可浏览榜单并播放免费音源）", [
+            "未登入網易雲帳號（訪客模式可瀏覽榜單並播放免費音源）",
+            "Not signed in (Guest mode can browse charts & play free tracks)",
+            "未ログイン（ゲストモードでチャート閲覧・無料曲再生が可能）",
+            "로그인 안 됨 (게스트 모드로 차트 탐색 및 무료 곡 재생 가능)"
+        ]),
+        ("未配置 QQ 音乐 Cookie（游客模式可浏览全站并播放免费曲目）", [
+            "未設定 QQ 音樂 Cookie（訪客模式可瀏覽全站並播放免費曲目）",
+            "Cookie not set (Guest mode can browse catalog & play free tracks)",
+            "Cookie未設定（ゲストモードで全曲検索・無料曲再生が可能）",
+            "쿠키 미설정 (게스트 모드로 탐색 및 무료 곡 재생 가능)"
+        ]),
+        ("尚未检测到活跃的外部媒体会话（在 Spotify / 网易云客户端 / QQ 音乐客户端 / 浏览器播放即可自动接管）", [
+            "尚未偵測到活躍的外部媒體工作階段（在 Spotify / 網易雲 / QQ 音樂 / 瀏覽器播放即可自動接管）",
+            "No active external media session detected (play audio in Spotify, browser, or any app to link automatically)",
+            "アクティブな外部メディアセッションが見つかりません（Spotifyやブラウザで再生すると自動連携）",
+            "활성화된 외부 미디어 세션이 없습니다 (Spotify나 브라우저에서 재생하면 자동 연동됩니다)"
+        ]),
+        ("已连接 Apple Music 账号：将自动逐首匹配曲库歌曲并新建 Apple Music 云端歌单。", [
+            "已連結 Apple Music 帳號：將自動逐首配對曲庫歌曲並新建 Apple Music 雲端歌單。",
+            "Apple Music connected: tracks will be matched one by one and saved to a new cloud playlist.",
+            "Apple Music連携済み：1曲ずつ照合して新しいクラウドプレイリストを作成します。",
+            "Apple Music 연결됨: 곡을 하나씩 매칭하여 새 클라우드 플레이리스트로 생성합니다."
+        ]),
+        ("已开启未命中自动补录：曲库命中的歌曲直接写入云端歌单，未命中歌曲自动下载并转为 ALAC/MP3 导入 Apple Music 资料库。", [
+            "已開啟未命中自動補錄：曲庫命中的歌曲直接寫入雲端歌單，未命中歌曲自動下載並轉為 ALAC/MP3 匯入 Apple Music 資料庫。",
+            "Fallback auto-upload enabled: matched tracks go to the cloud playlist; unmatched tracks are downloaded, converted to ALAC/MP3, and staged into Apple Music Library.",
+            "未一致曲の自動補完オン：一致曲はクラウドプレイリストへ追加し、未一致曲は自動ダウンロード・ALAC/MP3変換してライブラリへ取り込みます。",
+            "미일치 곡 자동 보완 켜짐: 일치 곡은 클라우드 플레이리스트에 추가되고, 미일치 곡은 자동 다운로드 후 ALAC/MP3로 변환하여 Apple Music 보관함에 가져옵니다."
+        ]),
+        ("已连接网易云音乐账号：将自动逐首匹配网易云曲库并新建云端歌单。", [
+            "已連結網易雲音樂帳號：將自動逐首配對網易雲曲庫並新建雲端歌單。",
+            "NetEase account connected: tracks will be matched and saved to a new NetEase cloud playlist.",
+            "NetEase連携済み：1曲ずつ照合して新しいクラウドプレイリストを作成します。",
+            "넷이즈 계정 연결됨: 곡을 하나씩 매칭하여 새 클라우드 플레이리스트로 생성합니다."
+        ]),
+        ("将在 QQ 音乐全库逐首匹配并生成可一键切换直出播放的跨平台队列。", [
+            "將在 QQ 音樂全庫逐首配對並產生可一鍵切換直出播放的跨平台佇列。",
+            "Matches tracks across QQ Music and builds a ready-to-play cross-platform queue.",
+            "QQ Musicから1曲ずつ照合し、そのまま切替再生できるキューを生成します。",
+            "QQ 뮤직에서 곡을 매칭하여 바로 전환 재생할 수 있는 큐를 생성합니다."
+        ]),
+        ("提示：尚未绑定 Apple Music Media-User-Token，请先前往「设置」绑定后再复制。", [
+            "提示：尚未綁定 Apple Music Media-User-Token，請先前往「設定」綁定後再複製。",
+            "Note: Bind your Apple Music Media-User-Token in Settings before transferring to Apple Music.",
+            "ヒント：設定で Apple Music Media-User-Token を登録してから複製してください。",
+            "안내: Apple Music으로 복사하려면 먼저 설정에서 Media-User-Token을 등록하세요."
+        ]),
+        ("提示：尚未登录网易云音乐账号，请先前往「设置」扫码或粘贴 Cookie 登录。", [
+            "提示：尚未登入網易雲音樂帳號，請先前往「設定」掃碼或貼上 Cookie 登入。",
+            "Note: Sign in to NetEase via QR or Cookie in Settings before transferring to NetEase.",
+            "ヒント：設定で NetEase にQRまたはCookieログインしてから複製してください。",
+            "안내: 넷이즈로 복사하려면 먼저 설정에서 QR 또는 쿠키로 로그인하세요."
+        ]),
+        ("若原版 Apple Music 仍遇到点歌秒切、0:00 无声，可点击「一键修复」重置设备身份（自动备份）", [
+            "若原版 Apple Music 仍遇到點歌秒切、0:00 無聲，可點擊「一鍵修復」重設裝置身分（自動備份）",
+            "If official Apple Music still skips or stalls at 0:00, click 1-Click Repair to reset device identity (auto-backed up)",
+            "公式 Apple Music でスキップや 0:00 停止が続く場合、「ワンクリック修復」でデバイスIDをリセット（自動バックアップ）",
+            "공식 Apple Music에서 계속 건너뛰거나 0:00에 멈추면 '원클릭 복구'로 기기 ID를 재설정하세요 (자동 백업)"
+        ]),
+        ("若原版 Apple Music 出现无法播放或秒切，可点击「一键修复」备份并清理重定向", [
+            "若原版 Apple Music 出現無法播放或秒切，可點擊「一鍵修復」備份並清理重新導向",
+            "If official Apple Music cannot play or skips tracks, click 1-Click Repair to back up and clear redirections",
+            "公式 Apple Music が再生できない場合、「ワンクリック修復」でリダイレクトをバックアップ・解除してください",
+            "공식 Apple Music이 재생되지 않거나 건너뛰면 '원클릭 복구'로 리디렉션을 백업 후 정리하세요"
+        ]),
+        ("已读取登录", ["已讀取登入", "Signed In", "ログイン済", "로그인됨"]),
+        ("订阅有效（可直接播放）", ["訂閱有效（可直接播放）", "Active Subscription (Ready to Play)", "サブスクリプション有効（再生可）", "구독 활성 (재생 가능)"]),
+        ("跟随系统", ["跟隨系統", "Auto (System)", "システムに従う", "시스템 자동"]),
+        ("一起听", ["一起聽", "Listen Together", "一緒に聴く", "함께 듣기"]),
+        ("网易云 · 一起听", ["網易雲 · 一起聽", "NetEase · Listen Together", "NetEase · 一緒に聴く", "넷이즈 · 함께 듣기"]),
+        ("创建一起听房间", ["建立一起聽房間", "Create Room", "ルーム作成", "방 만들기"]),
+        ("粘贴链接加入", ["貼上連結加入", "Paste Link to Join", "リンク貼付で参加", "링크 붙여넣기 참가"]),
+        ("同步手机当前房间", ["同步手機目前房間", "Sync Active Room", "進行中ルーム同期", "진행 중인 방 동기화"]),
+        ("私信一起听邀请", ["私訊一起聽邀請", "Inbox Invitations", "DM 招待一覧", "받은 초대 메시지"]),
+        ("刷新私信", ["重新整理私訊", "Refresh Inbox", "DM 更新", "새로고침"]),
+        ("加入房间", ["加入房間", "Join Room", "参加", "참가"]),
+        ("复制邀请链接", ["複製邀請連結", "Copy Invite Link", "招待リンクコピー", "초대 링크 복사"]),
+        ("同步房主歌单", ["同步房主歌單", "Sync Queue", "キュー同期", "재생목록 동기화"]),
+        ("立即校准进度", ["立即校準進度", "Resync Now", "再生位置同期", "지금 동기화"]),
+        ("退出 / 结束房间", ["退出 / 結束房間", "Leave / End Room", "退出 / 終了", "나가기 / 종료"]),
+        ("前往设置登录", ["前往設定登入", "Sign In in Settings", "設定でログイン", "설정에서 로그인"]),
+        ("使用网易云「一起听」需要先登录网易云账号（支持扫码或粘贴 Cookie）。", [
+            "使用網易雲「一起聽」需要先登入網易雲帳號（支援掃碼或貼上 Cookie）。",
+            "Sign in to your NetEase account (QR or Cookie in Settings) to use Listen Together.",
+            "一緒に聴くを使うには NetEase アカウントのログイン（QRまたはCookie）が必要です。",
+            "함께 듣기를 사용하려면 설정에서 넷이즈 계정에 로그인하세요."
+        ]),
+        ("提示：复制好友发来的网易云一起听链接后，直接按 Ctrl+V 或点击「粘贴链接加入」即可与手机端同步听歌。", [
+            "提示：複製好友發來的網易雲一起聽連結後，直接按 Ctrl+V 或點擊「貼上連結加入」即可與手機端同步聽歌。",
+            "Tip: Copy a friend's NetEase Listen Together link and press Ctrl+V or click Paste Link to sync with their phone.",
+            "ヒント：友達の一緒に聴くリンクをコピーして Ctrl+V または「リンク貼付で参加」でスマホと同期再生できます。",
+            "팁: 친구의 함께 듣기 링크를 복사한 뒤 Ctrl+V 또는 링크 붙여넣기 참가를 눌러 동기화하세요."
+        ]),
+        ("暂无私信邀请 · 可点击「创建一起听房间」生成邀请链接发给好友", [
+            "暫無私訊邀請 · 可點擊「建立一起聽房間」產生邀請連結發給好友",
+            "No inbox invites yet — click Create Room to generate a share link for friends",
+            "DM 招待はありません。「ルーム作成」で友達への招待リンクを作成できます",
+            "받은 초대가 없습니다. '방 만들기'로 초대 링크를 생성해 친구에게 공유하세요."
+        ]),
+        ("等待好友通过邀请链接加入房间...", [
+            "等待好友透過邀請連結加入房間...",
+            "Waiting for friends to join via invite link...",
+            "招待リンクからの友達の参加を待機中...",
+            "초대 링크로 친구가 입장하길 기다리는 중..."
+        ]),
+        ("在 Auralis 任意播放一首网易云歌曲，将自动同步到一起听房间队列。", [
+            "在 Auralis 任意播放一首網易雲歌曲，將自動同步到一起聽房間佇列。",
+            "Play any NetEase song in Auralis to sync it automatically with the room.",
+            "Auralis で任意の NetEase 楽曲を再生するとルームに自動同期されます。",
+            "Auralis에서 넷이즈 곡을 재생하면 방 대기열에 자동 동기화됩니다."
+        ]),
+        ("已复制一起听邀请链接，发给好友用网易云打开即可加入", [
+            "已複製一起聽邀請連結，發給好友用網易雲開啟即可加入",
+            "Invite link copied — send it to friends to join from the NetEase app",
+            "招待リンクをコピーしました。友達に送って参加してもらいましょう",
+            "초대 링크를 복사했습니다. 친구에게 보내 함께 들어보세요"
+        ]),
+        ("对方已结束网易云一起听房间", [
+            "對方已結束網易雲一起聽房間",
+            "Partner ended the Listen Together room",
+            "相手が一緒に聴くルームを終了しました",
+            "상대방이 함께 듣기 방을 종료했습니다"
+        ]),
+        ("已退出网易云一起听房间", [
+            "已退出網易雲一起聽房間",
+            "Left the Listen Together room",
+            "一緒に聴くルームを退出しました",
+            "함께 듣기 방에서 나갔습니다"
+        ]),
+        ("粘贴口令/链接加入", ["貼上口令/連結加入", "Paste Code / Link", "コード・リンク貼付", "초대 링크 붙여넣기"]),
+        ("创建房间与邀请互关", ["建立房間與邀請互關", "Room & Mutuals", "ルーム・相互フォロー", "방 만들기 · 맞팔 초대"]),
+        ("房间控制与互关邀请", ["房間控制與互關邀請", "Room & Mutuals", "ルーム管理・招待", "방 제어 · 맞팔 초대"]),
+        ("私信邀请", ["私訊邀請", "Inbox Invites", "DM 招待", "받은 초대"]),
+        ("刷新互关", ["重新整理互關", "Refresh Friends", "友達更新", "맞팔 새로고침"]),
+        ("邀请一起听", ["邀請一起聽", "Invite", "一緒に聴く招待", "함께 듣기 초대"]),
+        ("再次邀请", ["再次邀請", "Re-invite", "再招待", "다시 초대"]),
+        ("邀请", ["邀請", "Invite", "招待", "초대"]),
+        ("已邀请", ["已邀請", "Invited", "招待済", "초대됨"]),
+        ("互关好友", ["互關好友", "Mutual Friend", "相互フォロー", "맞팔 친구"]),
+        ("互关 · VIP", ["互關 · VIP", "Mutual · VIP", "相互 · VIP", "맞팔 · VIP"]),
+        ("关注 · VIP", ["關注 · VIP", "Following · VIP", "フォロー · VIP", "팔로잉 · VIP"]),
+        ("关注好友", ["關注好友", "Following", "フォロー中", "팔로잉"]),
+        ("黑胶 VIP", ["黑膠 VIP", "Vinyl VIP", "ブラックVIP", "바이닐 VIP"]),
+        ("黑胶 SVIP", ["黑膠 SVIP", "Vinyl SVIP", "ブラックSVIP", "바이닐 SVIP"]),
+        ("音乐包", ["音樂包", "Music Pack", "ミュージックパック", "뮤직 팩"]),
+        ("普通用户", ["普通使用者", "Free User", "一般ユーザー", "일반 사용자"]),
+        ("非 VIP", ["非 VIP", "Non-VIP", "非 VIP", "비 VIP"]),
+        ("播放进度已与对方同步", ["播放進度已與對方同步", "Playback is synced with partner", "再生位置を相手と同期しました", "재생 위치가 상대방과 동기화되었습니다"]),
+        ("已将进度校准至对方当前位置", ["已將進度校準至對方目前位置", "Synced playhead to partner", "相手の再生位置に合わせました", "상대방 재생 위치로 동기화했습니다"]),
+        ("正在解析网易云一起听短链...", ["正在解析網易雲一起聽短鏈...", "Resolving NetEase short link...", "短縮リンクを解析中...", "단축 링크 확인 중..."]),
+        ("支持网易云手机口令短链（如 https://163cn.tv/...）、完整分享链接或房间号，可直接按 Ctrl+V 加入。", [
+            "支援網易雲手機口令短鏈（如 https://163cn.tv/...）、完整分享連結或房間號，可直接按 Ctrl+V 加入。",
+            "Supports NetEase mobile short links (https://163cn.tv/...), full invite URLs, or room IDs. Press Ctrl+V to join.",
+            "スマホの短縮リンク (https://163cn.tv/...) や招待URL、ルームIDに対応。Ctrl+V ですぐ参加できます。",
+            "모바일 단축 링크(https://163cn.tv/...), 초대 URL, 방 ID를 지원합니다. Ctrl+V로 바로 참가하세요."
+        ]),
+
+        // --- Lyrics Menu, Queue, Liquid Glass v2 & Page Cache ---
+        ("待播清单", ["待播清單", "Up Next", "再生キュー", "재생 대기열"]),
+        ("左侧放大显示", ["左側放大顯示", "Enlarged Left Player", "左側プレイヤー拡大", "왼쪽 플레이어 확대"]),
+        ("歌词中轴居中", ["歌詞中軸置中", "Center-Axis Lyrics", "歌詞を中央軸に配置", "가사 중앙축 정렬"]),
+        ("歌词沉浸模式", ["歌詞沉浸模式", "Immersive Lyrics", "歌詞没入モード", "가사 몰입 모드"]),
+        ("歌词偏移", ["歌詞偏移", "Lyrics Offset", "歌詞オフセット", "가사 오프셋"]),
+        ("背景风格", ["背景風格", "Backdrop Style", "背景スタイル", "배경 스타일"]),
+        ("背景风格：流光", ["背景風格：流光", "Backdrop: Aurora", "背景スタイル：オーロラ", "배경 스타일: 오로라"]),
+        ("背景风格：柔焦", ["背景風格：柔焦", "Backdrop: Soft Focus", "背景スタイル：ソフト", "배경 스타일: 소프트"]),
+        ("歌词来源", ["歌詞來源", "Lyrics Source", "歌詞ソース", "가사 소스"]),
+        ("页面缓存", ["頁面快取", "Page Cache", "ページキャッシュ", "페이지 캐시"]),
+        ("页面缓存与加载加速", ["頁面快取與載入加速", "Page Cache & Fast Navigation", "ページキャッシュ・高速切替", "페이지 캐시 및 빠른 전환"]),
+        ("开启后自动预热侧栏并秒开歌单/专辑详情（后台静默更新）；关闭则每次重新拉取", [
+            "開啟後自動預熱側欄並秒開歌單/專輯詳情（背景靜默更新）；關閉則每次重新拉取",
+            "Pre-warms sidebar tabs and opens playlists/albums instantly with silent background revalidation",
+            "サイドバーを事前読込し、プレイリストやアルバムを瞬時表示（裏で自動更新）",
+            "사이드바를 미리 불러오고 플레이리스트·앨범을 즉시 표시합니다 (백그라운드 자동 갱신)"
+        ]),
+        ("刷新与清空页面缓存", ["重新整理與清空頁面快取", "Refresh & Clear Page Cache", "更新とキャッシュ消去", "새로고침 및 캐시 지우기"]),
+        ("刷新当前页", ["重新整理目前頁", "Refresh Page", "現在のページを更新", "현재 페이지 새로고침"]),
+        ("清空缓存", ["清空快取", "Clear Cache", "キャッシュ消去", "캐시 지우기"]),
+        ("已清空页面缓存，下次访问将重新拉取最新数据", [
+            "已清空頁面快取，下次造訪將重新拉取最新資料",
+            "Page cache cleared — fresh data will be fetched on next visit",
+            "ページキャッシュを消去しました。次回表示時に最新データを取得します",
+            "페이지 캐시를 지웠습니다. 다음 방문 시 최신 데이터를 불러옵니다"
+        ]),
+        ("正在刷新当前页面数据...", [
+            "正在重新整理目前頁面資料...",
+            "Refreshing current view...",
+            "現在のページを更新中...",
+            "현재 페이지 데이터를 새로고침하는 중..."
+        ]),
+        ("默认开启；侧栏与浮层启用 iOS 26 光学折射液态玻璃材质", [
+            "預設開啟；側欄與浮層啟用 iOS 26 光學折射液態玻璃材質",
+            "On by default; applies iOS 26 optical refractive Liquid Glass to sidebar & floating controls",
+            "既定オン。サイドバーと浮遊UIに iOS 26 光学屈折リキッドガラスを適用",
+            "기본 켜짐. 사이드바와 플로팅 UI에 iOS 26 광학 굴절 리퀴드 글래스를 적용합니다"
+        ]),
+        ("未能载入内容，请按 F5 或前往设置刷新重试。", [
+            "未能載入內容，請按 F5 或前往設定重新整理重試。",
+            "Failed to load content. Press F5 or refresh from Settings to retry.",
+            "読み込みに失敗しました。F5 キーまたは設定から更新して再試行してください。",
+            "콘텐츠를 불러오지 못했습니다. F5 키를 누르거나 설정에서 새로고침하세요."
+        ]),
+        // --- iPadOS Flat Dark Settings Page (Headers, Labels & Footers) ---
+        ("音频", ["音訊", "Audio", "オーディオ", "오디오"]),
+        ("外观与显示", ["外觀與顯示", "Appearance & Display", "外観と表示", "화면 및 표시"]),
+        ("性能与缓存", ["效能與快取", "Performance & Cache", "パフォーマンスとキャッシュ", "성능 및 캐시"]),
+        ("Hi-Res 24/192", ["Hi-Res 24/192", "Hi-Res 24/192", "Hi-Res 24/192", "Hi-Res 24/192"]),
+        ("无损 24/48", ["無損 24/48", "Lossless 24/48", "ロスレス 24/48", "무손실 24/48"]),
+        ("已展开", ["已展開", "Expanded", "展開中", "펼쳐짐"]),
+        ("打开日志目录", ["開啟日誌目錄", "Open Logs Folder", "ログフォルダを開く", "로그 폴더 열기"]),
+        ("存在崩溃记录", ["存在當機記錄", "Crash Log Found", "クラッシュ記録あり", "충돌 기록 있음"]),
+        ("运行与崩溃日志", ["執行與當機日誌", "Runtime & Crash Logs", "実行・クラッシュログ", "실행 및 충돌 로그"]),
+        ("系统媒体控制发布 (SMTC)", [
+            "系統媒體控制發佈 (SMTC)",
+            "System Media Controls (SMTC) Publishing",
+            "システムメディア制御 (SMTC) 公開",
+            "시스템 미디어 제어 (SMTC) 게시"
+        ]),
+        ("更改音频质量后将在下一首播放或重新缓冲时生效；开启 SMTC 发布可联动系统媒体卡片、耳机播控与 Lyricify 等外部歌词工具。", [
+            "更改音訊品質後將在下一首播放或重新緩衝時生效；開啟 SMTC 發佈可連動系統媒體卡片、耳機播控與 Lyricify 等外部歌詞工具。",
+            "Audio quality changes apply on next track or rebuffer; SMTC publishing enables Windows media controls, headset keys, and Lyricify.",
+            "音質設定は次曲から適用。SMTC公開をオンにするとシステムメディア制御・イヤホン操作・Lyricify等と連携します。",
+            "음질 변경은 다음 곡부터 적용됩니다. SMTC 게시를 켜면 시스템 미디어 카드·헤드셋 제어·Lyricify 등과 연동됩니다."
+        ]),
+        ("更改音频质量后将在下一首播放或重新缓冲时生效。", [
+            "更改音訊品質後將在下一首播放或重新緩衝時生效。",
+            "Audio quality changes apply on the next track or when rebuffering.",
+            "音質の変更は次の曲の再生または再バッファリング時に適用されます。",
+            "오디오 음질 변경은 다음 곡 재생 또는 재버퍼링 시 적용됩니다."
+        ]),
+        ("液态玻璃默认开启，作用于侧栏与浮层控件；设置页始终使用纯黑静态界面以节省 GPU 资源。", [
+            "液態玻璃預設開啟，作用於側欄與浮層控制項；設定頁始終使用純黑靜態介面以節省 GPU 資源。",
+            "Liquid Glass is on by default for the sidebar and floating chrome. Settings stays flat and static to save GPU power.",
+            "リキッドガラスはサイドバーや浮遊コントロールで既定オンです。設定画面は省電力のため常にフラット表示になります。",
+            "리퀴드 글래스는 사이드바와 플로팅 UI에 기본 적용되며, 설정 화면은 GPU 절약을 위해 항상 평면 정적 UI를 유지합니다."
+        ]),
+        ("开启后自动预热侧栏并秒开歌单/专辑详情（后台静默更新）；关闭则每次重新拉取。", [
+            "開啟後自動預熱側欄並秒開歌單/專輯詳情（背景靜默更新）；關閉則每次重新拉取。",
+            "Pre-warms sidebar tabs and opens playlists/albums instantly with silent background revalidation.",
+            "サイドバーを事前読込し、プレイリストやアルバムを瞬時表示（裏で自動更新）します。",
+            "사이드바를 미리 불러오고 플레이리스트·앨범을 즉시 표시합니다 (백그라운드 자동 갱신)."
+        ]),
+        ("沉浸模式隐藏歌词页四角控件并在鼠标靠近时自动渐显；开启降采样可将未唱行景深降至 0.75× 节能。", [
+            "沉浸模式隱藏歌詞頁四角控制項並在滑鼠靠近時自動漸顯；開啟降採樣可將未唱行景深降至 0.75× 節能。",
+            "Immersive mode hides corner controls until hovered; downsample lowers inactive line blur to 0.75× to save power.",
+            "没入モードは四隅の操作UIを隠しホバー時に表示。ダウンサンプリングで未唱行のぼかしを 0.75× に省電力化します。",
+            "몰입 모드는 모서리 컨트롤을 숨기고 마우스를 가까이 대면 표시합니다. 다운샘플링으로 비활성 가사 블러를 0.75×로 절전합니다."
+        ]),
+        ("仅在主页与歌词页启用纯 Win32 硬件解码动态封面；关闭实时频谱播放图标可停用后台采样。", [
+            "僅在主頁與歌詞頁啟用純 Win32 硬體解碼動態封面；關閉即時頻譜播放圖示可停用背景取樣。",
+            "Hardware-decoded motion covers run on Home and Lyrics only; turning off live spectrum icon stops background audio sampling.",
+            "ハードウェア再生の動くアートワークはホームと歌詞画面のみ有効。リアルタイム指標オフで裏の音声サンプリングを停止します。",
+            "하드웨어 디코딩 모션 아트워크는 홈과 가사 화면에서만 동작하며, 실시간 스펙트럼 아이콘을 끄면 백그라운드 샘플링을 중단합니다."
+        ]),
+        ("外化头影与早期反射渲染（需两路可用输出端点）", [
+            "外化頭影與早期反射算繪（需兩路可用輸出端點）",
+            "Externalized head-shadow & early reflections (requires 2 output endpoints)",
+            "頭外定位と初期反射レンダリング（2系統の出力エンドポイントが必要）",
+            "외부화 두부 그림자 및 초기 반사 렌더링 (출력 엔드포인트 2개 필요)"
+        ]),
+
+        // --- CJK Lyrics Wave Distortion, Auto-Update Modals & Settings ---
+        ("中文/日文等方块字扭曲动效", [
+            "中文/日文等方塊字扭曲動效",
+            "CJK Ideograph Wave Distortion",
+            "中国語・日本語の波形歪み演出",
+            "한·중·일 문자 웨이브 왜곡 효과"
+        ]),
+        ("启动时自动检查更新", [
+            "啟動時自動檢查更新",
+            "Check for Updates on Launch",
+            "起動時に自動でアップデート確認",
+            "시작 시 자동으로 업데이트 확인"
+        ]),
+        ("自动下载更新并在下次启动时静默安装", [
+            "自動下載更新並在下次啟動時靜默安裝",
+            "Auto-Download & Silently Install on Next Launch",
+            "自動ダウンロードして次回起動時にサイレント更新",
+            "업데이트 자동 다운로드 및 다음 시작 시 자동 설치"
+        ]),
+        ("开启自动静默更新后，检测到新版本将在后台下载并校验安装包，下次启动时自动完成安装；歌词动效参考了 LyricsBlossom。", [
+            "開啟自動靜默更新後，偵測到新版本將在背景下載並校驗安裝包，下次啟動時自動完成安裝；歌詞動效參考了 LyricsBlossom。",
+            "When silent auto-update is enabled, new releases download and verify in the background and install automatically on next launch; lyrics inspired by LyricsBlossom.",
+            "自動サイレント更新を有効にすると新バージョンを裏で検証・取得し次回起動時に自動更新します。歌詞演出は LyricsBlossom を参考にしています。",
+            "자동 무인 업데이트를 켜면 새 버전을 백그라운드에서 다운로드·검증 후 다음 시작 시 자동 설치합니다. 가사 모션은 LyricsBlossom을 참고했습니다."
+        ]),
+        ("发现新版本", ["發現新版本", "Update Available", "新しいバージョンが利用可能", "새 업데이트 사용 가능"]),
+        ("自动更新", ["自動更新", "Auto Update", "自動アップデート", "자동 업데이트"]),
+        ("立即自动更新", ["立即自動更新", "Install Update Now", "今すぐ自動更新", "지금 자동 업데이트"]),
+        ("跳过本次更新", ["跳過本次更新", "Skip This Version", "このバージョンをスキップ", "이번 버전 건너뛰기"]),
+        ("不再提示", ["不再提示", "Don't Remind Again", "今後通知しない", "다시 알리지 않음"]),
+        ("正在下载更新安装包...", [
+            "正在下載更新安裝包...",
+            "Downloading update installer...",
+            "アップデータをダウンロード中...",
+            "업데이트 설치 파일 다운로드 중..."
+        ]),
+        ("正在准备静默更新并重启...", [
+            "正在準備靜默更新並重新啟動...",
+            "Launching silent update & restarting...",
+            "サイレント更新を準備して再起動中...",
+            "자동 업데이트 실행 및 재시작 준비 중..."
+        ]),
+        ("已下载就绪，点击「自动更新」立即静默安装", [
+            "已下載就緒，點擊「自動更新」立即靜默安裝",
+            "Ready to install — click Auto Update to apply now",
+            "準備完了。「自動アップデート」ですぐに更新できます",
+            "설치 준비 완료 — '자동 업데이트'를 눌러 즉시 설치하세요"
+        ]),
+        ("更新概要", ["更新概要", "What's New", "アップデート概要", "업데이트 요약"]),
+        ("已更新至最新版本", ["已更新至最新版本", "Updated to the Latest Version", "最新バージョンに更新されました", "최신 버전으로 업데이트되었습니다"]),
+        ("知道了", ["知道了", "Got It", "了解", "확인"]),
+        ("下载中...", ["下載中...", "Downloading...", "ダウンロード中...", "다운로드 중..."]),
+        ("停止并关闭", ["停止並關閉", "Stop & Close", "中止して閉じる", "중지 및 닫기"]),
+        ("点击「自动更新」下载并静默安装最新安装包，更新完成后自动重启。", [
+            "點擊「自動更新」下載並靜默安裝最新安裝包，更新完成後自動重新啟動。",
+            "Click Auto Update to download and silently install the update, then relaunch automatically.",
+            "「自動アップデート」をクリックして最新版を取得・サイレント更新後に自動再起動します。",
+            "'자동 업데이트'를 눌러 최신 설치 파일을 다운로드·자동 설치 후 자동으로 재시작합니다."
+        ]),
+        ("• 体验优化与问题修复", [
+            "• 體驗最佳化與問題修復",
+            "• Experience improvements and bug fixes",
+            "• パフォーマンス改善と不具合修正",
+            "• 사용 경험 개선 및 버그 수정"
+        ]),
+
+        // --- Lyrics Long-Word Float, Latin Letter Spacing & Adaptive Performance Policy ---
+        ("英文长词单字符飘动", [
+            "英文長詞單字元飄動",
+            "English Long-Word Per-Letter Float",
+            "長い英単語の文字ごと浮遊演出",
+            "긴 영문 단어 글자별 부유 모션"
+        ]),
+        ("英文歌词字间距", [
+            "英文歌詞字間距",
+            "English Lyrics Letter Spacing",
+            "英文歌詞の文字間隔",
+            "영문 가사 자간"
+        ]),
+        ("标准 (0 px)", [
+            "標準 (0 px)",
+            "Standard (0 px)",
+            "標準 (0 px)",
+            "표준 (0 px)"
+        ]),
+        ("紧凑 (-1 px)", [
+            "緊湊 (-1 px)",
+            "Compact (-1 px)",
+            "コンパクト (-1 px)",
+            "좁게 (-1 px)"
+        ]),
+        ("更紧 (-2 px)", [
+            "更緊 (-2 px)",
+            "Tighter (-2 px)",
+            "より狭く (-2 px)",
+            "더 좁게 (-2 px)"
+        ]),
+        ("歌词上浮距离", [
+            "歌詞上浮距離",
+            "Lyrics Lift Distance",
+            "歌詞の浮き上がり幅",
+            "가사 부유 높이"
+        ]),
+        ("轻柔", [
+            "輕柔",
+            "Low",
+            "弱",
+            "약하게"
+        ]),
+        ("适中", [
+            "適中",
+            "Medium",
+            "中",
+            "보통"
+        ]),
+        ("明显", [
+            "明顯",
+            "High",
+            "強",
+            "강하게"
+        ]),
+        ("极简模式", [
+            "極簡模式",
+            "Minimal Mode",
+            "ミニマルモード",
+            "미니멀 모드"
+        ]),
+        ("退出极简模式", [
+            "退出極簡模式",
+            "Exit Minimal Mode",
+            "ミニマルモード終了",
+            "미니멀 모드 종료"
+        ]),
+        ("发现", [
+            "探索",
+            "Discover",
+            "見つける",
+            "둘러보기"
+        ]),
+        ("返回", [
+            "返回",
+            "Back",
+            "戻る",
+            "뒤로"
+        ]),
+        ("暂无播放列表", [
+            "尚無播放清單",
+            "No playlists yet",
+            "プレイリストなし",
+            "재생목록 없음"
+        ]),
+        ("暂无内容", [
+            "尚無內容",
+            "No items yet",
+            "項目なし",
+            "항목 없음"
+        ]),
+        ("加载中…", [
+            "載入中…",
+            "Loading…",
+            "読み込み中…",
+            "불러오는 중…"
+        ]),
+        ("性能策略", [
+            "效能策略",
+            "Performance Policy",
+            "パフォーマンスポリシー",
+            "성능 정책"
+        ]),
+        ("自动均衡", [
+            "自動均衡",
+            "Auto Balanced",
+            "自動バランス",
+            "자동 균형"
+        ]),
+        ("极致视觉", [
+            "極致視覺",
+            "Max Visuals",
+            "最高ビジュアル",
+            "최고 시각 효과"
+        ]),
+        ("省电轻量", [
+            "省電輕量",
+            "Power Saver",
+            "省電力・軽量",
+            "절전 경량"
+        ]),
+        ("策略模式", [
+            "策略模式",
+            "Policy Mode",
+            "ポリシーモード",
+            "정책 모드"
+        ]),
+        ("降级保护中", [
+            "降級保護中",
+            "Degrading",
+            "負荷軽減中",
+            "성능 보호 중"
+        ]),
+        ("内存释放中", [
+            "記憶體釋放中",
+            "Memory Trim",
+            "メモリ解放中",
+            "메모리 해제 중"
+        ]),
+        ("高负载降级中", [
+            "高負載降級中",
+            "High-Load Guard Active",
+            "高負荷軽減中",
+            "고부하 보호 활성"
+        ]),
+        ("高负载 + 内存释放", [
+            "高負載 + 記憶體釋放",
+            "High-Load + Memory Trim",
+            "高負荷軽減＋メモリ解放",
+            "고부하 + 메모리 해제"
+        ]),
+        ("运行正常", [
+            "執行正常",
+            "Normal",
+            "正常",
+            "정상"
+        ]),
+        ("常开不降级", [
+            "常開不降級",
+            "Always Max",
+            "常に最高画質",
+            "항상 최고 화질"
+        ]),
+        ("省电轻量生效", [
+            "省電輕量生效",
+            "Lightweight Active",
+            "省電力モード有効",
+            "절전 모드 활성"
+        ]),
+        ("综合高负载掉帧保护", [
+            "綜合高負載掉幀保護",
+            "High-Load Frame-Drop Protection",
+            "高負荷フレーム落ち保護",
+            "고부하 프레임 드롭 보호"
+        ]),
+        ("连续掉帧且硬件负载达阈值时自动平滑降级", [
+            "連續掉幀且硬體負載達閾值時自動平滑降級",
+            "Smoothly degrades effects when sustained frame drops coincide with high HW load",
+            "連続フレーム落ちと高負荷が重なった際に自動で軽量化します",
+            "지속적인 프레임 드롭과 높은 하드웨어 부하가 겹치면 부드럽게 효과를 낮춥니다"
+        ]),
+        ("掉帧持续窗口", [
+            "掉幀持續視窗",
+            "Drop Duration Window",
+            "フレーム落ち判定時間",
+            "프레임 드롭 감지 창"
+        ]),
+        ("硬件负载阈值", [
+            "硬體負載閾值",
+            "Hardware Load Threshold",
+            "ハードウェア負荷しきい値",
+            "하드웨어 부하 임계값"
+        ]),
+        ("参与判定指标", [
+            "參與判定指標",
+            "Monitored Metrics",
+            "監視する指標",
+            "감시 지표"
+        ]),
+        ("自动关闭液态玻璃实时折射", [
+            "自動關閉液態玻璃即時折射",
+            "Auto-Disable Liquid Glass Refraction",
+            "リキッドガラス屈折を自動オフ",
+            "리퀴드 글래스 실시간 굴절 자동 끄기"
+        ]),
+        ("自动降低歌词离屏模糊采样率", [
+            "自動降低歌詞離屏模糊取樣率",
+            "Auto-Downsample Lyrics Blur",
+            "歌詞ぼかしサンプリングを自動低減",
+            "가사 오프스크린 블러 자동 다운샘플링"
+        ]),
+        ("自动收缩主页并发动态封面路数", [
+            "自動收縮首頁並行動態封面路數",
+            "Auto-Cap Home Motion Art Slots",
+            "ホーム動的カバー同時数を自動制限",
+            "홈 동시 모션 커버 수 자동 축소"
+        ]),
+        ("内存紧张但 CPU 充裕专项释放", [
+            "記憶體緊張但 CPU 充裕專項釋放",
+            "Memory-Tight / CPU-Ample Targeted Trim",
+            "メモリ逼迫・CPU余裕時の専用解放",
+            "메모리 부족 · CPU 여유 시 전용 해제"
+        ]),
+        ("内存或显存高压且 CPU 充裕时主动回收显存与动态封面", [
+            "記憶體或顯存高壓且 CPU 充裕時主動回收顯存與動態封面",
+            "Proactively trims VRAM & motion covers when RAM/VRAM is tight while CPU has headroom",
+            "RAM/VRAM逼迫かつCPU余裕時にキャッシュや動的カバーを自動解放します",
+            "RAM/VRAM은 부족하지만 CPU 여유가 있을 때 캐시와 모션 커버를 자동 정리합니다"
+        ]),
+        ("内存高压阈值", [
+            "記憶體高壓閾值",
+            "Memory Pressure Threshold",
+            "メモリ高負荷しきい値",
+            "메모리 압박 임계값"
+        ]),
+        ("CPU 充裕上限", [
+            "CPU 充裕上限",
+            "CPU Headroom Ceiling",
+            "CPU余裕の上限",
+            "CPU 여유 상한"
+        ]),
+        ("自动开启激进内存释放", [
+            "自動開啟激進記憶體釋放",
+            "Auto-Enable Aggressive Memory Trim",
+            "メモリ積極解放を自動オン",
+            "적극적 메모리 해제 자동 켜기"
+        ]),
+        ("自动关闭主页动态封面", [
+            "自動關閉首頁動態封面",
+            "Auto-Disable Home Motion Art",
+            "ホーム動的カバーを自動オフ",
+            "홈 모션 커버 자동 끄기"
+        ]),
+        ("自动关闭歌词页动态封面", [
+            "自動關閉歌詞頁動態封面",
+            "Auto-Disable Lyrics Motion Art",
+            "歌詞画面の動的カバーを自動オフ",
+            "가사 화면 모션 커버 자동 끄기"
+        ]),
+        ("实时硬件负载", [
+            "即時硬體負載",
+            "Live Telemetry",
+            "リアルタイム負荷",
+            "실시간 하드웨어 부하"
+        ]),
+        // --- Apple Music AMPLibraryAgent Compatibility & Playback Mismatch Diagnostics ---
+        ("出现播放错误 · 点击查看", [
+            "出現播放錯誤 · 點擊查看",
+            "Playback error · Click to view",
+            "再生エラー · クリックして確認",
+            "재생 오류 · 클릭하여 확인"
+        ]),
+        ("Apple Music 内核版本与命令表", [
+            "Apple Music 核心版本與命令表",
+            "Apple Music Core Version & Command Table",
+            "Apple Music コアバージョンとコマンド表",
+            "Apple Music 코어 버전 및 명령어 테이블"
+        ]),
+        ("AMPLibraryAgent 版本与控制指令映射", [
+            "AMPLibraryAgent 版本與控制指令對應",
+            "AMPLibraryAgent Version & Control Mapping",
+            "AMPLibraryAgent バージョン・制御コマンド対応",
+            "AMPLibraryAgent 버전 및 제어 명령 매핑"
+        ]),
+        ("检测命令表", [
+            "檢測命令表",
+            "Inspect Table",
+            "コマンド表を検証",
+            "명령어 테이블 검사"
+        ]),
+        ("检测中...", [
+            "檢測中...",
+            "Checking...",
+            "検証中...",
+            "검사 중..."
+        ]),
+        ("升级 Apple Music", [
+            "升級 Apple Music",
+            "Update Apple Music",
+            "Apple Music を更新",
+            "Apple Music 업데이트"
+        ]),
+        ("安装 Apple Music", [
+            "安裝 Apple Music",
+            "Install Apple Music",
+            "Apple Music を入手",
+            "Apple Music 설치"
+        ]),
+        ("正在检测本机 Apple Music 版本与命令表...", [
+            "正在檢測本機 Apple Music 版本與命令表...",
+            "Detecting local Apple Music version & command table...",
+            "ローカルの Apple Music バージョンとコマンド表を検出中...",
+            "로컬 Apple Music 버전 및 명령어 테이블 감지 중..."
+        ]),
+        ("启动时自动静态解析 AMPLibraryAgent 命令表，支持 1.1792+ 与旧版自动兼容", [
+            "啟動時自動靜態解析 AMPLibraryAgent 命令表，支援 1.1792+ 與舊版自動相容",
+            "Automatically resolves the AMPLibraryAgent command table on startup for 1.1792+ and legacy builds",
+            "起動時に AMPLibraryAgent コマンド表を自動解析し、1.1792+ および旧バージョンに自動対応",
+            "시작 시 AMPLibraryAgent 명령어 테이블을 자동 해석하여 1.1792+ 및 구버전을 자동 호환합니다"
+        ]),
+        ("未检测到微软商店版 Apple Music 客户端", [
+            "未偵測到微軟商店版 Apple Music 用戶端",
+            "Microsoft Store Apple Music client not detected",
+            "Microsoft Store 版 Apple Music が見つかりません",
+            "Microsoft Store용 Apple Music 앱이 감지되지 않았습니다"
+        ]),
+        ("原生 Apple Music 后端依赖微软商店版客户端（建议安装 1.1792+ 最新版）；也可点击上方「安装 Apple Music」前往商店安装，或切换为 Apple Music 网页后端。", [
+            "原生 Apple Music 後端依賴微軟商店版用戶端（建議安裝 1.1792+ 最新版）；也可點擊上方「安裝 Apple Music」前往商店安裝，或切換為 Apple Music 網頁後端。",
+            "Native backend requires the Microsoft Store Apple Music app (1.1792+ recommended). Click Install Apple Music above or switch to the Apple Music Web backend.",
+            "ネイティブバックエンドには Microsoft Store 版 Apple Music（1.1792+ 推奨）が必要です。上のボタンから入手するか、Apple Music Web バックエンドへ切り替えてください。",
+            "네이티브 백엔드는 Microsoft Store Apple Music 앱(1.1792+ 권장)이 필요합니다. 위 버튼으로 설치하거나 Apple Music 웹 백엔드로 전환하세요."
+        ]),
+        ("检测到旧版 Apple Music，已自动切换旧版兼容模式；旧版 AMPLibraryAgent 调试与维护成本较高，建议通过微软商店升级至 1.1792+。", [
+            "偵測到舊版 Apple Music，已自動切換舊版相容模式；舊版 AMPLibraryAgent 除錯與維護成本較高，建議透過微軟商店升級至 1.1792+。",
+            "Legacy Apple Music detected (switched to legacy compatibility mode). Older AMPLibraryAgent builds carry high maintenance overhead — upgrading to 1.1792+ via Microsoft Store is recommended.",
+            "旧バージョンの Apple Music を検出したため旧互換モードへ切替済みです。旧 AMPLibraryAgent は保守コストが高いため、Microsoft Store から 1.1792+ への更新を推奨します。",
+            "구버전 Apple Music이 감지되어 구버전 호환 모드로 전환되었습니다. 구버전 AMPLibraryAgent는 유지 비용이 높으므로 Microsoft Store에서 1.1792+로 업데이트하는 것을 권장합니다."
+        ]),
+        ("命令表与内置版本记录存在差异，已优先采用静态解析结果（点击「检测命令表」导出明细）", [
+            "命令表與內建版本記錄存在差異，已優先採用靜態解析結果（點擊「檢測命令表」匯出明細）",
+            "Command table differs from built-in registry; PE static table prioritized (click Inspect Table to dump details)",
+            "コマンド表が内蔵記録と異なるため静的解析結果を優先しました（「コマンド表を検証」で詳細出力）",
+            "명령어 테이블이 내장 레지스트리와 달라 PE 정적 분석 결과를 우선 적용했습니다 (상세 덤프: 명령어 테이블 검사)"
+        ]),
+        ("清除错误提示", [
+            "清除錯誤提示",
+            "Clear Errors",
+            "エラーを消去",
+            "오류 알림 지우기"
+        ]),
+        ("正在检测 Apple Music 版本与命令表并写入日志...", [
+            "正在檢測 Apple Music 版本與命令表並寫入日誌...",
+            "Inspecting Apple Music version & command table and writing log...",
+            "Apple Music バージョンとコマンド表を検証してログ出力中...",
+            "Apple Music 버전 및 명령어 테이블을 검사하고 로그에 기록 중..."
+        ]),
+        ("正在打开 Microsoft Store（Apple Music 页面）...", [
+            "正在開啟 Microsoft Store（Apple Music 頁面）...",
+            "Opening Microsoft Store (Apple Music)...",
+            "Microsoft Store（Apple Music ページ）を開いています...",
+            "Microsoft Store(Apple Music 페이지)를 여는 중..."
+        ]),
+        ("已清除播放异常提示（历史诊断记录仍保留在日志文件中）", [
+            "已清除播放異常提示（歷史診斷記錄仍保留在日誌檔案中）",
+            "Cleared playback error indicators (diagnostic history remains in log files)",
+            "再生異常の通知を消去しました（診断履歴はログファイルに保存されています）",
+            "재생 오류 알림을 지웠습니다 (진단 기록은 로그 파일에 유지됩니다)"
+        ]),
+        ("1.1792+ 标准分支", [
+            "1.1792+ 標準分支",
+            "1.1792+ Modern",
+            "1.1792+ 最新系",
+            "1.1792+ 최신 분기"
+        ]),
+        ("旧版兼容模式 (< 1.1792)", [
+            "舊版相容模式 (< 1.1792)",
+            "Legacy Compat (< 1.1792)",
+            "旧互換モード (< 1.1792)",
+            "구버전 호환 (< 1.1792)"
+        ]),
+        ("自定义静态映射", [
+            "自訂靜態對應",
+            "Custom PE Map",
+            "カスタム静的解析",
+            "사용자 지정 PE 매핑"
+        ]),
+        ("PE 静态解析", [
+            "PE 靜態解析",
+            "PE Static",
+            "PE 静的解析",
+            "PE 정적 분석"
+        ]),
+        ("版本记录表", [
+            "版本記錄表",
+            "Version Registry",
+            "バージョン記録表",
+            "버전 레지스트리"
+        ]),
+        ("运行时探针", [
+            "執行階段探針",
+            "Live Probe",
+            "ランタイムプローブ",
+            "런타임 프로브"
+        ]),
+        ("运行时探针已校验", [
+            "執行階段探針已驗證",
+            "Live Probe Verified",
+            "実行時プローブ検証済",
+            "런타임 프로브 검증됨"
+        ]),
+        ("已切换旧版兼容模式（建议升级至 1.1792+）", [
+            "已切換舊版相容模式（建議升級至 1.1792+）",
+            "Legacy Compat Mode (Upgrade to 1.1792+ Recommended)",
+            "旧互換モード（1.1792+ への更新推奨）",
+            "구버전 호환 모드 (1.1792+ 업데이트 권장)"
+        ]),
+        ("未安装", [
+            "未安裝",
+            "Not Installed",
+            "未インストール",
+            "미설치"
+        ]),
+        ("Apple Music (版本未知)", [
+            "Apple Music (版本未知)",
+            "Apple Music (Unknown Version)",
+            "Apple Music (バージョン不明)",
+            "Apple Music (버전 알 수 없음)"
+        ]),
+        ("未检测到 Apple Music", [
+            "未偵測到 Apple Music",
+            "Apple Music Not Detected",
+            "Apple Music が未検出",
+            "Apple Music 미감지"
+        ]),
+        ("播放指令响应异常（旧版 Apple Music 兼容模式）（点击左下角头像查看详情）", [
+            "播放指令回應異常（舊版 Apple Music 相容模式）（點擊左下角頭像查看詳情）",
+            "Playback command mismatch (Legacy Apple Music compat mode) — click bottom-left avatar for details",
+            "再生コマンド応答異常（旧 Apple Music 互換モード）— 左下のアイコンから詳細確認",
+            "재생 명령 응답 이상 (구버전 Apple Music 호환 모드) — 좌측 하단 아바타에서 상세 확인"
+        ]),
+        ("播放指令响应异常（旧版 Apple Music 兼容模式）（后续仅记录日志，点击左下角头像查看详情）", [
+            "播放指令回應異常（舊版 Apple Music 相容模式）（後續僅記錄日誌，點擊左下角頭像查看詳情）",
+            "Playback command mismatch (Legacy Apple Music compat mode) — future alerts log-only; click bottom-left avatar",
+            "再生コマンド応答異常（旧 Apple Music 互換モード）— 以降はログ記録のみ・左下アイコンで確認",
+            "재생 명령 응답 이상 (구버전 Apple Music 호환 모드) — 이후 로그만 기록 · 좌측 하단 아바타 확인"
+        ]),
+        ("播放异常：实际播放曲目与点播不一致（点击左下角头像查看详情）", [
+            "播放異常：實際播放曲目與點播不一致（點擊左下角頭像查看詳情）",
+            "Playback mismatch: playing track differs from requested — click bottom-left avatar for details",
+            "再生異常：要求した曲と再生中の曲が一致しません（左下のアイコンから詳細確認）",
+            "재생 이상: 요청한 곡과 실제 재생 곡이 다릅니다 (좌측 하단 아바타에서 상세 확인)"
+        ]),
+        ("播放异常：实际播放曲目与点播不一致（后续仅记录日志，点击左下角头像查看详情）", [
+            "播放異常：實際播放曲目與點播不一致（後續僅記錄日誌，點擊左下角頭像查看詳情）",
+            "Playback mismatch: playing track differs from requested — future alerts log-only; click bottom-left avatar",
+            "再生異常：要求曲と再生曲が不一致（以降はログ記録のみ・左下アイコンで確認）",
+            "재생 이상: 요청한 곡과 실제 재생 곡이 다릅니다 (이후 로그만 기록 · 좌측 하단 아바타 확인)"
+        ]),
+        ("切歌指令未生效，已记录诊断日志（点击左下角头像查看详情）", [
+            "切歌指令未生效，已記錄診斷日誌（點擊左下角頭像查看詳情）",
+            "Track skip command did not take effect — diagnostics logged (click bottom-left avatar)",
+            "曲送りコマンドが反映されませんでした（ログ記録済・左下アイコンで確認）",
+            "곡 건너뛰기 명령이 적용되지 않았습니다 (로그 기록됨 · 좌측 하단 아바타 확인)"
+        ]),
+        ("切歌指令未生效，已记录诊断日志（后续仅记录日志，点击左下角头像查看详情）", [
+            "切歌指令未生效，已記錄診斷日誌（後續僅記錄日誌，點擊左下角頭像查看詳情）",
+            "Track skip command did not take effect — future alerts log-only (click bottom-left avatar)",
+            "曲送りコマンド未反映（以降はログ記録のみ・左下アイコンで確認）",
+            "곡 건너뛰기 명령 미적용 (이후 로그만 기록 · 좌측 하단 아바타 확인)"
+        ]),
+        ("检测到播放指令响应异常，已记录诊断日志（点击左下角头像查看详情）", [
+            "偵測到播放指令回應異常，已記錄診斷日誌（點擊左下角頭像查看詳情）",
+            "Playback command error detected — diagnostics logged (click bottom-left avatar)",
+            "再生コマンドの異常を検出しました（ログ記録済・左下アイコンで確認）",
+            "재생 명령 응답 이상 감지됨 — 진단 로그 기록 (좌측 하단 아바타 확인)"
+        ]),
+        ("检测到播放指令响应异常，已记录诊断日志（后续仅记录日志，点击左下角头像查看详情）", [
+            "偵測到播放指令回應異常，已記錄診斷日誌（後續僅記錄日誌，點擊左下角頭像查看詳情）",
+            "Playback command error detected — future alerts log-only (click bottom-left avatar)",
+            "再生コマンドの異常を検出（以降はログ記録のみ・左下アイコンで確認）",
+            "재생 명령 응답 이상 감지됨 (이후 로그만 기록 · 좌측 하단 아바타 확인)"
+        ]),
+
+        // --- Local / NAS & Bilibili Audio Backends ---
+        ("本地与 NAS", ["本地與 NAS", "Local & NAS", "ローカル & NAS", "로컬 및 NAS"]),
+        ("B 站音频", ["B 站音訊", "Bilibili Audio", "Bilibili 音声", "Bilibili 오디오"]),
+        ("本地与 NAS 音乐库", ["本地與 NAS 音樂庫", "Local & NAS Library", "ローカル & NAS ライブラリ", "로컬 및 NAS 보관함"]),
+        ("目录与网络源", ["目錄與網路來源", "Folders & Network Sources", "フォルダとネットワーク音源", "폴더 및 네트워크 소스"]),
+        ("本地随机漫游", ["本地隨機漫遊", "Local Shuffle Radio", "ローカルシャッフル", "로컬 셔플 라디오"]),
+        ("B 站音频 · 助眠与电台", ["B 站音訊 · 助眠與電台", "Bilibili Audio · Sleep & Radio", "Bilibili 音声・ASMR＆ラジオ", "Bilibili 오디오 · ASMR 및 라디오"]),
+        ("ASMR · 白噪音 · 故事电台", ["ASMR · 白噪音 · 故事電台", "ASMR · White Noise · Story Radio", "ASMR・環境音・朗読ラジオ", "ASMR · 백색소음 · 스토리 라디오"]),
+        ("B 站声音电台", ["B 站聲音電台", "Bilibili Audio Radio", "Bilibili 音声ラジオ", "Bilibili 사운드 라디오"]),
+        ("随机漫游", ["隨機漫遊", "Shuffle Radio", "シャッフル", "셔플 라디오"]),
+        ("声音电台", ["聲音電台", "Audio Radio", "音声ラジオ", "사운드 라디오"]),
+        ("音乐目录", ["音樂目錄", "Music Folders", "音楽フォルダ", "음악 폴더"]),
+        ("助眠精选", ["助眠精選", "Sleep Picks", "睡眠向けおすすめ", "수면 추천"]),
+        ("本地与 NAS 歌曲", ["本地與 NAS 歌曲", "Local & NAS Songs", "ローカル & NAS の曲", "로컬 및 NAS 노래"]),
+        ("B 站音频列表", ["B 站音訊清單", "Bilibili Audio Tracks", "Bilibili 音声トラック", "Bilibili 오디오 트랙"]),
+        ("本地与 NAS · 添加目录", ["本地與 NAS · 新增目錄", "Local & NAS · Add Folder", "ローカル & NAS・フォルダ追加", "로컬 및 NAS · 폴더 추가"]),
+        ("B 站音频 · 设置", ["B 站音訊 · 設定", "Bilibili Audio · Settings", "Bilibili 音声・設定", "Bilibili 오디오 · 설정"]),
+        ("搜索本地与 NAS 歌曲、专辑、艺人、目录", [
+            "搜尋本地與 NAS 歌曲、專輯、藝人、目錄",
+            "Search local & NAS songs, albums, artists, or folders",
+            "ローカル＆NASの曲・アルバム・アーティスト・フォルダを検索",
+            "로컬 및 NAS 노래, 앨범, 아티스트, 폴더 검색"
+        ]),
+        ("搜索 B 站音频，或粘贴 BV 号 / b23.tv / 收藏夹 / UP 主链接", [
+            "搜尋 B 站音訊，或貼上 BV 號 / b23.tv / 收藏夾 / UP 主連結",
+            "Search Bilibili audio, or paste BV / b23.tv / favorites / creator link",
+            "Bilibili 音声を検索、または BV / b23.tv / お気に入り / 投稿者リンクを貼付",
+            "Bilibili 오디오 검색 또는 BV / b23.tv / 즐겨찾기 / 크리에이터 링크 붙여넣기"
+        ]),
+        ("播放本机硬盘、SMB 共享 (\\\\nas\\share)、WebDAV 与 Subsonic/Navidrome 曲库，原生 MediaFoundation + WASAPI 直出", [
+            "播放本機硬碟、SMB 共享 (\\\\nas\\share)、WebDAV 與 Subsonic/Navidrome 曲庫，原生 MediaFoundation + WASAPI 直出",
+            "Plays local drives, SMB shares (\\\\nas\\share), WebDAV, and Subsonic/Navidrome via native MediaFoundation + WASAPI",
+            "ローカルHDD・SMB共有 (\\\\nas\\share)・WebDAV・Subsonic/NavidromeをネイティブWASAPI再生",
+            "로컬 드라이브, SMB 공유(\\\\nas\\share), WebDAV 및 Subsonic/Navidrome을 네이티브 WASAPI로 재생"
+        ]),
+        ("仅提取纯音频流播放（不下载视频画面），适合 ASMR、白噪音、故事电台与多 P 合集，支持扫码同步收藏夹", [
+            "僅擷取純音訊串流播放（不下載影片畫面），適合 ASMR、白噪音、故事電台與多 P 合集，支援掃碼同步收藏夾",
+            "Streams audio-only DASH without downloading video — ideal for ASMR, white noise, stories, and multi-part series",
+            "映像をダウンロードせず音声DASHのみを再生。ASMR・環境音・朗読・複数パート動画に最適（QRでお気に入り同期対応）",
+            "영상을 받지 않고 순수 오디오 DASH만 스트리밍합니다. ASMR, 백색소음, 라디오 및 멀티파트 재생에 최적화"
+        ]),
+
+        // --- Local / NAS Source Manager ---
+        ("本地与 NAS 音乐源", ["本地與 NAS 音樂來源", "Local & NAS Music Sources", "ローカル & NAS 音源", "로컬 및 NAS 음악 소스"]),
+        ("曲库源管理", ["曲庫來源管理", "Library Sources", "ライブラリ音源管理", "보관함 소스 관리"]),
+        ("正在扫描本地与 NAS 音乐库...", ["正在掃描本地與 NAS 音樂庫...", "Scanning Local & NAS library...", "ローカル＆NASライブラリをスキャン中...", "로컬 및 NAS 음악 보관함 스캔 중..."]),
+        ("尚未添加音乐源（点击下方按钮添加本地文件夹或 NAS）", [
+            "尚未新增音樂來源（點擊下方按鈕新增本地資料夾或 NAS）",
+            "No music sources added yet (add a local folder or NAS below)",
+            "音源が未登録です（下のボタンからローカルフォルダまたはNASを追加）",
+            "추가된 음악 소스가 없습니다 (아래에서 로컬 폴더 또는 NAS를 추가하세요)"
+        ]),
+        ("添加本地文件夹", ["新增本地資料夾", "Add Local Folder", "ローカルフォルダを追加", "로컬 폴더 추가"]),
+        ("打开音频文件", ["開啟音訊檔案", "Open Audio Files", "音声ファイルを開く", "오디오 파일 열기"]),
+        ("添加网络源", ["新增網路來源", "Add Network Source", "ネットワーク音源を追加", "네트워크 소스 추가"]),
+        ("重新扫描曲库", ["重新掃描曲庫", "Rescan Library", "ライブラリを再スキャン", "보관함 다시 스캔"]),
+        ("配置 NAS 源", ["設定 NAS 來源", "Configure NAS", "NAS 音源を設定", "NAS 소스 설정"]),
+        ("本地文件夹", ["本地資料夾", "Local Folder", "ローカルフォルダ", "로컬 폴더"]),
+        ("SMB / 共享", ["SMB / 共享", "SMB / Share", "SMB / 共有", "SMB / 공유"]),
+        ("SMB 共享", ["SMB 共享", "SMB Share", "SMB 共有", "SMB 공유"]),
+        ("路径或共享地址，例如 \\\\192.168.1.10\\music 或 Z:\\Music", [
+            "路徑或共享位址，例如 \\\\192.168.1.10\\music 或 Z:\\Music",
+            "Path or UNC share, e.g. \\\\192.168.1.10\\music or Z:\\Music",
+            "パスまたは共有先（例: \\\\192.168.1.10\\music または Z:\\Music）",
+            "경로 또는 공유 주소 (예: \\\\192.168.1.10\\music 또는 Z:\\Music)"
+        ]),
+        ("WebDAV 服务器地址，例如 https://nas.local:5006/music", [
+            "WebDAV 伺服器位址，例如 https://nas.local:5006/music",
+            "WebDAV URL, e.g. https://nas.local:5006/music",
+            "WebDAV サーバーURL（例: https://nas.local:5006/music）",
+            "WebDAV 서버 주소 (예: https://nas.local:5006/music)"
+        ]),
+        ("Subsonic / Navidrome 地址，例如 http://192.168.1.10:4533", [
+            "Subsonic / Navidrome 位址，例如 http://192.168.1.10:4533",
+            "Subsonic / Navidrome URL, e.g. http://192.168.1.10:4533",
+            "Subsonic / Navidrome URL（例: http://192.168.1.10:4533）",
+            "Subsonic / Navidrome 주소 (예: http://192.168.1.10:4533)"
+        ]),
+        ("用户名（可选，点击输入或按 Ctrl+V 粘贴）", [
+            "使用者名稱（選填，點擊輸入或按 Ctrl+V 貼上）",
+            "Username (optional — click to type or Ctrl+V to paste)",
+            "ユーザー名（任意・クリックで入力または Ctrl+V で貼付）",
+            "사용자 이름 (선택 사항 — 클릭하여 입력 또는 Ctrl+V)"
+        ]),
+        ("密码（可选，点击输入或按 Ctrl+V 粘贴）", [
+            "密碼（選填，點擊輸入或按 Ctrl+V 貼上）",
+            "Password (optional — click to type or Ctrl+V to paste)",
+            "パスワード（任意・クリックで入力または Ctrl+V で貼付）",
+            "비밀번호 (선택 사항 — 클릭하여 입력 또는 Ctrl+V)"
+        ]),
+        ("测试连接", ["測試連線", "Test Connection", "接続テスト", "연결 테스트"]),
+        ("测试中...", ["測試中...", "Testing...", "テスト中...", "테스트 중..."]),
+        ("保存并扫描", ["儲存並掃描", "Save & Scan", "保存してスキャン", "저장 및 스캔"]),
+        ("删除", ["刪除", "Remove", "削除", "삭제"]),
+        ("支持本机硬盘、SMB/UNC 共享、WebDAV 与 Subsonic/Navidrome，原生直出解码并自动读取内嵌封面与同目录 .lrc/.ttml 歌词。", [
+            "支援本機硬碟、SMB/UNC 共享、WebDAV 與 Subsonic/Navidrome，原生直出解碼並自動讀取內嵌封面與同目錄 .lrc/.ttml 歌詞。",
+            "Supports local drives, SMB/UNC shares, WebDAV, and Subsonic/Navidrome with native decoding, embedded art, and sidecar .lrc/.ttml lyrics.",
+            "ローカル・SMB/UNC・WebDAV・Subsonic/Navidrome対応。ネイティブ再生・埋込アートワーク・同階層.lrc/.ttml歌詞を自動読込。",
+            "로컬 드라이브, SMB/UNC, WebDAV 및 Subsonic/Navidrome 지원. 내장 앨범 아트 및 .lrc/.ttml 자막 가사를 자동 로드합니다."
+        ]),
+        ("开始聆听本地与 NAS 音乐", ["開始聆聽本地與 NAS 音樂", "Start Listening to Local & NAS Music", "ローカル＆NAS音楽を再生", "로컬 및 NAS 음악 감상 시작"]),
+        ("添加本机音乐文件夹、直接打开音频文件，或连接家中的 SMB / WebDAV / Subsonic NAS 曲库。", [
+            "新增本機音樂資料夾、直接開啟音訊檔案，或連接家中的 SMB / WebDAV / Subsonic NAS 曲庫。",
+            "Add a local music folder, open audio files directly, or connect your SMB / WebDAV / Subsonic NAS library.",
+            "ローカル音楽フォルダを追加、音声ファイルを直接開く、または自宅のSMB/WebDAV/Subsonic NASに接続できます。",
+            "로컬 음악 폴더를 추가하거나 오디오 파일을 직접 열고 SMB / WebDAV / Subsonic NAS 보관함에 연결하세요."
+        ]),
+        ("该音乐文件夹已在列表之中，正在重新扫描...", ["該音樂資料夾已在清單中，正在重新掃描...", "Folder already added — rescanning...", "このフォルダは登録済みです。再スキャン中...", "이미 추가된 폴더입니다. 다시 스캔 중..."]),
+        ("已添加本地音乐文件夹，正在扫描曲库...", ["已新增本地音樂資料夾，正在掃描曲庫...", "Local folder added — scanning library...", "ローカルフォルダを追加しました。スキャン中...", "로컬 폴더가 추가되었습니다. 보관함 스캔 중..."]),
+        ("所选文件中未包含支持的音频格式", ["所選檔案中未包含支援的音訊格式", "No supported audio files in selection", "対応する音声ファイルが含まれていません", "선택한 파일 중 지원하는 오디오 형식이 없습니다"]),
+        ("请先输入网络源路径或服务器地址", ["請先輸入網路來源路徑或伺服器位址", "Please enter a network path or server URL first", "パスまたはサーバーURLを入力してください", "네트워크 경로 또는 서버 주소를 먼저 입력하세요"]),
+        ("正在测试网络源连接...", ["正在測試網路來源連線...", "Testing network source connection...", "ネットワーク音源への接続をテスト中...", "네트워크 소스 연결 테스트 중..."]),
+        ("已保存网络源，正在扫描曲库...", ["已儲存網路來源，正在掃描曲庫...", "Network source saved — scanning library...", "ネットワーク音源を保存しました。スキャン中...", "네트워크 소스를 저장했습니다. 보관함 스캔 중..."]),
+        ("已移除音乐源", ["已移除音樂來源", "Music source removed", "音源を削除しました", "음악 소스가 제거되었습니다"]),
+        ("请先添加至少一个本地文件夹或 NAS 网络源", ["請先新增至少一個本地資料夾或 NAS 網路來源", "Add at least one local folder or NAS source first", "先にローカルフォルダまたはNAS音源を追加してください", "먼저 로컬 폴더 또는 NAS 소스를 하나 이상 추가하세요"]),
+        ("正在重新扫描本地与 NAS 音乐库...", ["正在重新掃描本地與 NAS 音樂庫...", "Rescanning Local & NAS library...", "ローカル＆NASライブラリを再スキャン中...", "로컬 및 NAS 보관함 다시 스캔 중..."]),
+        ("本地与 NAS 音乐源暂不支持直接写入云端歌单", ["本地與 NAS 音樂來源暫不支援直接寫入雲端歌單", "Local & NAS sources do not support writing to cloud playlists", "ローカル＆NAS音源はクラウドプレイリストへの追加非対応です", "로컬 및 NAS 소스는 클라우드 플레이리스트 쓰기를 지원하지 않습니다"]),
+        ("该目录/专辑暂无可播音频", ["該目錄/專輯暫無可播音訊", "No playable audio tracks in this folder or album", "このフォルダ/アルバムに再生可能な音声がありません", "이 폴더 또는 앨범에 재생 가능한 오디오가 없습니다"]),
+        ("本地音频", ["本地音訊", "Local Audio", "ローカル音声", "로컬 오디오"]),
+
+        // --- Bilibili Audio Settings & Views ---
+        ("B 站音频账号与音质", ["B 站音訊帳號與音質", "Bilibili Audio Account & Quality", "Bilibili 音声アカウントと音質", "Bilibili 오디오 계정 및 음질"]),
+        ("B 站账号（可选）", ["B 站帳號（選填）", "Bilibili Account (Optional)", "Bilibili アカウント（任意）", "Bilibili 계정 (선택 사항)"]),
+        ("大会员", ["大會員", "VIP", "大会員", "VIP"]),
+        ("B 站首页", ["B 站首頁", "Bilibili Web", "Bilibili Web", "Bilibili 웹"]),
+        ("退出登录", ["登出", "Sign Out", "ログアウト", "로그아웃"]),
+        ("音频音质档位", ["音訊音質檔位", "Audio Quality", "音声品質", "오디오 음질"]),
+        ("省流 64k", ["省流 64k", "Low 64k", "省データ 64k", "절약 64k"]),
+        ("标准 132k", ["標準 132k", "Standard 132k", "標準 132k", "표준 132k"]),
+        ("极高 192k", ["極高 192k", "High 192k", "高音質 192k", "고음질 192k"]),
+        ("无损 FLAC · 杜比", ["無損 FLAC · 杜比", "FLAC · Dolby", "ロスレス FLAC・Dolby", "무손실 FLAC · Dolby"]),
+        ("打开手机「哔哩哔哩」扫一扫", ["開啟手機「嗶哩嗶哩」掃一掃", "Scan with Bilibili Mobile App", "スマホのBilibiliアプリでスキャン", "모바일 Bilibili 앱으로 스캔하세요"]),
+        ("扫码确认后自动保存登录态并同步 B 站收藏夹；大会员可解锁无损 FLAC 与杜比纯音频流。", [
+            "掃碼確認後自動儲存登入狀態並同步 B 站收藏夾；大會員可解鎖無損 FLAC 與杜比純音訊串流。",
+            "Saves session automatically and syncs your Bilibili favorites; VIP unlocks lossless FLAC & Dolby audio-only streams.",
+            "スキャン確認後に自動ログインしてお気に入りを同期。大会員はロスレスFLAC/Dolby音声を利用できます。",
+            "스캔 확인 후 로그인 상태가 저장되고 즐겨찾기가 동기화됩니다. VIP는 무손실 FLAC 및 Dolby 오디오를 지원합니다."
+        ]),
+        ("仅提取纯音频流播放（不下载视频画面），支持分片流式秒开与秒拖进度；大会员可解锁无损 FLAC。", [
+            "僅擷取純音訊串流播放（不下載影片畫面），支援分片串流秒開與秒拖進度；大會員可解鎖無損 FLAC。",
+            "Audio-only DASH streaming (never downloads video) with instant startup & seeking; VIP unlocks lossless FLAC.",
+            "映像なしの純音声DASHストリーミングで即再生・即シークに対応。大会員はロスレスFLAC解放。",
+            "영상 없이 순수 오디오 DASH만 스트리밍하여 즉시 재생 및 탐색을 지원합니다. VIP는 무손실 FLAC 지원."
+        ]),
+        ("未登录 B 站账号（游客模式可畅听 192k 音频；登录大会员可解锁无损 FLAC）", [
+            "未登入 B 站帳號（訪客模式可暢聽 192k 音訊；登入大會員可解鎖無損 FLAC）",
+            "Not signed in (Guest mode plays up to 192k audio; sign in with VIP for lossless FLAC)",
+            "未ログイン（ゲストでも192k音声再生可能・大会員でロスレスFLAC対応）",
+            "로그인되지 않음 (게스트 모드로 최대 192k 오디오 재생 가능 · VIP 로그인 시 무손실 FLAC 지원)"
+        ]),
+        ("已保存 B 站 Cookie，正在验证账号并同步收藏夹...", ["已儲存 B 站 Cookie，正在驗證帳號並同步收藏夾...", "Bilibili cookie saved — verifying account & favorites...", "Bilibili Cookie を保存しました。確認中...", "Bilibili 쿠키 저장됨 — 계정 및 즐겨찾기 확인 중..."]),
+        ("B 站扫码登录成功，正在同步账号与收藏夹...", ["B 站掃碼登入成功，正在同步帳號與收藏夾...", "Bilibili QR login succeeded — syncing favorites...", "Bilibili QRログイン成功・お気に入り同期中...", "Bilibili QR 로그인 성공 — 즐겨찾기 동기화 중..."]),
+        ("B 站扫码登录成功，已自动保存登录状态并同步收藏夹", ["B 站掃碼登入成功，已自動儲存登入狀態並同步收藏夾", "Signed in to Bilibili — session saved & favorites synced", "Bilibili にログインしました（お気に入り同期済み）", "Bilibili 로그인 성공 — 세션 저장 및 즐겨찾기 동기화 완료"]),
+        ("扫码已确认但未收到有效 B 站 Cookie，请重试或改用粘贴 Cookie", ["掃碼已確認但未收到有效 B 站 Cookie，請重試或改用貼上 Cookie", "QR confirmed but no valid Bilibili cookie returned — retry or paste cookie", "QR確認済みですが有効なCookieを受信できませんでした", "QR 확인되었으나 유효한 쿠키가 반환되지 않았습니다"]),
+        ("正在生成 B 站扫码登录二维码...", ["正在產生 B 站掃碼登入二維碼...", "Generating Bilibili QR code...", "Bilibili ログインQRコードを生成中...", "Bilibili QR 로그인 코드 생성 중..."]),
+        ("剪贴板中未检测到包含 SESSDATA / DedeUserID 的 B 站 Cookie", ["剪貼簿中未偵測到包含 SESSDATA / DedeUserID 的 B 站 Cookie", "No Bilibili SESSDATA / DedeUserID cookie found in clipboard", "クリップボードに有効な Bilibili Cookie が見つかりません", "클립보드에서 유효한 Bilibili 쿠키를 찾을 수 없습니다"]),
+        ("请先扫码登录或粘贴 B 站 Cookie", ["請先掃碼登入或貼上 B 站 Cookie", "Scan QR code or paste a Bilibili cookie first", "先にQRログインまたはCookieを貼り付けてください", "먼저 QR 로그인하거나 Bilibili 쿠키를 붙여넣으세요"]),
+        ("正在验证 B 站账号状态...", ["正在驗證 B 站帳號狀態...", "Verifying Bilibili account...", "Bilibili アカウントを確認中...", "Bilibili 계정 확인 중..."]),
+        ("已退出 B 站账号（当前使用游客模式）", ["已登出 B 站帳號（目前使用訪客模式）", "Signed out of Bilibili (using Guest mode)", "Bilibili からログアウトしました（ゲストモード）", "Bilibili 로그아웃됨 (게스트 모드 사용 중)"]),
+        ("已退出 B 站账号", ["已登出 B 站帳號", "Signed out of Bilibili", "Bilibili からログアウトしました", "Bilibili에서 로그아웃했습니다"]),
+        ("B 站音频暂不支持直接写入收藏夹，请在 B 站 App 或网页端收藏", ["B 站音訊暫不支援直接寫入收藏夾，請在 B 站 App 或網頁端收藏", "Direct favorite writes are not supported — bookmark in the Bilibili app or web", "お気に入りへの直接追加は非対応です。BilibiliアプリまたはWebで追加してください", "즐겨찾기 직접 추가는 지원되지 않습니다. Bilibili 앱이나 웹에서 저장하세요"]),
+        ("该 B 站列表暂无可播纯音频", ["該 B 站清單暫無可播純音訊", "No playable audio-only streams in this Bilibili list", "このBilibiliリストに再生可能な音声がありません", "이 Bilibili 목록에 재생 가능한 오디오가 없습니다"]),
+        ("场景声音电台", ["場景聲音電台", "Ambient & Mood Radio", "シーン別音声ラジオ", "테마 사운드 라디오"]),
+        ("为你推荐的助眠与电台音频", ["為你推薦的助眠與電台音訊", "Recommended Sleep & Radio Audio", "おすすめのASMR・ラジオ音声", "추천 수면 및 라디오 오디오"]),
+        ("输入关键词搜索 B 站音频，或直接粘贴 BV 号 / b23.tv / 收藏夹 / UP 主链接（Ctrl+F 聚焦，回车自动打开分 P 列表）。", [
+            "輸入關鍵字搜尋 B 站音訊，或直接貼上 BV 號 / b23.tv / 收藏夾 / UP 主連結（Ctrl+F 聚焦，Enter 自動開啟分 P 清單）。",
+            "Search Bilibili audio by keyword, or paste a BV / b23.tv / favorites / creator URL directly (Ctrl+F to focus, Enter to open).",
+            "キーワード検索、または BV / b23.tv / お気に入り / 投稿者URLを直接貼り付けできます（Ctrl+F・Enterで開く）。",
+            "키워드로 Bilibili 오디오를 검색하거나 BV / b23.tv / 즐겨찾기 / 크리에이터 링크를 붙여넣으세요 (Ctrl+F, Enter)."
+        ]),
+        ("在左侧搜索栏输入本地与 NAS 曲库中的歌曲、专辑、艺人或目录名称（Ctrl+F 快捷聚焦）。", [
+            "在左側搜尋列輸入本地與 NAS 曲庫中的歌曲、專輯、藝人或目錄名稱（Ctrl+F 快速聚焦）。",
+            "Type a song, album, artist, or folder name from your local & NAS library in the search box (Ctrl+F).",
+            "左の検索欄にローカル＆NASの曲・アルバム・アーティスト・フォルダ名を入力してください（Ctrl+F）。",
+            "왼쪽 검색창에서 로컬 및 NAS 보관함의 노래, 앨범, 아티스트 또는 폴더를 검색하세요 (Ctrl+F)."
+        ]),
+
+        // --- Sleep Timer ---
+        ("定时关闭", ["定時關閉", "Sleep Timer", "スリープタイマー", "취침 타이머"]),
+        ("未开启", ["未開啟", "Off", "オフ", "꺼짐"]),
+        ("15分", ["15分", "15m", "15分", "15분"]),
+        ("30分", ["30分", "30m", "30分", "30분"]),
+        ("45分", ["45分", "45m", "45分", "45분"]),
+        ("60分", ["60分", "60m", "60分", "60분"]),
+        ("播完停", ["播完停", "End", "曲終了", "곡 끝"]),
+        ("⏱ 播完停", ["⏱ 播完停", "⏱ End", "⏱ 曲終了", "⏱ 곡 끝"]),
+        ("播完当前曲目后暂停", ["播完目前曲目後暫停", "Pause after current track", "この曲の終了後に一時停止", "현재 곡 종료 후 일시정지"]),
+        ("已关闭定时关闭", ["已關閉定時關閉", "Sleep timer turned off", "スリープタイマーを解除しました", "취침 타이머가 해제되었습니다"]),
+        ("定时关闭已设为：播完当前曲目后暂停", ["定時關閉已設為：播完目前曲目後暫停", "Sleep timer set: pause after current track", "スリープタイマー設定：現在の曲の終了後に停止", "취침 타이머 설정: 현재 곡 종료 후 일시정지"]),
+        ("定时关闭已触发，已暂停播放", ["定時關閉已觸發，已暫停播放", "Sleep timer ended — playback paused", "スリープタイマー終了・再生を一時停止しました", "취침 타이머 종료 — 재생이 일시정지되었습니다"]),
+
+        // --- System Tray & Close Window Prompt ---
+        ("显示主窗口", ["顯示主視窗", "Show Main Window", "メインウィンドウを表示", "메인 창 표시"]),
+        ("播放 / 暂停", ["播放 / 暫停", "Play / Pause", "再生 / 一時停止", "재생 / 일시정지"]),
+        ("上一首", ["上一首", "Previous Track", "前の曲", "이전 곡"]),
+        ("下一首", ["下一首", "Next Track", "次の曲", "다음 곡"]),
+        ("退出 Auralis", ["結束 Auralis", "Quit Auralis", "Auralis を終了", "Auralis 종료"]),
+        ("关闭 Auralis", ["關閉 Auralis", "Close Auralis", "Auralis を閉じる", "Auralis 닫기"]),
+        ("您希望最小化到系统托盘继续在后台运行，还是直接退出程序？", [
+            "您希望最小化到系統匣繼續在背景執行，還是直接結束程式？",
+            "Would you like to minimize to the system tray and keep playing in the background, or quit completely?",
+            "システムトレイに最小化してバックグラウンドで再生を続けますか、それともアプリを終了しますか？",
+            "시스템 트레이로 최소화하여 백그라운드에서 계속 재생할까요, 아니면 프로그램을 종료할까요?"
+        ]),
+        ("记住我的选择（可在设置中修改）", [
+            "記住我的選擇（可在設定中修改）",
+            "Remember my choice (can be changed in Settings)",
+            "この選択を記憶する（設定で変更可能）",
+            "내 선택 기억 (설정에서 변경 가능)"
+        ]),
+        ("最小化到托盘", ["最小化到系統匣", "Minimize to Tray", "トレイに最小化", "트레이로 최소화"]),
+        ("直接退出", ["直接結束", "Quit App", "今すぐ終了", "바로 종료"]),
+        ("关闭窗口时", ["關閉視窗時", "When Closing Window", "ウィンドウを閉じるとき", "창을 닫을 때"]),
+        ("每次询问", ["每次詢問", "Always Ask", "毎回確認", "매번 묻기"]),
+        ("Auralis 已最小化到系统托盘", [
+            "Auralis 已最小化到系統匣",
+            "Auralis minimized to system tray",
+            "Auralis はシステムトレイに最小化されました",
+            "Auralis가 시스템 트레이로 최소화되었습니다"
+        ]),
+        ("点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口", [
+            "點擊右下角系統匣圖示（如未直接顯示可在 ^ 摺疊區查看）可隨時還原主視窗",
+            "Click the tray icon at the bottom-right (or expand ^ overflow) anytime to restore the main window",
+            "右下のトレイアイコン（隠れている場合は ^ 領域内）をクリックしていつでも復元できます",
+            "오른쪽 아래 트레이 아이콘(숨겨진 경우 ^ 영역 확인)을 클릭해 언제든 복원할 수 있습니다"
+        ]),
+        ("系统托盘图标注册失败，已改为最小化到任务栏", [
+            "系統匣圖示註冊失敗，已改為最小化到工作列",
+            "Failed to register system tray icon; minimized to taskbar instead",
+            "トレイアイコンの登録に失敗したため、タスクバーに最小化しました",
+            "시스템 트레이 아이콘 등록에 실패하여 작업 표시줄로 최소화했습니다"
+        ]),
+
+        // --- Output Device Popover & Follow System Default ---
+        ("跟随系统默认", ["跟隨系統預設", "Follow System Default", "システム既定に従う", "시스템 기본값 따르기"]),
+        ("自动跟随 Windows 默认输出", [
+            "自動跟隨 Windows 預設輸出",
+            "Automatically follows Windows default output",
+            "Windows の既定出力に自動追従",
+            "Windows 기본 출력 장치에 자동 연동"
+        ]),
+        ("系统默认", ["系統預設", "Default", "既定", "기본값"]),
+        ("选择音频输出设备", ["選擇音訊輸出裝置", "Select Audio Output Device", "オーディオ出力デバイスを選択", "오디오 출력 장치 선택"]),
+        ("未检测到可用输出设备", ["未偵測到可用輸出裝置", "No output devices found", "利用可能な出力デバイスが見つかりません", "사용 가능한 출력 장치를 찾을 수 없습니다"]),
+        ("音频输出已设为：跟随系统默认", [
+            "音訊輸出已設為：跟隨系統預設",
+            "Audio output set to Follow System Default",
+            "オーディオ出力をシステム既定に設定しました",
+            "오디오 출력을 시스템 기본값으로 설정했습니다"
+        ]),
+        ("音频输出设备切换失败，请检查输出设备设置", [
+            "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
+            "Failed to switch audio output device. Please check your output device settings.",
+            "オーディオ出力デバイスの切替に失敗しました。出力デバイス設定を確認してください",
+            "오디오 출력 장치 전환에 실패했습니다. 출력 장치 설정을 확인해 주세요"
+        ]),
+        ("当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件", [
+            "目前系統未安裝 OGG/Vorbis 解碼器（可在 Microsoft Store 安裝「Web 媒體延伸模組」），無法播放此 .ogg 檔案",
+            "OGG/Vorbis decoder is not installed on this system (install \"Web Media Extensions\" from Microsoft Store) - unable to play this .ogg file",
+            "このシステムには OGG/Vorbis デコーダーがインストールされていません（Microsoft Store で「Web メディア拡張機能」をインストールしてください）。この .ogg ファイルを再生できません",
+            "이 시스템에 OGG/Vorbis 디코더가 설치되어 있지 않아 이 .ogg 파일을 재생할 수 없습니다 (Microsoft Store에서 '웹 미디어 확장'을 설치하세요)"
+        ]),
+
+        // --- NetEase Heartbeat Mode & Infinite Personal FM ---
+        ("心动模式", ["心動模式", "Heartbeat Mode", "ハートビートモード", "하트비트 모드"]),
+        ("正在开启网易云心动模式...", [
+            "正在開啟網易雲心動模式...",
+            "Starting NetEase Heartbeat Mode...",
+            "NetEase ハートビートモードを開始中...",
+            "NetEase 하트비트 모드 시작 중..."
+        ]),
+        ("请先在「设置 -> 网易云音乐」登录账号后再开启心动模式", [
+            "請先在「設定 -> 網易雲音樂」登入帳號後再開啟心動模式",
+            "Sign in to NetEase Cloud Music in Settings first to start Heartbeat Mode",
+            "ハートビートモードを使うには設定で NetEase にログインしてください",
+            "하트비트 모드를 사용하려면 설정에서 NetEase 계정에 먼저 로그인하세요"
+        ]),
+        ("未找到「我喜欢的音乐」歌单，请先登录网易云账号", [
+            "未找到「我喜歡的音樂」歌單，請先登入網易雲帳號",
+            "Could not find your Liked Music playlist — please sign in to NetEase first",
+            "「お気に入りの曲」プレイリストが見つかりません。NetEase にログインしてください",
+            "「좋아하는 음악」 플레이리스트를 찾을 수 없습니다. NetEase에 로그인해 주세요"
+        ]),
+        ("「我喜欢的音乐」暂无歌曲，请先收藏歌曲后再开启心动模式", [
+            "「我喜歡的音樂」暫無歌曲，請先收藏歌曲後再開啟心動模式",
+            "Your Liked Music playlist is empty — like some songs before starting Heartbeat Mode",
+            "「お気に入りの曲」に曲がありません。曲をお気に入りに追加してください",
+            "「좋아하는 음악」에 곡이 없습니다. 먼저 곡을 좋아요 표시해 주세요"
+        ]),
+        ("正在加载网易云私人 FM...", [
+            "正在載入網易雲私人 FM...",
+            "Loading NetEase Personal FM...",
+            "NetEase パーソナルFMを読み込み中...",
+            "NetEase 개인 FM 불러오는 중..."
+        ]),
+        ("私人 FM 已自动补充新曲", [
+            "私人 FM 已自動補充新曲",
+            "Personal FM auto-refilled new tracks",
+            "パーソナルFMに新しい曲を自動追加しました",
+            "개인 FM에 새 곡을 자동 추가했습니다"
+        ]),
+
+        // --- Spotify (Experimental) & Experimental Library Upload / Virtual Playlist ---
+        ("Spotify (实验性)", [
+            "Spotify (實驗性)",
+            "Spotify (Beta)",
+            "Spotify (実験的)",
+            "Spotify (실험적)"
+        ]),
+        ("实验性功能：通过内置 Edge 网页引擎（Widevine）与 Spotify Web API 播放与控制曲库，目前处于测试阶段，可能存在较多 Bug", [
+            "實驗性功能：透過內建 Edge 網頁引擎（Widevine）與 Spotify Web API 播放與控制曲庫，目前處於測試階段，可能存在較多 Bug",
+            "Experimental: plays & controls Spotify via embedded Edge (Widevine) and Web API — beta feature, bugs expected",
+            "実験的機能：内蔵 Edge（Widevine）と Spotify Web API で再生・操作（テスト段階のため不具合が生じる場合があります）",
+            "실험적 기능: 내장 Edge(Widevine) 및 Spotify Web API로 재생 및 제어 (테스트 단계로 버그가 있을 수 있습니다)"
+        ]),
+        ("搜索 Spotify 歌曲、专辑、艺人，或粘贴 Spotify 链接", [
+            "搜尋 Spotify 歌曲、專輯、藝人，或貼上 Spotify 連結",
+            "Search Spotify tracks, albums, artists, or paste a Spotify link",
+            "Spotify の曲・アルバム・アーティストを検索、またはリンクを貼付",
+            "Spotify 노래, 앨범, 아티스트 검색 또는 Spotify 링크 붙여넣기"
+        ]),
+        ("Spotify (实验性) · 主页", [
+            "Spotify (實驗性) · 首頁",
+            "Spotify (Beta) · Home",
+            "Spotify (実験的) · ホーム",
+            "Spotify (실험적) · 홈"
+        ]),
+        ("Spotify · 发现与新发行", [
+            "Spotify · 探索與新發行",
+            "Spotify · Discover & New Releases",
+            "Spotify · 見つける＆新着",
+            "Spotify · 둘러보기 및 신곡"
+        ]),
+        ("Spotify · 随心听", [
+            "Spotify · 隨心聽",
+            "Spotify · Radio Mix",
+            "Spotify · ラジオミックス",
+            "Spotify · 라디오 믹스"
+        ]),
+        ("随心听", ["隨心聽", "Radio Mix", "ラジオミックス", "라디오 믹스"]),
+        ("为你推荐", ["為你推薦", "Made For You", "あなたへのおすすめ", "맞춤 추천"]),
+        ("Spotify · 已点赞的歌曲", [
+            "Spotify · 已按讚的歌曲",
+            "Spotify · Liked Songs",
+            "Spotify · お気に入りの曲",
+            "Spotify · 좋아요 표시한 곡"
+        ]),
+        ("Spotify 网页播放引擎 (实验性)", [
+            "Spotify 網頁播放引擎 (實驗性)",
+            "Spotify Web Player Engine (Experimental)",
+            "Spotify Web 再生エンジン (実験的)",
+            "Spotify 웹 재생 엔진 (실험적)"
+        ]),
+        ("实验性 / 测试功能：基于内置 Edge 网页引擎与 Spotify Web API，当前可能存在登录失效、限流或播控异常，欢迎反馈", [
+            "實驗性 / 測試功能：基於內建 Edge 網頁引擎與 Spotify Web API，目前可能存在登入失效、限流或播控異常，歡迎回饋",
+            "Experimental / Beta: powered by embedded Edge & Spotify Web API. Sign-in expiry, rate limits, or playback issues may occur — feedback welcome.",
+            "実験的 / ベータ機能：内蔵 Edge と Spotify Web API を使用。認証切れ・レート制限・再生不具合が発生する場合があります。",
+            "실험적 / 베타 기능: 내장 Edge 및 Spotify Web API 기반. 로그인 만료, 속도 제한 또는 재생 오류가 발생할 수 있습니다."
+        ]),
+        ("实验性 / 测试功能：当前可能存在登录失效、限流或播控异常，欢迎反馈", [
+            "實驗性 / 測試功能：目前可能存在登入失效、限流或播控異常，歡迎回饋",
+            "Experimental / Beta: sign-in expiry, rate limits, or playback issues may occur — feedback welcome",
+            "実験的 / ベータ機能：認証切れ・レート制限・再生不具合が発生する場合があります",
+            "실험적 / 베타 기능: 로그인 만료, 속도 제한 또는 재생 오류가 발생할 수 있습니다"
+        ]),
+        ("连接 Spotify 账号 (实验性)", [
+            "連結 Spotify 帳號 (實驗性)",
+            "Connect Spotify Account (Experimental)",
+            "Spotify アカウントに接続 (実験的)",
+            "Spotify 계정 연결 (실험적)"
+        ]),
+        ("点击下方按钮打开内置 Edge Spotify 网页窗口并登录，登录后自动捕获令牌并同步你的歌单、收藏歌曲与完整曲库播放。", [
+            "點擊下方按鈕開啟內建 Edge Spotify 網頁視窗並登入，登入後自動擷取權杖並同步你的歌單、收藏歌曲與完整曲庫播放。",
+            "Open the embedded Edge Spotify window to sign in; your token, playlists, liked songs, and full playback will sync automatically.",
+            "下のボタンから内蔵 Edge の Spotify ウィンドウでログインすると、トークン・プレイリスト・お気に入り曲・再生が自動同期されます。",
+            "아래 버튼으로 내장 Edge Spotify 창을 열어 로그인하면 토큰, 플레이리스트, 좋아요 곡 및 전체 재생이 자동 동기화됩니다."
+        ]),
+        ("打开 Spotify 登录窗口", [
+            "開啟 Spotify 登入視窗",
+            "Open Spotify Login",
+            "Spotify ログインを開く",
+            "Spotify 로그인 창 열기"
+        ]),
+        ("同步网页令牌", ["同步網頁權杖", "Sync Web Token", "Webトークン同期", "웹 토큰 동기화"]),
+        ("粘贴令牌", ["貼上權杖", "Paste Token", "トークン貼付", "토큰 붙여넣기"]),
+        ("验证账号", ["驗證帳號", "Verify Account", "アカウント確認", "계정 확인"]),
+        ("关闭网页引擎", ["關閉網頁引擎", "Stop Web Engine", "Webエンジン停止", "웹 엔진 종료"]),
+        ("运行中", ["執行中", "Running", "稼働中", "실행 중"]),
+        ("未登录", ["未登入", "Signed Out", "未ログイン", "로그인 안 됨"]),
+        ("令牌已同步", ["權杖已同步", "Token Synced", "トークン同期済", "토큰 동기화됨"]),
+        ("未获取令牌", ["未取得權杖", "No Token", "トークン未取得", "토큰 없음"]),
+        ("Spotify 网页引擎运行中", [
+            "Spotify 網頁引擎執行中",
+            "Spotify Web engine running",
+            "Spotify Web エンジン稼働中",
+            "Spotify 웹 엔진 실행 중"
+        ]),
+        ("Spotify 网页引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）", [
+            "Spotify 網頁引擎未啟動（點擊下方「開啟 Spotify 登入視窗」一鍵啟動）",
+            "Spotify Web engine stopped (click Open Spotify Login below to launch)",
+            "Spotify Web エンジン停止中（下の「Spotify ログインを開く」から起動）",
+            "Spotify 웹 엔진 중지됨 (아래 'Spotify 로그인 창 열기'를 눌러 실행)"
+        ]),
+        ("使用独立 Edge 配置文件运行 open.spotify.com（支持 Widevine 完整曲库播放），登录后自动捕获令牌并同步进度。", [
+            "使用獨立 Edge 設定檔執行 open.spotify.com（支援 Widevine 完整曲庫播放），登入後自動擷取權杖並同步進度。",
+            "Runs open.spotify.com in an isolated Edge profile with Widevine full playback; auto-captures Bearer tokens and syncs progress locally.",
+            "独立 Edge プロファイルで open.spotify.com を実行（Widevine全曲対応）。ログイン後にトークンと再生位置を自動同期します。",
+            "독립 Edge 프로필에서 open.spotify.com을 실행(Widevine 전체 재생 지원)하며 로그인 후 토큰과 재생 상태를 자동 동기화합니다."
+        ]),
+        ("输入关键词搜索 Spotify 歌曲、专辑、艺人，或直接粘贴 open.spotify.com / spotify: 链接（回车直达详情页）。", [
+            "輸入關鍵字搜尋 Spotify 歌曲、專輯、藝人，或直接貼上 open.spotify.com / spotify: 連結（Enter 直達詳情頁）。",
+            "Search Spotify songs, albums, or artists — or paste an open.spotify.com / spotify: link and press Enter to open directly.",
+            "Spotify の曲・アルバム・アーティストを検索、または open.spotify.com / spotify: リンクを貼付して Enter で直接表示。",
+            "Spotify 노래, 앨범, 아티스트를 검색하거나 open.spotify.com / spotify: 링크를 붙여넣고 Enter를 누르세요."
+        ]),
+        ("已保存 Spotify 令牌，点击「验证账号」同步状态", [
+            "已儲存 Spotify 權杖，點擊「驗證帳號」同步狀態",
+            "Spotify token saved — click Verify Account to sync",
+            "Spotify トークン保存済。「アカウント確認」で同期できます",
+            "Spotify 토큰 저장됨 — '계정 확인'을 눌러 동기화하세요"
+        ]),
+        ("已保存 Spotify 令牌，正在验证账号并同步曲库...", [
+            "已儲存 Spotify 權杖，正在驗證帳號並同步曲庫...",
+            "Spotify token saved — verifying account and syncing library...",
+            "Spotify トークンを保存しました。アカウント確認と同期中...",
+            "Spotify 토큰 저장됨 — 계정 확인 및 보관함 동기화 중..."
+        ]),
+        ("正在打开 Spotify 网页登录窗口（请在弹出的 Edge 窗口完成登录）...", [
+            "正在開啟 Spotify 網頁登入視窗（請在彈出的 Edge 視窗完成登入）...",
+            "Opening Spotify login window (please sign in inside the Edge window)...",
+            "Spotify ログインウィンドウを起動中（Edge 画面でログインしてください）...",
+            "Spotify 로그인 창을 여는 중 (Edge 창에서 로그인해 주세요)..."
+        ]),
+        ("已打开 Spotify 网页窗口，登录后令牌将自动同步（也可点击「同步网页令牌」）", [
+            "已開啟 Spotify 網頁視窗，登入後權杖將自動同步（也可點擊「同步網頁權杖」）",
+            "Spotify window opened — your token will sync automatically after login (or click Sync Web Token)",
+            "Spotify ウィンドウを開きました。ログイン後にトークンが自動同期されます",
+            "Spotify 창이 열렸습니다. 로그인 후 토큰이 자동 동기화됩니다"
+        ]),
+        ("已显示 Spotify 网页窗口", [
+            "已顯示 Spotify 網頁視窗",
+            "Spotify web window shown",
+            "Spotify Web ウィンドウを表示しました",
+            "Spotify 웹 창을 표시했습니다"
+        ]),
+        ("已隐藏 Spotify 网页窗口（继续后台播放）", [
+            "已隱藏 Spotify 網頁視窗（繼續背景播放）",
+            "Spotify web window hidden (continues playing in background)",
+            "Spotify Web ウィンドウを非表示にしました（バックグラウンド再生継続）",
+            "Spotify 웹 창을 숨겼습니다 (백그라운드 재생 계속)"
+        ]),
+        ("已关闭 Spotify 网页引擎进程", [
+            "已關閉 Spotify 網頁引擎處理程序",
+            "Spotify web engine stopped",
+            "Spotify Web エンジンを終了しました",
+            "Spotify 웹 엔진이 종료되었습니다"
+        ]),
+        ("多源上传资料库 (实验性)", [
+            "多源上傳資料庫 (實驗性)",
+            "Multi-Source Library Upload (Beta)",
+            "マルチソースライブラリ追加 (実験的)",
+            "멀티소스 보관함 업로드 (실험적)"
+        ]),
+        ("未命中自动下载 · NCM解密 · FLAC转ALAC · 写入资料库目录（测试阶段）", [
+            "未命中自動下載 · NCM解密 · FLAC轉ALAC · 寫入資料庫目錄（測試階段）",
+            "Auto-download · NCM decrypt · FLAC→ALAC · Stage to Library (Beta)",
+            "未一致曲取得 · NCM復号 · FLAC→ALAC · ライブラリ出力（ベータ）",
+            "미일치 곡 다운로드 · NCM 복호화 · FLAC→ALAC · 보관함 추가 (베타)"
+        ]),
+        ("上传本地音频 (实验性)", [
+            "上傳本地音訊 (實驗性)",
+            "Upload Audio (Beta)",
+            "ローカル追加 (実験的)",
+            "로컬 업로드 (실험적)"
+        ]),
+        ("Apple Music 资料库同步状态 (实验性)", [
+            "Apple Music 資料庫同步狀態 (實驗性)",
+            "Apple Music Library Sync Status (Beta)",
+            "Apple Music ライブラリ同期状態 (実験的)",
+            "Apple Music 보관함 동기화 상태 (실험적)"
+        ]),
+        ("本地虚拟歌单 (实验性) · 未登录云端", [
+            "本機虛擬歌單 (實驗性) · 未登入雲端",
+            "Local Virtual Playlist (Beta · Offline)",
+            "ローカル仮想プレイリスト (実験的・未ログイン)",
+            "로컬 가상 플레이리스트 (실험적 · 오프라인)"
+        ]),
+        // --- Idle Playback Guards, Timeouts, Lock Faults & Crash/Hang Startup Banners ---
+        ("当前没有正在播放的歌曲", [
+            "目前沒有正在播放的歌曲",
+            "No song is currently playing",
+            "現在再生中の曲はありません",
+            "현재 재생 중인 곡이 없습니다"
+        ]),
+        ("已到达播放队列末尾", [
+            "已到達播放佇列末尾",
+            "Reached the end of the playback queue",
+            "再生キューの末尾に達しました",
+            "재생 대기열의 끝에 도달했습니다"
+        ]),
+        ("已在队列第一首", [
+            "已在佇列第一首",
+            "Already at the first track in the queue",
+            "すでに再生キューの先頭の曲です",
+            "이미 대기열의 첫 번째 곡입니다"
+        ]),
+        ("请先选择一首歌曲开始播放", [
+            "請先選擇一首歌曲開始播放",
+            "Select a song first to start playback",
+            "先に再生する曲を選択してください",
+            "먼저 재생할 곡을 선택해 주세요"
+        ]),
+        ("播放控制超时，已自动恢复界面，请在设置查看日志", [
+            "播放控制逾時，已自動恢復介面，請在設定檢視日誌",
+            "Playback control timed out; UI recovered automatically. Check logs in Settings.",
+            "再生操作がタイムアウトしたため UI を自動復帰しました。設定からログをご確認ください",
+            "재생 제어 시간이 초과되어 UI를 자동 복구했습니다. 설정에서 로그를 확인해 주세요."
+        ]),
+        ("播放启动超时，已自动恢复界面，请在设置查看日志", [
+            "播放啟動逾時，已自動恢復介面，請在設定檢視日誌",
+            "Playback startup timed out; UI recovered automatically. Check logs in Settings.",
+            "再生の開始がタイムアウトしたため UI を自動復帰しました。設定からログをご確認ください",
+            "재생 시작 시간이 초과되어 UI를 자동 복구했습니다. 설정에서 로그를 확인해 주세요."
+        ]),
+        ("检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看", [
+            "偵測到上次執行出現異常卡死，已產生診斷日誌，可在「設定 → 執行與當機日誌」檢視",
+            "Detected a UI freeze in the previous run. A diagnostic log is available in Settings -> Runtime & Crash Logs.",
+            "前回の実行時に応答停止を検出しました。診断ログは「設定 → 実行・クラッシュログ」で確認できます",
+            "이전 실행에서 응답 없음이 감지되었습니다. 진단 로그는 '설정 → 실행 및 충돌 로그'에서 확인할 수 있습니다."
+        ]),
+        ("检测到上次运行出现异常崩溃，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看", [
+            "偵測到上次執行出現異常當機，已產生診斷日誌，可在「設定 → 執行與當機日誌」檢視",
+            "Detected a crash in the previous run. A diagnostic log is available in Settings -> Runtime & Crash Logs.",
+            "前回の実行時に異常終了を検出しました。診断ログは「設定 → 実行・クラッシュログ」で確認できます",
+            "이전 실행에서 비정상 종료가 감지되었습니다. 진단 로그는 '설정 → 실행 및 충돌 로그'에서 확인할 수 있습니다."
+        ]),
+        ("正在关闭 Spotify 网页引擎...", [
+            "正在關閉 Spotify 網頁引擎...",
+            "Shutting down Spotify Web engine...",
+            "Spotify Web エンジンを終了しています...",
+            "Spotify 웹 엔진을 종료하는 중..."
+        ]),
+        ("无法解析一起听房间曲目信息，请稍后重试", [
+            "無法解析一起聽房間曲目資訊，請稍後重試",
+            "Unable to resolve Listen Together room track info. Please try again later.",
+            "一緒に聴くルームの曲情報を取得できませんでした。しばらくしてから再試行してください",
+            "함께 듣기 방의 곡 정보를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요."
+        ]),
+        ("访问本地/NAS 音频文件超时（请检查网络共享连接）", [
+            "存取本機/NAS 音訊檔案逾時（請檢查網路共用連線）",
+            "Timed out accessing local/NAS audio file (check network share connection)",
+            "ローカル/NAS 音声ファイルへのアクセスがタイムアウトしました（ネットワーク共有接続をご確認ください）",
+            "로컬/NAS 오디오 파일 접근 시간이 초과되었습니다 (네트워크 공유 연결을 확인해 주세요)"
+        ]),
+        ("音频流解码出错（MF_SOURCE_READERF_ERROR）", [
+            "音訊串流解碼出錯（MF_SOURCE_READERF_ERROR）",
+            "Audio stream decoding error (MF_SOURCE_READERF_ERROR)",
+            "音声ストリームのデコードエラー（MF_SOURCE_READERF_ERROR）",
+            "오디오 스트림 디코딩 오류 (MF_SOURCE_READERF_ERROR)"
+        ]),
+        ("Edge CDP 写入超时", [
+            "Edge CDP 寫入逾時",
+            "Edge CDP write timed out",
+            "Edge CDP への書き込みがタイムアウトしました",
+            "Edge CDP 쓰기 시간이 초과되었습니다"
+        ]),
+        ("无效的数值参数", [
+            "無效的數值參數",
+            "Invalid numeric parameter",
+            "無効な数値パラメータです",
+            "유효하지 않은 숫자 매개변수입니다"
+        ]),
+        // Phase 2B multi-platform overhaul UI strings
+        ("B 站音频 · 音乐与电台", [
+            "B 站音訊 · 音樂與電台",
+            "Bilibili Audio · Music & Radio",
+            "Bilibili 音声・音楽＆ラジオ",
+            "Bilibili 오디오 · 음악 및 라디오"
+        ]),
+        ("提取 Bilibili 视频纯音频流播放（支持音乐、电台、助眠、弹幕字幕歌词、CDN 优选与无损 FLAC）", [
+            "擷取 Bilibili 影片純音訊串流播放（支援音樂、電台、助眠、彈幕字幕歌詞、CDN 優選與無損 FLAC）",
+            "Stream pure audio from Bilibili videos (music, radio, sleep, CC subtitle lyrics, CDN preference & lossless FLAC)",
+            "Bilibili動画から音声ストリームのみを抽出再生（音楽・ラジオ・ASMR・字幕歌詞・CDN選択・ロスレスFLAC対応）",
+            "Bilibili 동영상에서 순수 오디오 스트림만 추출 재생 (음악, 라디오, 수면, 자막 가사, CDN 선택 및 무손실 FLAC 지원)"
+        ]),
+        ("支持 Spotify 令牌 / sp_dc 登录、个人资料库、每日歌单与完整曲库流式播放", [
+            "支援 Spotify 權杖 / sp_dc 登入、個人資料庫、每日歌單與完整曲庫串流播放",
+            "Supports Spotify token / sp_dc login, personal library, daily mixes & full-catalog streaming",
+            "Spotify トークン / sp_dc ログイン、マイライブラリ、デイリーミックス、フルカタログ再生に対応",
+            "Spotify 토큰 / sp_dc 로그인, 개인 보관함, 데일리 믹스 및 전체 카탈로그 스트리밍 지원"
+        ]),
+        ("标准 128k AAC", [
+            "標準 128k AAC",
+            "Standard 128k AAC",
+            "標準 128k AAC",
+            "표준 128k AAC"
+        ]),
+        ("高音质 256k AAC", [
+            "高音質 256k AAC",
+            "High 256k AAC",
+            "高音質 256k AAC",
+            "고음질 256k AAC"
+        ]),
+        ("自动优选", [
+            "自動優選",
+            "Auto",
+            "自動選択",
+            "자동 선택"
+        ]),
+        ("阿里云 UPOS", [
+            "阿里雲 UPOS",
+            "Aliyun UPOS",
+            "Aliyun UPOS",
+            "Aliyun UPOS"
+        ]),
+        ("腾讯云 UPOS", [
+            "騰訊雲 UPOS",
+            "Tencent UPOS",
+            "Tencent UPOS",
+            "Tencent UPOS"
+        ]),
+        ("华为云 UPOS", [
+            "華為雲 UPOS",
+            "Huawei UPOS",
+            "Huawei UPOS",
+            "Huawei UPOS"
+        ]),
+        ("海外 Akamai", [
+            "海外 Akamai",
+            "Akamai CDN",
+            "Akamai (海外)",
+            "해외 Akamai"
+        ]),
+        ("Spotify · 主页", [
+            "Spotify · 首頁",
+            "Spotify · Home",
+            "Spotify・ホーム",
+            "Spotify · 홈"
+        ]),
+        ("Spotify · 设置", [
+            "Spotify · 設定",
+            "Spotify · Settings",
+            "Spotify・設定",
+            "Spotify · 설정"
+        ]),
+        ("连接 Spotify 账号", [
+            "連接 Spotify 帳號",
+            "Connect Spotify Account",
+            "Spotify アカウントに接続",
+            "Spotify 계정 연결"
+        ]),
+        ("点击下方按钮打开内置 Edge Spotify 网页窗口并登录，或粘贴授权令牌 / sp_dc Cookie，即可同步你的歌单、收藏歌曲、听歌记录与完整曲库播放。", [
+            "點擊下方按鈕開啟內建 Edge Spotify 網頁視窗並登入，或貼上授權權杖 / sp_dc Cookie，即可同步你的歌單、收藏歌曲、聽歌紀錄與完整曲庫播放。",
+            "Open the built-in Edge Spotify window to sign in, or paste a Bearer token / sp_dc cookie to sync playlists, liked songs, listening history, and full-catalog playback.",
+            "下のボタンから内蔵 Edge Spotify ウィンドウでログインするか、トークン / sp_dc Cookie を貼り付けて、プレイリスト・お気に入り・再生履歴・フル再生を同期します。",
+            "아래 버튼으로 내장 Edge Spotify 창에서 로그인하거나 토큰 / sp_dc 쿠키를 붙여넣어 플레이리스트, 좋아요 곡, 재생 기록 및 전체 카탈로그 재생을 동기화하세요."
+        ]),
+        ("Spotify 账号与音频引擎", [
+            "Spotify 帳號與音訊引擎",
+            "Spotify Account & Audio Engine",
+            "Spotify アカウントとオーディオエンジン",
+            "Spotify 계정 및 오디오 엔진"
+        ]),
+        ("使用独立 Edge 配置文件运行 open.spotify.com（支持 Widevine 完整曲库播放），支持令牌 / sp_dc 自动续期与进度同步。", [
+            "使用獨立 Edge 設定檔執行 open.spotify.com（支援 Widevine 完整曲庫播放），支援權杖 / sp_dc 自動續期與進度同步。",
+            "Runs open.spotify.com in an isolated Edge profile with Widevine full-track playback, automatic token / sp_dc refresh, and progress sync.",
+            "独立した Edge プロファイルで open.spotify.com（Widevine フル再生対応）を実行し、トークン / sp_dc の自動更新と再生位置同期を行います。",
+            "독립된 Edge 프로필에서 open.spotify.com(Widevine 전체 곡 재생 지원)을 실행하며 토큰 / sp_dc 자동 갱신과 재생 위치 동기화를 지원합니다."
+        ]),
+        ("粘贴令牌 / sp_dc", [
+            "貼上權杖 / sp_dc",
+            "Paste Token / sp_dc",
+            "トークン / sp_dc を貼付",
+            "토큰 / sp_dc 붙여넣기"
+        ]),
+        ("已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库...", [
+            "已儲存 Spotify sp_dc 憑證，正在驗證帳號並同步曲庫...",
+            "Saved Spotify sp_dc credential, verifying account and syncing library...",
+            "Spotify sp_dc 認証情報を保存しました。アカウント確認とライブラリ同期中...",
+            "Spotify sp_dc 인증 정보를 저장했습니다. 계정 확인 및 보관함 동기화 중..."
+        ]),
+        ("已关闭 Spotify 音频引擎进程", [
+            "已關閉 Spotify 音訊引擎處理程序",
+            "Spotify audio engine process closed",
+            "Spotify オーディオエンジンを終了しました",
+            "Spotify 오디오 엔진 프로세스를 종료했습니다"
+        ]),
+        ("已退出 Spotify 账号", [
+            "已登出 Spotify 帳號",
+            "Signed out of Spotify account",
+            "Spotify アカウントからログアウトしました",
+            "Spotify 계정에서 로그아웃했습니다"
+        ]),
+        ("Spotify 暂不支持直接写入云端歌单，请在 Spotify 网页窗口中收藏", [
+            "Spotify 暫不支援直接寫入雲端歌單，請在 Spotify 網頁視窗中收藏",
+            "Direct cloud playlist writes are not yet supported on Spotify; save tracks in the Spotify web window",
+            "Spotify のクラウドプレイリスト直接書き込みは現在未対応です。Spotify ウェブウィンドウから追加してください",
+            "Spotify 클라우드 플레이리스트 직접 쓰기는 아직 지원되지 않습니다. Spotify 웹 창에서 저장해 주세요"
+        ]),
+        ("Spotify 音质", [
+            "Spotify 音質",
+            "Spotify Quality",
+            "Spotify 音質",
+            "Spotify 음질"
+        ]),
+        ("听歌记录上报 (Scrobble)", [
+            "聽歌紀錄回報 (Scrobble)",
+            "Playback Scrobbling",
+            "再生履歴を送信 (Scrobble)",
+            "재생 기록 전송 (Scrobble)"
+        ]),
+        ("已开启网易云听歌记录上报 (Scrobble)", [
+            "已開啟網易雲聽歌紀錄回報 (Scrobble)",
+            "NetEase playback scrobbling enabled",
+            "NetEase 再生履歴送信 (Scrobble) を有効にしました",
+            "NetEase 재생 기록 전송(Scrobble)을 켰습니다"
+        ]),
+        ("已关闭网易云听歌记录上报", [
+            "已關閉網易雲聽歌紀錄回報",
+            "NetEase playback scrobbling disabled",
+            "NetEase 再生履歴送信を無効にしました",
+            "NetEase 재생 기록 전송을 껐습니다"
+        ]),
+        ("CDN 节点优选", [
+            "CDN 節點優選",
+            "CDN Node Preference",
+            "CDN ノード優先設定",
+            "CDN 노드 우선 설정"
+        ]),
+        ("优先杜比音轨 (Dolby)", [
+            "優先杜比音軌 (Dolby)",
+            "Prefer Dolby Audio",
+            "Dolby 音声を優先",
+            "Dolby 오디오 우선"
+        ]),
+        ("已开启优先杜比音轨（需系统安装杜比解码器）", [
+            "已開啟優先杜比音軌（需系統安裝杜比解碼器）",
+            "Dolby audio preference enabled (requires system Dolby decoder)",
+            "Dolby 音声優先を有効にしました（システムに Dolby デコーダーが必要です）",
+            "Dolby 오디오 우선을 켰습니다 (시스템 Dolby 디코더 필요)"
+        ]),
+        ("已关闭优先杜比音轨（优先 FLAC / 192k AAC）", [
+            "已關閉優先杜比音軌（優先 FLAC / 192k AAC）",
+            "Dolby audio preference disabled (preferring FLAC / 192k AAC)",
+            "Dolby 音声優先を無効にしました（FLAC / 192k AAC 優先）",
+            "Dolby 오디오 우선을 껐습니다 (FLAC / 192k AAC 우선)"
+        ]),
+        ("优先杜比全景声音轨", [
+            "優先杜比全景聲音軌",
+            "Prefer Dolby Atmos Audio",
+            "Dolby Atmos 音声を優先",
+            "Dolby Atmos 오디오 우선"
+        ]),
+        ("已开启优先杜比全景声音轨（需系统安装杜比解码器）", [
+            "已開啟優先杜比全景聲音軌（需系統安裝杜比解碼器）",
+            "Dolby Atmos audio preference enabled (requires system Dolby decoder)",
+            "Dolby Atmos 音声優先を有効にしました（システムに Dolby デコーダーが必要です）",
+            "Dolby Atmos 오디오 우선을 켰습니다 (시스템 Dolby 디코더 필요)"
+        ]),
+        ("已关闭优先杜比全景声音轨（优先 FLAC / 192k AAC）", [
+            "已關閉優先杜比全景聲音軌（優先 FLAC / 192k AAC）",
+            "Dolby Atmos preference disabled (preferring FLAC / 192k AAC)",
+            "Dolby Atmos 音声優先を無効にしました（FLAC / 192k AAC 優先）",
+            "Dolby Atmos 오디오 우선을 껐습니다 (FLAC / 192k AAC 우선)"
+        ]),
+        ("同步观看历史至 B 站", [
+            "同步觀看歷史至 B 站",
+            "Sync Watch History to Bilibili",
+            "再生履歴を Bilibili に同期",
+            "Bilibili 시청 기록 동기화"
+        ]),
+        ("已开启 B 站观看历史同步上报", [
+            "已開啟 B 站觀看歷史同步回報",
+            "Bilibili watch history sync enabled",
+            "Bilibili 再生履歴の同期を有効にしました",
+            "Bilibili 시청 기록 동기화를 켰습니다"
+        ]),
+        ("已关闭 B 站观看历史同步上报", [
+            "已關閉 B 站觀看歷史同步回報",
+            "Bilibili watch history sync disabled",
+            "Bilibili 再生履歴の同期を無効にしました",
+            "Bilibili 시청 기록 동기화를 껐습니다"
+        ]),
+        ("听歌记录", [
+            "聽歌紀錄",
+            "Listening History",
+            "再生履歴",
+            "재생 기록"
+        ]),
+        ("最近添加与听歌记录", [
+            "最近加入與聽歌紀錄",
+            "Recently Added & History",
+            "最近追加した項目と再生履歴",
+            "최근 추가 및 재생 기록"
+        ]),
+        ("最近播放", [
+            "最近播放",
+            "Recently Played",
+            "最近の再生",
+            "최근 재생"
+        ]),
+        ("听歌排行 · 周榜", [
+            "聽歌排行 · 週榜",
+            "Top Tracks · Weekly",
+            "再生ランキング・週間",
+            "재생 순위 · 주간"
+        ]),
+        ("听歌排行 · 总榜", [
+            "聽歌排行 · 總榜",
+            "Top Tracks · All Time",
+            "再生ランキング・累計",
+            "재생 순위 · 전체"
+        ]),
+        ("最近歌单与专辑", [
+            "最近歌單與專輯",
+            "Recent Playlists & Albums",
+            "最近のプレイリストとアルバム",
+            "최근 플레이리스트 및 앨범"
+        ]),
+        ("清空本地记录", [
+            "清除本機紀錄",
+            "Clear Local History",
+            "ローカル履歴を削除",
+            "로컬 기록 지우기"
+        ]),
+        ("已清空当前音源的本地听歌记录", [
+            "已清除目前音源的本機聽歌紀錄",
+            "Cleared local listening history for current source",
+            "現在の音源のローカル再生履歴を削除しました",
+            "현재 음원의 로컬 재생 기록을 지웠습니다"
+        ]),
+        ("暂无听歌记录", [
+            "暫無聽歌紀錄",
+            "No Listening History Yet",
+            "再生履歴はまだありません",
+            "재생 기록이 아직 없습니다"
+        ]),
+        ("播放歌曲后会自动记录到这里，登录后也将同步云端听歌记录。", [
+            "播放歌曲後會自動記錄到這裡，登入後也將同步雲端聽歌紀錄。",
+            "Played tracks will appear here automatically, and cloud listening history will sync once signed in.",
+            "再生した楽曲はここに自動記録され、ログインするとクラウド履歴も同期されます。",
+            "재생한 곡이 여기에 자동으로 기록되며, 로그인하면 클라우드 재생 기록도 동기화됩니다."
+        ]),
+        ("暂无听歌排行数据", [
+            "暫無聽歌排行資料",
+            "No Top Tracks Data Yet",
+            "再生ランキングデータがありません",
+            "재생 순위 데이터가 없습니다"
+        ]),
+        ("请先登录账号，或播放更多歌曲以生成听歌排行。", [
+            "請先登入帳號，或播放更多歌曲以產生聽歌排行。",
+            "Sign in or play more tracks to populate your top tracks ranking.",
+            "アカウントにログインするか、さらに楽曲を再生するとランキングが表示されます。",
+            "계정에 로그인하거나 곡을 더 재생하면 재생 순위가 표시됩니다."
+        ]),
+        ("暂无最近歌单与专辑", [
+            "暫無最近歌單與專輯",
+            "No Recent Playlists or Albums",
+            "最近のプレイリストやアルバムはありません",
+            "최근 플레이리스트 또는 앨범이 없습니다"
+        ]),
+        ("收起 ▴", [
+            "收起 ▴",
+            "Collapse ▴",
+            "折りたたむ ▴",
+            "접기 ▴"
+        ]),
+        ("刚刚", [
+            "剛剛",
+            "Just now",
+            "たった今",
+            "방금 전"
+        ]),
+        // Phase 2C integrated multi-platform routes, actions, and lyrics labels
+        ("Spotify 游客浏览模式 · 登录以同步个人歌单、每日推荐与完整曲库播放", [
+            "Spotify 訪客瀏覽模式 · 登入以同步個人歌單、每日推薦與完整曲庫播放",
+            "Spotify Guest Mode · Sign in to sync playlists, Daily Mixes, and full playback",
+            "Spotify ゲスト閲覧モード・ログインしてプレイリストやデイリーミックスを同期",
+            "Spotify 게스트 탐색 모드 · 로그인하여 플레이리스트, 데일리 믹스 및 전체 재생 동기화"
+        ]),
+        ("网易云 · 我喜欢的音乐", [
+            "網易雲 · 我喜歡的音樂",
+            "NetEase · Liked Songs",
+            "NetEase・お気に入りの曲",
+            "NetEase · 좋아요 표시한 곡"
+        ]),
+        ("QQ 音乐 · 我喜欢的音乐", [
+            "QQ 音樂 · 我喜歡的音樂",
+            "QQ Music · Liked Songs",
+            "QQ 音楽・お気に入りの曲",
+            "QQ 뮤직 · 좋아요 표시한 곡"
+        ]),
+        ("稍后再看", [
+            "稍後再看",
+            "Watch Later",
+            "後で見る",
+            "나중에 볼 동영상"
+        ]),
+        ("B 站稍后再看列表", [
+            "B 站稍後再看清單",
+            "Bilibili Watch Later queue",
+            "Bilibili 後で見るリスト",
+            "Bilibili 나중에 볼 목록"
+        ]),
+        ("观看历史", [
+            "觀看歷史",
+            "Watch History",
+            "再生履歴",
+            "시청 기록"
+        ]),
+        ("B 站云端历史记录", [
+            "B 站雲端歷史紀錄",
+            "Bilibili cloud watch history",
+            "Bilibili クラウド視聴履歴",
+            "Bilibili 클라우드 시청 기록"
+        ]),
+        ("关注 UP 主动态", [
+            "關注 UP 主動態",
+            "Followed Uploaders Feed",
+            "フォロー中投稿者の最新動画",
+            "팔로우 업로더 새 소식"
+        ]),
+        ("已关注 UP 主最新投稿", [
+            "已關注 UP 主最新投稿",
+            "Latest uploads from followed creators",
+            "フォロー中の投稿者の最新投稿",
+            "팔로우한 업로더의 최신 업로드"
+        ]),
+        ("历史日推", [
+            "歷史日推",
+            "Past Daily Mixes",
+            "過去の日替わり推薦",
+            "이전 일일 추천"
+        ]),
+        ("回顾往期每日推荐歌单", [
+            "回顧往期每日推薦歌單",
+            "Revisit previous daily recommendations",
+            "過去の日替わりおすすめを振り返る",
+            "이전 일일 추천 플레이리스트 다시 보기"
+        ]),
+        ("近 7 天最常播放曲目", [
+            "近 7 天最常播放曲目",
+            "Most played tracks in the last 7 days",
+            "過去7日間で最も再生された曲",
+            "최근 7일간 가장 많이 재생한 곡"
+        ]),
+        ("每日 30 首", [
+            "每日 30 首",
+            "Daily 30",
+            "デイリー30曲",
+            "데일리 30곡"
+        ]),
+        ("QQ 音乐每日个性推荐", [
+            "QQ 音樂每日個性推薦",
+            "QQ Music daily personalized picks",
+            "QQ 音楽デイリーパーソナライズ推薦",
+            "QQ 뮤직 일일 맞춤 추천"
+        ]),
+        ("猜你喜欢雷达", [
+            "猜你喜歡雷達",
+            "Discovery Radar",
+            "おすすめレーダー",
+            "취향 저격 레이더"
+        ]),
+        ("个性算法随心听", [
+            "個性演算法隨心聽",
+            "Personalized radio radar",
+            "パーソナライズラジオ",
+            "맞춤 알고리즘 라디오"
+        ]),
+        ("投稿合集与系列", [
+            "投稿合集與系列",
+            "Collections & Series",
+            "コレクション＆シリーズ",
+            "컬렉션 및 시리즈"
+        ]),
+        ("相关内容", [
+            "相關內容",
+            "Related",
+            "関連コンテンツ",
+            "관련 콘텐츠"
+        ]),
+        ("Spotify 歌单", [
+            "Spotify 歌單",
+            "Spotify Playlist",
+            "Spotify プレイリスト",
+            "Spotify 플레이리스트"
+        ]),
+        ("B 站字幕歌词", [
+            "B 站字幕歌詞",
+            "Bilibili CC Subtitles",
+            "Bilibili 字幕歌詞",
+            "Bilibili 자막 가사"
+        ]),
+        ("Spotify 同步歌词", [
+            "Spotify 同步歌詞",
+            "Spotify Synced Lyrics",
+            "Spotify 同期歌詞",
+            "Spotify 싱크 가사"
+        ]),
+        ("Spotify 逐词歌词", [
+            "Spotify 逐詞歌詞",
+            "Spotify Word Lyrics",
+            "Spotify 単語同期歌詞",
+            "Spotify 단어별 가사"
+        ]),
+        ("请先在设置中粘贴 QQ 音乐 Cookie 后再收藏至歌单", [
+            "請先在設定中貼上 QQ 音樂 Cookie 後再收藏至歌單",
+            "Sign in with QQ Music cookie in Settings before saving to playlists",
+            "プレイリストに追加する前に設定で QQ 音楽 Cookie を入力してください",
+            "플레이리스트에 추가하려면 설정에서 QQ 뮤직 쿠키를 먼저 입력해 주세요"
+        ]),
+        ("请先在设置中登录 B 站账号后再收藏音频", [
+            "請先在設定中登入 B 站帳號後再收藏音訊",
+            "Sign in to Bilibili in Settings before adding to favorites",
+            "お気に入りに追加する前に設定で Bilibili アカウントにログインしてください",
+            "즐겨찾기에 추가하려면 설정에서 Bilibili 계정에 먼저 로그인해 주세요"
+        ]),
+        ("请先登录 Spotify 账号后再收藏至歌单", [
+            "請先登入 Spotify 帳號後再收藏至歌單",
+            "Sign in to Spotify before saving to playlists",
+            "プレイリストに追加する前に Spotify にログインしてください",
+            "플레이리스트에 추가하려면 Spotify 계정에 먼저 로그인해 주세요"
+        ]),
+        // Backend descriptions, history empty states, quality/card badges & Spotify audio engine labels
+        ("仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC", [
+            "僅擷取純音訊串流播放（不下載影片畫面），支援音樂區推薦、ASMR/Podcast、觀看歷史同步、多 P 合集與無損 FLAC",
+            "Audio-only DASH streaming without video — music picks, ASMR/podcasts, watch history sync, multi-part series & lossless FLAC",
+            "映像なしで音声ストリームのみ再生（音楽おすすめ・ASMR/ポッドキャスト・視聴履歴同期・複数パート・ロスレスFLAC対応）",
+            "영상 없이 순수 오디오 스트림만 재생 (음악 추천, ASMR/팟캐스트, 시청 기록 동기화, 멀티파트 및 무손실 FLAC 지원)"
+        ]),
+        ("纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制", [
+            "純 Rust Pathfinder/spclient 曲庫與輕量 Widevine 音訊引擎，支援首頁推薦、最近播放、歌詞同步與完整播放控制",
+            "Pure-Rust Pathfinder/spclient catalog & lightweight Widevine audio engine with Home picks, recently played, synced lyrics & full playback controls",
+            "純Rust製 Pathfinder/spclient ライブラリと軽量 Widevine オーディオエンジン（ホーム推薦・再生履歴・同期歌詞・再生制御対応）",
+            "순수 Rust Pathfinder/spclient 라이브러리 및 경량 Widevine 오디오 엔진 (홈 추천, 최근 재생, 싱크 가사 및 전체 재생 제어 지원)"
+        ]),
+        ("暂无最近收听的歌单或专辑", [
+            "暫無最近收聽的歌單或專輯",
+            "No recently played playlists or albums",
+            "最近再生したプレイリストやアルバムはありません",
+            "최근 재생한 플레이리스트 또는 앨범이 없습니다"
+        ]),
+        ("暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）", [
+            "暫無聽歌排行資料（登入後自動同步，或開始播放歌曲累計紀錄）",
+            "No top tracks data yet (sign in to sync automatically or play tracks to build your history)",
+            "再生ランキングデータがありません（ログインで自動同期、または曲を再生すると記録されます）",
+            "재생 순위 데이터가 없습니다 (로그인 시 자동 동기화되거나 곡을 재생하면 기록이 누적됩니다)"
+        ]),
+        ("暂无听歌记录，开始播放任意曲目后将自动记录在此", [
+            "暫無聽歌紀錄，開始播放任意曲目後將自動記錄在此",
+            "No listening history yet — play any track and it will appear here automatically",
+            "再生履歴はまだありません。曲を再生すると自動的にここへ記録されます",
+            "재생 기록이 없습니다. 곡을 재생하면 여기에 자동으로 기록됩니다"
+        ]),
+        ("臻品母带 FLAC", [
+            "臻品母帶 FLAC",
+            "Master FLAC",
+            "マスター FLAC",
+            "마스터 FLAC"
+        ]),
+        ("本周听歌排行", [
+            "本週聽歌排行",
+            "Top Tracks This Week",
+            "今週の再生ランキング",
+            "이번 주 재생 순위"
+        ]),
+        ("所有时间排行", [
+            "所有時間排行",
+            "All-Time Top Tracks",
+            "累計再生ランキング",
+            "전체 기간 재생 순위"
+        ]),
+        ("每日推荐歌曲", [
+            "每日推薦歌曲",
+            "Daily Recommended Songs",
+            "毎日のおすすめ曲",
+            "오늘의 추천곡"
+        ]),
+        ("根据你的音乐口味每日更新", [
+            "根據你的音樂口味每日更新",
+            "Updated daily based on your taste",
+            "あなたの好みに合わせて毎日更新",
+            "음악 취향에 따라 매일 업데이트"
+        ]),
+        ("周榜", [
+            "週榜",
+            "Weekly",
+            "週間",
+            "주간"
+        ]),
+        ("雷达", [
+            "雷達",
+            "Radar",
+            "レーダー",
+            "레이더"
+        ]),
+        ("历史", [
+            "歷史",
+            "History",
+            "履歴",
+            "기록"
+        ]),
+        ("动态", [
+            "動態",
+            "Feed",
+            "フィード",
+            "피드"
+        ]),
+        ("Spotify 音频引擎运行中", [
+            "Spotify 音訊引擎執行中",
+            "Spotify audio engine running",
+            "Spotify オーディオエンジン稼働中",
+            "Spotify 오디오 엔진 실행 중"
+        ]),
+        ("Spotify 音频引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）", [
+            "Spotify 音訊引擎未啟動（點擊下方「開啟 Spotify 登入視窗」一鍵啟動）",
+            "Spotify audio engine stopped (click Open Spotify Login below to launch)",
+            "Spotify オーディオエンジン停止中（下の「Spotify ログインを開く」から起動）",
+            "Spotify 오디오 엔진 중지됨 (아래 'Spotify 로그인 창 열기'를 눌러 실행)"
+        ]),
+        ("Spotify 音频引擎未启动，请先点击「打开 Spotify 登录窗口」", [
+            "Spotify 音訊引擎未啟動，請先點擊「開啟 Spotify 登入視窗」",
+            "Spotify audio engine is not running — click Open Spotify Login first",
+            "Spotify オーディオエンジンが起動していません。先に「Spotify ログインを開く」をクリックしてください",
+            "Spotify 오디오 엔진이 실행 중이지 않습니다. 먼저 'Spotify 로그인 창 열기'를 눌러주세요"
+        ]),
+        ("正在关闭 Spotify 音频引擎...", [
+            "正在關閉 Spotify 音訊引擎...",
+            "Shutting down Spotify audio engine...",
+            "Spotify オーディオエンジンを終了しています...",
+            "Spotify 오디오 엔진을 종료하는 중..."
+        ]),
+        ("关闭音频引擎", [
+            "關閉音訊引擎",
+            "Stop Audio Engine",
+            "オーディオエンジン停止",
+            "오디오 엔진 종료"
+        ]),
+        ("提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。", [
+            "提示：尚未登入 Spotify 帳號，將先在 Spotify 曲庫逐首配對（登入後可自動寫入雲端歌單）。",
+            "Note: Not signed in to Spotify — tracks will be matched across the Spotify catalog first (sign in to save as a cloud playlist automatically).",
+            "ヒント：Spotify 未ログインのため先に曲目のみ照合します（ログインするとクラウドプレイリストへ自動作成できます）。",
+            "안내: Spotify에 로그인되어 있지 않아 먼저 카탈로그에서 곡을 매칭합니다 (로그인 시 클라우드 플레이리스트에 자동 저장됩니다)."
+        ]),
+        ("已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。", [
+            "已連接 Spotify 帳號：將自動逐首配對 Spotify 曲庫並新建雲端歌單。",
+            "Spotify account connected: tracks will be matched across Spotify and saved to a new cloud playlist.",
+            "Spotify アカウント接続済：Spotify ライブラリから曲を照合し、新しいクラウドプレイリストを作成します。",
+            "Spotify 계정 연결됨: Spotify 카탈로그에서 곡을 매칭하고 새 클라우드 플레이리스트를 생성합니다."
+        ]),
+    ];
+
+    let mut map = HashMap::with_capacity(entries.len() * 2);
+    for &(k, v) in entries {
+        map.insert(k, v);
+    }
+    map
+});
+
+fn pick(lang: ResolvedLang, choices: [&'static str; 4]) -> &'static str {
+    match lang.idx() {
+        Some(i) => choices[i],
+        None => choices[0],
+    }
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// Translates known AM Light UI strings and parameterized UI templates into the active language.
+/// Zero-cost (`Cow::Borrowed`) when language is Simplified Chinese or when text contains no CJK
+/// or is user/media metadata (song titles, artist names, album titles, lyrics) not in the UI table.
+pub fn translate_ui_text<'a>(input: &'a str) -> Cow<'a, str> {
+    let lang = active_resolved_language();
+    translate_ui_text_for(input, lang)
+}
+
+pub fn translate_ui_text_for<'a>(input: &'a str, lang: ResolvedLang) -> Cow<'a, str> {
+    if lang == ResolvedLang::ZhCn || input.is_empty() || !contains_cjk(input) {
+        return Cow::Borrowed(input);
+    }
+
+    if let Some(&vals) = EXACT_TABLE.get(input) {
+        return Cow::Borrowed(pick(lang, vals));
+    }
+
+    // Shelf headings with trailing ` ›`
+    if let Some(stem) = input.strip_suffix(" ›") {
+        if let Some(&vals) = EXACT_TABLE.get(stem) {
+            return Cow::Owned(format!("{} ›", pick(lang, vals)));
+        }
+    }
+
+    // O(1) first-char fast reject for media metadata (CJK song titles, artists, albums, lyrics)
+    // before scanning parameterized UI prefixes (~10x faster on En/Ja/Ko/ZhTw locales!).
+    let has_mid_dot = input.contains(" · ");
+    let may_match_prefix = matches!(
+        input.chars().next(),
+        Some(
+            '待' | '偏' | '一' | '房' | '主' | '邀' | '私' | '黑' | '实' | '播' | '前'
+                | '声' | 'F' | '自' | '垂' | '当' | '源' | '正' | 'A' | '个' | '“'
+                | '词' | '静' | '已' | '界' | '歌' | '背' | '艺' | 'D' | '检' | '发' | '版'
+                | '出' | '预' | '会' | '命' | '切' | 'P' | '查' | '专' | '单' | '现' | '合' | '参'
+                | '剩' | '定' | '本' | 'B' | '扫' | '获' | '验' | '推' | '同' | '被' | '虚' | '跟'
+                | '多' | 'S' | '设' | '未' | '后' | '网' | '连' | '等' | '锁' | '看' | '0'..='9'
+        )
+    );
+    if !may_match_prefix && !has_mid_dot {
+        return Cow::Borrowed(input);
+    }
+
+    // Parameterized AM Light UI format templates (strictly preserving track/artist/playlist names!)
+    if let Some(rest) = input.strip_prefix("查看全部 (") {
+        if let Some(cnt) = rest.strip_suffix(") ›") {
+            if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!("查看全部 ({cnt}) ›"),
+                    ResolvedLang::En => format!("See All ({cnt}) ›"),
+                    ResolvedLang::Ja => format!("すべて表示 ({cnt}) ›"),
+                    ResolvedLang::Ko => format!("모두 보기 ({cnt}) ›"),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(body) = input.strip_suffix(')') {
+        if let Some((cat, cnt)) = body.rsplit_once(" (") {
+            if !cnt.is_empty()
+                && cnt.chars().all(|c| c.is_ascii_digit())
+                && matches!(
+                    cat,
+                    "专辑" | "单曲与 EP" | "现场专辑" | "合辑" | "参与作品"
+                )
+            {
+                if let Some(&vals) = EXACT_TABLE.get(cat) {
+                    return Cow::Owned(format!("{} ({cnt})", pick(lang, vals)));
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("待播清单 (") {
+        let p = pick(lang, ["待播清單 (", "Up Next (", "再生キュー (", "재생 대기열 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("偏好设置 (") {
+        let p = pick(lang, ["偏好設定 (", "Preferences (", "環境設定 (", "환경설정 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("一起听 · ") {
+        let p = pick(lang, ["一起聽 · ", "Together · ", "一緒に聴く · ", "함께 듣기 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("房间号：") {
+        let p = pick(lang, ["房間號：", "Room ID: ", "ルームID：", "방 ID: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("房间共享队列 (") {
+        let p = pick(lang, ["房間共享佇列 (", "Shared Queue (", "共有キュー (", "공유 대기열 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("主动邀请互关好友 (") {
+        let p = pick(lang, ["主動邀請互關好友 (", "Invite Mutual Friends (", "相互フォローを招待 (", "맞팔 친구 초대 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("邀请互关好友加入当前房间 (") {
+        let p = pick(lang, ["邀請互關好友加入目前房間 (", "Invite Friends to Room (", "友達をルームに招待 (", "현재 방에 맞팔 초대 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("私信邀请 (") {
+        let p = pick(lang, ["私訊邀請 (", "Inbox Invites (", "DM 招待 (", "받은 초대 ("]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("黑胶 SVIP Lv.") {
+        let p = pick(lang, ["黑膠 SVIP Lv.", "SVIP Lv.", "SVIP Lv.", "SVIP Lv."]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("黑胶 VIP Lv.") {
+        let p = pick(lang, ["黑膠 VIP Lv.", "VIP Lv.", "VIP Lv.", "VIP Lv."]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("实时双向同步中 · ") {
+        let p = pick(lang, ["即時雙向同步中 · ", "Live Sync Active · ", "双方向同期中 · ", "실시간 동기화 중 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("播放音量  ") {
+        let p = pick(lang, ["播放音量  ", "Volume  ", "音量  ", "음량  "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("剩余 ") {
+        let p = pick(lang, ["剩餘 ", "Left ", "残り ", "남음 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("定时关闭已开启：") {
+        if let Some(mins) = rest.strip_suffix(" 分钟后暂停播放") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("定時關閉已開啟：{mins} 分鐘後暫停播放"),
+                ResolvedLang::En => format!("Sleep timer active: pausing in {mins} min"),
+                ResolvedLang::Ja => format!("スリープタイマー開始：{mins}分後に一時停止"),
+                ResolvedLang::Ko => format!("취침 타이머 시작: {mins}분 후 일시정지"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("本地/NAS · ") {
+        if let Some(n) = rest.strip_suffix(" 个源") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("本地/NAS · {n} 個來源"),
+                ResolvedLang::En => format!("Local/NAS · {n} sources"),
+                ResolvedLang::Ja => format!("ローカル/NAS · {n}件"),
+                ResolvedLang::Ko => format!("로컬/NAS · 소스 {n}개"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已配置 ") {
+        if let Some(n) = rest.strip_suffix(" 个音乐源") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已設定 {n} 個音樂來源"),
+                ResolvedLang::En => format!("{n} music sources configured"),
+                ResolvedLang::Ja => format!("{n}件の音源を設定済み"),
+                ResolvedLang::Ko => format!("음악 소스 {n}개 설정됨"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("正在播放所选的 ") {
+        if let Some(n) = rest.strip_suffix(" 首本地音频") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("正在播放所選的 {n} 首本地音訊"),
+                ResolvedLang::En => format!("Playing {n} selected local audio tracks"),
+                ResolvedLang::Ja => format!("選択したローカル音声 {n} 曲を再生中"),
+                ResolvedLang::Ko => format!("선택한 로컬 오디오 {n}곡 재생 중"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("B 站 · ") {
+        let p = pick(lang, ["B 站 · ", "Bilibili · ", "Bilibili · ", "Bilibili · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("B 站音频音质已设为：") {
+        let q = translate_ui_text_for(rest, lang);
+        let p = pick(lang, ["B 站音訊音質已設為：", "Bilibili audio quality: ", "Bilibili 音質設定：", "Bilibili 오디오 음질: "]);
+        return Cow::Owned(format!("{p}{q}"));
+    }
+    if let Some(rest) = input.strip_prefix("B 站音频 CDN 偏好已设为：") {
+        let pref = translate_ui_text_for(rest, lang);
+        let p = pick(lang, ["B 站音訊 CDN 偏好已設為：", "Bilibili CDN preference: ", "Bilibili CDN 設定：", "Bilibili CDN 설정: "]);
+        return Cow::Owned(format!("{p}{pref}"));
+    }
+    if let Some(rest) = input.strip_prefix("Spotify 音质偏好已设为：") {
+        let q = translate_ui_text_for(rest, lang);
+        let p = pick(lang, ["Spotify 音質偏好已設為：", "Spotify audio quality: ", "Spotify 音質設定：", "Spotify 오디오 음질: "]);
+        return Cow::Owned(format!("{p}{q}"));
+    }
+    if let Some(rest) = input.strip_prefix("已保存 B 站账号：") {
+        let p = pick(lang, ["已儲存 B 站帳號：", "Saved Bilibili account: ", "保存済み Bilibili アカウント：", "저장된 Bilibili 계정: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("扫描本地/NAS 音乐库失败: ") {
+        let p = pick(lang, ["掃描本地/NAS 音樂庫失敗: ", "Local/NAS scan failed: ", "ローカル/NASスキャン失敗: ", "로컬/NAS 스캔 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("获取 B 站音频主页失败: ") {
+        let p = pick(lang, ["取得 B 站音訊首頁失敗: ", "Failed to load Bilibili Home: ", "Bilibili ホーム取得失敗: ", "Bilibili 홈 불러오기 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("获取 B 站声音电台失败: ") {
+        let p = pick(lang, ["取得 B 站聲音電台失敗: ", "Failed to load Bilibili Radio: ", "Bilibili ラジオ取得失敗: ", "Bilibili 라디오 불러오기 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("获取本地随机漫游失败: ") {
+        let p = pick(lang, ["取得本地隨機漫遊失敗: ", "Failed to load local shuffle radio: ", "ローカルシャッフル取得失敗: ", "로컬 셔플 라디오 불러오기 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("验证 B 站账号失败: ") {
+        let p = pick(lang, ["驗證 B 站帳號失敗: ", "Bilibili account verification failed: ", "Bilibili アカウント確認失敗: ", "Bilibili 계정 확인 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("前往艺人 · ") {
+        let p = pick(lang, ["前往藝人 · ", "Go to Artist · ", "アーティストへ · ", "아티스트로 이동 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("前往艺人 (") {
+        if let Some(count) = rest.strip_suffix(" 位) ›") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("前往藝人 ({count} 位) ›"),
+                ResolvedLang::En => format!("Go to Artist ({count}) ›"),
+                ResolvedLang::Ja => format!("アーティストへ ({count} 組) ›"),
+                ResolvedLang::Ko => format!("아티스트로 이동 ({count}명) ›"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+        if let Some(count) = rest.strip_suffix(" 位) ▾") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("前往藝人 ({count} 位) ▾"),
+                ResolvedLang::En => format!("Go to Artist ({count}) ▾"),
+                ResolvedLang::Ja => format!("アーティストへ ({count} 組) ▾"),
+                ResolvedLang::Ko => format!("아티스트로 이동 ({count}명) ▾"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("未在当前平台找到艺人「") {
+        if let Some(name) = rest.strip_suffix("」") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("未在目前平台找到藝人「{name}」"),
+                ResolvedLang::En => format!("Artist \"{name}\" not found on current platform"),
+                ResolvedLang::Ja => format!("現在のプラットフォームでアーティスト「{name}」が見つかりません"),
+                ResolvedLang::Ko => format!("현재 플랫폼에서 아티스트 \"{name}\"을(를) 찾을 수 없습니다"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("前往专辑 · ") {
+        let p = pick(lang, ["前往專輯 · ", "Go to Album · ", "アルバムへ · ", "앨범으로 이동 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("声场宽度  ") {
+        let p = pick(lang, ["聲場寬度  ", "Stage Width  ", "音場幅  ", "음장 폭  "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("房间混响  ") {
+        let p = pick(lang, ["房間混響  ", "Room Ambience  ", "リバーブ  ", "공간 잔향  "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("FFT 频谱 · ") {
+        let p = pick(lang, ["FFT 頻譜 · ", "FFT Spectrum · ", "FFT スペクトラム · ", "FFT 스펙트럼 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("声谱瀑布 · ") {
+        let p = pick(lang, ["聲譜瀑布 · ", "Spectrogram · ", "スペクトログラム · ", "스펙트로그램 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("实测 · 置信度 ") {
+        let p = pick(lang, ["實測 · 信心度 ", "Measured · Confidence ", "実測 · 信頼度 ", "실측 · 신뢰도 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("实测 · ") {
+        let p = pick(lang, ["實測 · ", "Measured · ", "実測 · ", "실측 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("自适应 ") {
+        let p = pick(lang, ["自適應 ", "Adaptive ", "自動 ", "자동 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("垂直同步 ") {
+        let p = pick(lang, ["垂直同步 ", "VSync ", "VSync ", "수직동기화 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("自定义 ") {
+        let p = pick(lang, ["自訂 ", "Custom ", "カスタム ", "사용자 지정 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("当前屏幕 ") {
+        if let Some((hz, tgt)) = rest.split_once(" · 目标刷新率：") {
+            let tgt_tr = translate_ui_text_for(tgt, lang);
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("目前螢幕 {hz} · 目標更新率：{tgt_tr}"),
+                ResolvedLang::En => format!("Display {hz} · Target: {tgt_tr}"),
+                ResolvedLang::Ja => format!("現在の画面 {hz} · 目標: {tgt_tr}"),
+                ResolvedLang::Ko => format!("현재 디스플레이 {hz} · 목표: {tgt_tr}"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("当前 ") {
+        if let Some((px, _)) = rest.split_once(" · 可选直角或拖动滑杆") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("目前 {px} · 可選直角或拖動滑桿精細調節圓角大小"),
+                ResolvedLang::En => format!("Current {px} · Pick a preset or drag slider to fine-tune corners"),
+                ResolvedLang::Ja => format!("現在 {px} · プリセット選択またはスライダーで角丸を調整"),
+                ResolvedLang::Ko => format!("현재 {px} · 프리셋 선택 또는 슬라이더로 모서리 조절"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("源歌单：「") {
+        if let Some((title, tail)) = rest.split_once("」 · 共 ") {
+            let num = tail.trim_end_matches(" 首歌曲");
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("來源歌單：「{title}」 · 共 {num} 首歌曲"),
+                ResolvedLang::En => format!("Source: \"{title}\" · {num} tracks"),
+                ResolvedLang::Ja => format!("元プレイリスト：「{title}」・全 {num} 曲"),
+                ResolvedLang::Ko => format!("원본: \"{title}\" · 총 {num}곡"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("正在匹配歌曲... 已命中 ") {
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("正在配對歌曲... 已命中 {rest}"),
+            ResolvedLang::En => format!("Matching tracks... Matched {rest}"),
+            ResolvedLang::Ja => format!("楽曲を照合中... 一致 {rest}"),
+            ResolvedLang::Ko => format!("곡 매칭 중... 일치 {rest}"),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("发现新版本 ") {
+        let p = pick(lang, ["發現新版本 ", "Update Available: ", "新バージョン ", "새 버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("当前版本 ") {
+        let p = pick(lang, ["目前版本 ", "Current ", "現在 ", "현재 버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("正在下载更新 ") {
+        let p = pick(lang, ["正在下載更新 ", "Downloading update ", "アップデートをダウンロード中 ", "업데이트 다운로드 중 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已更新至 ") {
+        let p = pick(lang, ["已更新至 ", "Updated to ", "更新完了: ", "업데이트 완료: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("版本 ") {
+        let p = pick(lang, ["版本 ", "Version ", "バージョン ", "버전 "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("Auralis · ") {
+        let sub = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("Auralis · {sub}"));
+    }
+    if let Some(rest) = input.strip_prefix("个人资料库授权：已持久保存 (") {
+        let inner = rest.trim_end_matches(')').trim_end_matches(" 字符");
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("個人資料庫授權：已持久儲存 ({inner} 字元)"),
+            ResolvedLang::En => format!("Library Token: Saved ({inner} chars)"),
+            ResolvedLang::Ja => format!("ライブラリToken：保存済み ({inner} 文字)"),
+            ResolvedLang::Ko => format!("보관함 토큰: 저장됨 ({inner}자)"),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("“") {
+        if let Some(q) = rest.strip_suffix("” 的搜索结果") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("「{q}」的搜尋結果"),
+                ResolvedLang::En => format!("Search results for \"{q}\""),
+                ResolvedLang::Ja => format!("「{q}」の検索結果"),
+                ResolvedLang::Ko => format!("\"{q}\" 검색 결과"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("词曲作者：") {
+        let p = pick(lang, ["詞曲作者：", "Songwriters: ", "作詞・作曲：", "작사·작곡: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("正在准备播放… · ") {
+        let p = pick(lang, ["正在準備播放… · ", "Preparing playback... · ", "再生準備中… · ", "재생 준비 중… · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("静默待机 · ") {
+        let p = pick(lang, ["靜默待機 · ", "Idle Standby · ", "アイドル待機 · ", "절전 대기 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("当前接管：") {
+        let p = pick(lang, ["目前接管：", "Connected: ", "連携中：", "연동 중: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已保存登录：") {
+        let p = pick(lang, ["已儲存登入：", "Signed in: ", "ログイン済み：", "로그인됨: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已保存连接：") {
+        let p = pick(lang, ["已儲存連線：", "Connected: ", "接続済み：", "연결됨: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已切换播放后端：") {
+        let p = pick(lang, ["已切換播放後端：", "Switched playback backend: ", "再生バックエンドを切替：", "재생 백엔드 전환: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("界面语言已切换为：") {
+        let p = pick(lang, ["介面語言已切換為：", "Language switched to: ", "表示言語を切り替えました：", "언어가 변경되었습니다: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("歌词来源已切换为：") {
+        let p = pick(lang, ["歌詞來源已切換為：", "Lyrics source set to: ", "歌詞ソースを切替：", "가사 소스 변경: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("歌词来源：") {
+        let p = pick(lang, ["歌詞來源：", "Lyrics Source: ", "歌詞ソース：", "가사 소스: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("背景风格：") {
+        let p = pick(lang, ["背景風格：", "Backdrop: ", "背景スタイル：", "배경 스타일: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("已缓存 ") {
+        if let Some((cnt, _)) = rest.split_once(" 个详情页") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已快取 {cnt} 個詳情頁 · 按 F5 可隨時強制重新整理目前頁面"),
+                ResolvedLang::En => format!("{cnt} detail pages cached · Press F5 anytime to force refresh"),
+                ResolvedLang::Ja => format!("{cnt} 件の詳細をキャッシュ済 · F5 キーでいつでも強制更新"),
+                ResolvedLang::Ko => format!("상세 페이지 {cnt}개 캐시됨 · F5 키로 언제든 강제 새로고침"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+        if let Some((cnt, _)) = rest.split_once(" 项") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已快取 {cnt} 項"),
+                ResolvedLang::En => format!("{cnt} cached"),
+                ResolvedLang::Ja => format!("{cnt} 件キャッシュ済"),
+                ResolvedLang::Ko => format!("{cnt}개 캐시됨"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("艺人 · ") {
+        let p = pick(lang, ["藝人 · ", "Artist · ", "アーティスト · ", "아티스트 · "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("正在打开艺人页：") {
+        let p = pick(lang, ["正在開啟藝人頁：", "Opening artist: ", "アーティストページを開く：", "아티스트 페이지 열기: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("正在打开专辑：") {
+        let p = pick(lang, ["正在開啟專輯：", "Opening album: ", "アルバムを開く：", "앨범 열기: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("已将「") {
+        if let Some((tname, _)) = rest.split_once("」加入下一首播放") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已將「{tname}」加入下一首播放"),
+                ResolvedLang::En => format!("Queued \"{tname}\" to Play Next"),
+                ResolvedLang::Ja => format!("「{tname}」を次に再生へ追加しました"),
+                ResolvedLang::Ko => format!("\"{tname}\"을(를) 다음 재생에 추가했습니다"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("DRM 授权状态正常") {
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("DRM 授權狀態正常{rest}"),
+            ResolvedLang::En => "DRM authorization healthy (ADI identity files writable)".to_string(),
+            ResolvedLang::Ja => "DRM認証ステータス正常（ADIファイル書込可能）".to_string(),
+            ResolvedLang::Ko => "DRM 인증 상태 정상 (ADI 파일 쓰기 가능)".to_string(),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("DRM 目录状态正常") {
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("DRM 目錄狀態正常{rest}"),
+            ResolvedLang::En => "DRM folder healthy (identity files initialize on first official playback)".to_string(),
+            ResolvedLang::Ja => "DRMフォルダ正常（初回再生時に自動初期化）".to_string(),
+            ResolvedLang::Ko => "DRM 폴더 상태 정상 (첫 재생 시 자동 초기화)".to_string(),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("检测到 DRM 身份文件不可写") {
+        return Cow::Owned(match lang {
+            ResolvedLang::ZhTw => format!("偵測到 DRM 身分檔案不可寫{rest}"),
+            ResolvedLang::En => "Read-only DRM identity files detected — click 1-Click Repair to fix".to_string(),
+            ResolvedLang::Ja => "書込不可のDRMファイルを検出 — ワンクリック修復を実行してください".to_string(),
+            ResolvedLang::Ko => "쓰기 불가 DRM 파일 감지됨 — 원클릭 복구를 실행하세요".to_string(),
+            ResolvedLang::ZhCn => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("出现错误 (") {
+        if let Some(cnt) = rest.strip_suffix(") · 点击查看") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("出現錯誤 ({cnt}) · 點擊查看"),
+                ResolvedLang::En => format!("Errors ({cnt}) · Click to view"),
+                ResolvedLang::Ja => format!("エラー ({cnt}) · クリックして確認"),
+                ResolvedLang::Ko => format!("오류 ({cnt}) · 클릭하여 확인"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("播放指令返回错误 (") {
+        if let Some((code, tail)) = rest.split_once(")，已记录诊断日志") {
+            let log_only = tail.contains("后续仅记录日志");
+            return Cow::Owned(match (lang, log_only) {
+                (ResolvedLang::ZhTw, false) => {
+                    format!("播放指令返回錯誤 ({code})，已記錄診斷日誌（點擊左下角頭像查看詳情）")
+                }
+                (ResolvedLang::ZhTw, true) => {
+                    format!("播放指令返回錯誤 ({code})，已記錄診斷日誌（後續僅記錄日誌，點擊左下角頭像查看詳情）")
+                }
+                (ResolvedLang::En, false) => {
+                    format!("Playback command returned error ({code}) — diagnostics logged (click bottom-left avatar)")
+                }
+                (ResolvedLang::En, true) => {
+                    format!("Playback command returned error ({code}) — future alerts log-only (click bottom-left avatar)")
+                }
+                (ResolvedLang::Ja, false) => {
+                    format!("再生コマンドがエラー ({code}) を返しました（ログ記録済・左下アイコンで確認）")
+                }
+                (ResolvedLang::Ja, true) => {
+                    format!("再生コマンドエラー ({code})（以降はログ記録のみ・左下アイコンで確認）")
+                }
+                (ResolvedLang::Ko, false) => {
+                    format!("재생 명령 오류 ({code}) 반환 — 로그 기록됨 (좌측 하단 아바타 확인)")
+                }
+                (ResolvedLang::Ko, true) => {
+                    format!("재생 명령 오류 ({code}) (이후 로그만 기록 · 좌측 하단 아바타 확인)")
+                }
+                (ResolvedLang::ZhCn, _) => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("播放异常详情 (") {
+        if let Some((cnt, tail)) = rest.split_once(" 条 · ") {
+            let ts = tail.trim_end_matches(')');
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("播放異常詳情 ({cnt} 條 · {ts})"),
+                ResolvedLang::En => format!("Playback Mismatch Details ({cnt} · {ts})"),
+                ResolvedLang::Ja => format!("再生異常の詳細 ({cnt} 件 · {ts})"),
+                ResolvedLang::Ko => format!("재생 오류 상세 ({cnt}건 · {ts})"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("发送指令：") {
+        let (cmd_part, err_part) = match rest.split_once(" · 返回错误码：") {
+            Some((c, e)) => (c, Some(e)),
+            None => (rest, None),
+        };
+        return Cow::Owned(match (lang, err_part) {
+            (ResolvedLang::ZhTw, Some(e)) => format!("發送指令：{cmd_part} · 返回錯誤碼：{e}"),
+            (ResolvedLang::ZhTw, None) => format!("發送指令：{cmd_part}"),
+            (ResolvedLang::En, Some(e)) => format!("Sent Command: {cmd_part} · Error Code: {e}"),
+            (ResolvedLang::En, None) => format!("Sent Command: {cmd_part}"),
+            (ResolvedLang::Ja, Some(e)) => format!("送信コマンド：{cmd_part} · エラーコード：{e}"),
+            (ResolvedLang::Ja, None) => format!("送信コマンド：{cmd_part}"),
+            (ResolvedLang::Ko, Some(e)) => format!("전송 명령: {cmd_part} · 오류 코드: {e}"),
+            (ResolvedLang::Ko, None) => format!("전송 명령: {cmd_part}"),
+            (ResolvedLang::ZhCn, _) => input.to_string(),
+        });
+    }
+    if let Some(rest) = input.strip_prefix("预期曲目：") {
+        let p = pick(lang, ["預期曲目：", "Expected Track: ", "期待した曲：", "예상 트랙: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("实际播放：") {
+        let p = pick(lang, ["實際播放：", "Actual Playing: ", "実際の再生：", "실제 재생: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("会话内已记录最近 ") {
+        if let Some((cnt, _)) = rest.split_once(" 条异常，完整诊断上下文均已写入 amlight.log") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("工作階段內已記錄最近 {cnt} 條異常，完整診斷內容均已寫入 amlight.log"),
+                ResolvedLang::En => format!("{cnt} recent mismatch events recorded this session — full diagnostics written to amlight.log"),
+                ResolvedLang::Ja => format!("このセッションで直近 {cnt} 件の異常を記録済み（詳細は amlight.log に出力）"),
+                ResolvedLang::Ko => format!("이 세션에서 최근 {cnt}건의 오류가 기록되었습니다 (상세 로그: amlight.log)"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("命令表检测完成：") {
+        let p = pick(lang, ["命令表檢測完成：", "Command table inspected: ", "コマンド表検証完了：", "명령어 테이블 검사 완료: "]);
+        let tail = translate_ui_text_for(rest, lang);
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("命令表检测失败：") {
+        let p = pick(lang, ["命令表檢測失敗：", "Command table inspection failed: ", "コマンド表検証失敗：", "명령어 테이블 검사 실패: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("命令表检测任务异常：") {
+        let p = pick(lang, ["命令表檢測工作異常：", "Command table check error: ", "コマンド表検証タスク異常：", "명령어 테이블 검사 오류: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("推送至 Apple Music (") {
+        let p = pick(
+            lang,
+            [
+                "推送至 Apple Music (",
+                "Send to Apple Music (",
+                "Apple Music へ送信 (",
+                "Apple Music으로 전송 (",
+            ],
+        );
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("同步资料库 (") {
+        let p = pick(
+            lang,
+            [
+                "同步資料庫 (",
+                "Sync Library (",
+                "ライブラリを同期 (",
+                "보관함 동기화 (",
+            ],
+        );
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("同步歌单 (") {
+        let p = pick(
+            lang,
+            [
+                "同步歌單 (",
+                "Sync Playlist (",
+                "プレイリストを同期 (",
+                "플레이리스트 동기화 (",
+            ],
+        );
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("待同步至 Apple Music 资料库（") {
+        let p = pick(
+            lang,
+            [
+                "待同步至 Apple Music 資料庫（",
+                "Pending Sync to Apple Music Library (",
+                "Apple Music ライブラリ同期待ち（",
+                "Apple Music 보관함 동기화 대기 (",
+            ],
+        );
+        let tail = if matches!(lang, ResolvedLang::En | ResolvedLang::Ko) {
+            rest.replace(" 首）", " tracks)").replace('）', ")")
+        } else {
+            rest.to_string()
+        };
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("被 Apple Music 拒收：") {
+        let p = pick(
+            lang,
+            [
+                "被 Apple Music 拒收：",
+                "Rejected by Apple Music: ",
+                "Apple Music に拒否されました：",
+                "Apple Music에서 거부됨: ",
+            ],
+        );
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("虚拟歌单 · ") {
+        let p = pick(
+            lang,
+            [
+                "虛擬歌單 · ",
+                "Virtual Playlist · ",
+                "仮想プレイリスト · ",
+                "가상 플레이리스트 · ",
+            ],
+        );
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("待播清单（混合队列 · ") {
+        let p = pick(
+            lang,
+            [
+                "待播清單（混合佇列 · ",
+                "Up Next (Hybrid Queue · ",
+                "再生キュー（ハイブリッド · ",
+                "재생 대기열 (하이브리드 · ",
+            ],
+        );
+        let tail = if matches!(lang, ResolvedLang::En | ResolvedLang::Ko) {
+            rest.replace('）', ")")
+        } else {
+            rest.to_string()
+        };
+        return Cow::Owned(format!("{p}{tail}"));
+    }
+    if let Some(rest) = input.strip_prefix("跟随系统默认 (") {
+        if let Some(dev) = rest.strip_suffix(')') {
+            let p = pick(
+                lang,
+                [
+                    "跟隨系統預設 (",
+                    "Follow System Default (",
+                    "システム既定に従う (",
+                    "시스템 기본값 따르기 (",
+                ],
+            );
+            return Cow::Owned(format!("{p}{dev})"));
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已开启网易云心动模式 (") {
+        if let Some(cnt) = rest.strip_suffix(" 首)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已開啟網易雲心動模式 ({cnt} 首)"),
+                ResolvedLang::En => format!("NetEase Heartbeat Mode started ({cnt} tracks)"),
+                ResolvedLang::Ja => format!("NetEase ハートビートモードを開始しました（{cnt} 曲）"),
+                ResolvedLang::Ko => format!("NetEase 하트비트 모드 시작됨 ({cnt}곡)"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已开启网易云私人 FM (") {
+        if let Some(cnt) = rest.strip_suffix(" 首)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("已開啟網易雲私人 FM ({cnt} 首)"),
+                ResolvedLang::En => format!("NetEase Personal FM started ({cnt} tracks)"),
+                ResolvedLang::Ja => format!("NetEase パーソナルFMを開始しました（{cnt} 曲）"),
+                ResolvedLang::Ko => format!("NetEase 개인 FM 시작됨 ({cnt}곡)"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("后台无窗零渲染引擎已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("背景無窗零渲染引擎已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Silent Background Audio Engine ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("バックグラウンド音声エンジン準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("백그라운드 오디오 엔진 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("后台隐藏窗口引擎已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("背景隱藏視窗引擎已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Hidden Background Engine ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("非表示ウィンドウエンジン準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("숨김 백그라운드 엔진 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("网页窗口已就绪 · 已登录 Apple ID (") {
+        if let Some(sf) = rest.strip_suffix(" 区 · 完整曲库)") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("網頁視窗已就緒 · 已登入 Apple ID ({sf} 區 · 完整曲庫)")
+                }
+                ResolvedLang::En => {
+                    format!("Web window ready · Apple ID signed in ({sf} · Full Catalog)")
+                }
+                ResolvedLang::Ja => {
+                    format!("Web ウィンドウ準備完了 · Apple ID ログイン済 ({sf} · フルカタログ)")
+                }
+                ResolvedLang::Ko => {
+                    format!("웹 창 준비됨 · Apple ID 로그인됨 ({sf} · 전체 카탈로그)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = input.strip_prefix("连接异常：") {
+        let p = pick(lang, ["連線異常：", "Connection error: ", "接続エラー：", "연결 오류: "]);
+        return Cow::Owned(format!("{p}{rest}"));
+    }
+    if let Some(rest) = input.strip_prefix("检测到锁重入死锁保护 [") {
+        if let Some((lock, tail)) = rest.split_once("]（持有点: ") {
+            if let Some((held_at, tail2)) = tail.split_once(" -> 重入点: ") {
+                if let Some(attempted_at) = tail2.strip_suffix("），已自动拦截避免卡死") {
+                    return Cow::Owned(match lang {
+                        ResolvedLang::ZhTw => format!(
+                            "偵測到鎖重入死鎖保護 [{lock}]（持有點: {held_at} -> 重入點: {attempted_at}），已自動攔截避免卡死"
+                        ),
+                        ResolvedLang::En => format!(
+                            "Reentrant lock guard triggered [{lock}] (held at: {held_at} -> re-entered at: {attempted_at}); blocked automatically to prevent freeze"
+                        ),
+                        ResolvedLang::Ja => format!(
+                            "ロック再入デッドロック保護を検出 [{lock}]（保持箇所: {held_at} -> 再入箇所: {attempted_at}）。フリーズ防止のため自動遮断しました"
+                        ),
+                        ResolvedLang::Ko => format!(
+                            "재진입 잠금 데드락 보호 감지 [{lock}] (보유 위치: {held_at} -> 재진입 위치: {attempted_at}). 응답 없음 방지를 위해 자동 차단했습니다"
+                        ),
+                        ResolvedLang::ZhCn => input.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("等待锁超时 [") {
+        if let Some((lock, tail)) = rest.split_once("]（持锁线程 ") {
+            if let Some((holder_tid, tail2)) = tail.split_once(" @ ") {
+                if let Some((held_at, tail3)) = tail2.split_once("，已持有 ") {
+                    if let Some((held_ms, tail4)) = tail3.split_once("ms，等待 ") {
+                        if let Some((waited_ms, tail5)) = tail4.split_once("ms，请求点: ") {
+                            if let Some(attempted_at) = tail5.strip_suffix("），已自动报错兜底") {
+                                return Cow::Owned(match lang {
+                                    ResolvedLang::ZhTw => format!(
+                                        "等待鎖逾時 [{lock}]（持鎖執行緒 {holder_tid} @ {held_at}，已持有 {held_ms}ms，等待 {waited_ms}ms，請求點: {attempted_at}），已自動報錯兜底"
+                                    ),
+                                    ResolvedLang::En => format!(
+                                        "Lock wait timed out [{lock}] (holder thread {holder_tid} @ {held_at}, held {held_ms}ms, waited {waited_ms}ms, site: {attempted_at}); recovered safely"
+                                    ),
+                                    ResolvedLang::Ja => format!(
+                                        "ロック待機がタイムアウトしました [{lock}]（保持スレッド {holder_tid} @ {held_at}、保持 {held_ms}ms、待機 {waited_ms}ms、要求箇所: {attempted_at}）。安全に復帰しました"
+                                    ),
+                                    ResolvedLang::Ko => format!(
+                                        "잠금 대기 시간 초과 [{lock}] (보유 스레드 {holder_tid} @ {held_at}, 보유 {held_ms}ms, 대기 {waited_ms}ms, 요청 위치: {attempted_at}). 안전하게 복구했습니다"
+                                    ),
+                                    ResolvedLang::ZhCn => input.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("锁状态已损坏并自动恢复 [") {
+        if let Some((lock, tail)) = rest.split_once("]（请求点: ") {
+            if let Some(site) = tail.strip_suffix("），已执行兜底清理") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!(
+                        "鎖狀態已損毀並自動恢復 [{lock}]（請求點: {site}），已執行兜底清理"
+                    ),
+                    ResolvedLang::En => format!(
+                        "Poisoned lock recovered [{lock}] (site: {site}); fallback cleanup completed"
+                    ),
+                    ResolvedLang::Ja => format!(
+                        "破損したロック状態を自動回復しました [{lock}]（要求箇所: {site}）。フォールバック整理を完了しました"
+                    ),
+                    ResolvedLang::Ko => format!(
+                        "손상된 잠금 상태를 자동 복구했습니다 [{lock}] (요청 위치: {site}). 안전 정리를 완료했습니다"
+                    ),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("锁状态已损坏 [") {
+        if let Some((lock, tail)) = rest.split_once("]（请求点: ") {
+            if let Some(site) = tail.strip_suffix("），已自动拦截避免卡死") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => format!(
+                        "鎖狀態已損毀 [{lock}]（請求點: {site}），已自動攔截避免卡死"
+                    ),
+                    ResolvedLang::En => format!(
+                        "Lock state poisoned [{lock}] (site: {site}); blocked automatically to prevent freeze"
+                    ),
+                    ResolvedLang::Ja => format!(
+                        "ロック状態が破損しています [{lock}]（要求箇所: {site}）。フリーズ防止のため自動遮断しました"
+                    ),
+                    ResolvedLang::Ko => format!(
+                        "잠금 상태가 손상되었습니다 [{lock}] (요청 위치: {site}). 응답 없음 방지를 위해 자동 차단했습니다"
+                    ),
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已复制至 Spotify 歌单「") {
+        if let Some((pl_title, tail)) = rest.split_once("」：成功导入 ") {
+            if let Some(counts) = tail.strip_suffix(" 首") {
+                return Cow::Owned(match lang {
+                    ResolvedLang::ZhTw => {
+                        format!("已複製至 Spotify 歌單「{pl_title}」：成功匯入 {counts} 首")
+                    }
+                    ResolvedLang::En => {
+                        format!("Copied to Spotify playlist \"{pl_title}\": imported {counts} tracks")
+                    }
+                    ResolvedLang::Ja => {
+                        format!("Spotify プレイリスト「{pl_title}」にコピー完了：{counts} 曲を追加しました")
+                    }
+                    ResolvedLang::Ko => {
+                        format!("Spotify 플레이리스트 \"{pl_title}\"에 복사 완료: {counts}곡 가져옴")
+                    }
+                    ResolvedLang::ZhCn => input.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(rest) = input.strip_prefix("已在 Spotify 匹配成功 ") {
+        if let Some(counts) = rest.strip_suffix(" 首（登录后可自动写入云端歌单）") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => {
+                    format!("已在 Spotify 配對成功 {counts} 首（登入後可自動寫入雲端歌單）")
+                }
+                ResolvedLang::En => {
+                    format!("Matched {counts} tracks on Spotify (sign in to save directly to a cloud playlist)")
+                }
+                ResolvedLang::Ja => {
+                    format!("Spotify で {counts} 曲を照合しました（ログインするとクラウドプレイリストへ自動保存できます）")
+                }
+                ResolvedLang::Ko => {
+                    format!("Spotify에서 {counts}곡 매칭 완료 (로그인 시 클라우드 플레이리스트에 자동 저장)")
+                }
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if let Some(err) = input.strip_prefix("已建歌单但写入曲目失败：") {
+        let p = pick(
+            lang,
+            [
+                "已建歌單但寫入曲目失敗：",
+                "Playlist created, but adding tracks failed: ",
+                "プレイリストは作成されましたが曲の追加に失敗しました：",
+                "플레이리스트는 생성되었으나 곡 추가에 실패했습니다: ",
+            ],
+        );
+        return Cow::Owned(format!("{p}{err}"));
+    }
+    if let Some(rest) = input.strip_prefix("多源上传资料库 (实验性) · 待同步 ") {
+        if let Some(cnt) = rest.strip_suffix(" 首") {
+            return Cow::Owned(match lang {
+                ResolvedLang::ZhTw => format!("多源上傳資料庫 (實驗性) · 待同步 {cnt} 首"),
+                ResolvedLang::En => format!("Multi-Source Library Upload (Beta) · {cnt} Pending"),
+                ResolvedLang::Ja => format!("マルチソースライブラリ追加 (実験的) · 同期待ち {cnt} 曲"),
+                ResolvedLang::Ko => format!("멀티소스 보관함 업로드 (실험적) · 대기 {cnt}곡"),
+                ResolvedLang::ZhCn => input.to_string(),
+            });
+        }
+    }
+    if !input.contains(" · ") {
+        if let Some(rest) = input.strip_prefix("已登录：") {
+            let p = pick(lang, ["已登入：", "Signed in: ", "ログイン中：", "로그인됨: "]);
+            return Cow::Owned(format!("{p}{rest}"));
+        }
+        if let Some(rest) = input.strip_prefix("设备：") {
+            let p = pick(lang, ["裝置：", "Device: ", "デバイス：", "기기: "]);
+            return Cow::Owned(format!("{p}{rest}"));
+        }
+    }
+    if let Some(translated_pe) = translate_pe_static_segment(input, lang) {
+        return Cow::Owned(translated_pe);
+    }
+    if let Some(translated_hist) = translate_history_badge_segment(input, lang) {
+        return Cow::Owned(translated_hist);
+    }
+    if input.contains(" · ") {
+        // Translate known UI-only composite quality/channel/diagnostic badges
+        // (e.g. "Hi-Res 无损 · 杜比全景声", "1.1792.39942.0 · 1.1792+ 标准分支 · PE 静态解析 (56 项)")
+        let parts: Vec<&str> = input.split(" · ").collect();
+        let mut any_hit = false;
+        let mapped: Vec<Cow<'_, str>> = parts
+            .iter()
+            .map(|p| {
+                if let Some(&vals) = EXACT_TABLE.get(*p) {
+                    any_hit = true;
+                    Cow::Borrowed(pick(lang, vals))
+                } else if let Some(pe) = translate_pe_static_segment(p, lang) {
+                    any_hit = true;
+                    Cow::Owned(pe)
+                } else if let Some(hist) = translate_history_badge_segment(p, lang) {
+                    any_hit = true;
+                    Cow::Owned(hist)
+                } else if let Some(rest) = p.strip_prefix("已登录：") {
+                    any_hit = true;
+                    let pre = pick(lang, ["已登入：", "Signed in: ", "ログイン中：", "로그인됨: "]);
+                    Cow::Owned(format!("{pre}{rest}"))
+                } else if let Some(rest) = p.strip_prefix("设备：") {
+                    any_hit = true;
+                    let pre = pick(lang, ["裝置：", "Device: ", "デバイス：", "기기: "]);
+                    Cow::Owned(format!("{pre}{rest}"))
+                } else {
+                    Cow::Borrowed(*p)
+                }
+            })
+            .collect();
+        if any_hit {
+            return Cow::Owned(mapped.join(" · "));
+        }
+    }
+
+    Cow::Borrowed(input)
+}
+
+fn translate_history_badge_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
+    if let Some(pnum) = seg.strip_prefix("播放 P") {
+        if !pnum.is_empty() && pnum.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("播放 P{pnum}"),
+                ResolvedLang::En => format!("Play P{pnum}"),
+                ResolvedLang::Ja => format!("P{pnum} を再生"),
+                ResolvedLang::Ko => format!("P{pnum} 재생"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = seg.strip_prefix("播放 ") {
+        if let Some(cnt) = rest.strip_suffix(" 次") {
+            if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
+                return Some(match lang {
+                    ResolvedLang::ZhTw => format!("播放 {cnt} 次"),
+                    ResolvedLang::En => format!("{cnt} plays"),
+                    ResolvedLang::Ja => format!("{cnt} 回再生"),
+                    ResolvedLang::Ko => format!("{cnt}회 재생"),
+                    ResolvedLang::ZhCn => seg.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(cnt) = seg.strip_suffix(" 次") {
+        if !cnt.is_empty() && cnt.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{cnt} 次"),
+                ResolvedLang::En => format!("{cnt} plays"),
+                ResolvedLang::Ja => format!("{cnt} 回"),
+                ResolvedLang::Ko => format!("{cnt}회"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(ts) = seg.strip_prefix("看到 ") {
+        if !ts.is_empty() && ts.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("看到 {ts}"),
+                ResolvedLang::En => format!("At {ts}"),
+                ResolvedLang::Ja => format!("{ts} まで再生"),
+                ResolvedLang::Ko => format!("{ts}까지 재생"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 分钟前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 分鐘前"),
+                ResolvedLang::En => format!("{n}m ago"),
+                ResolvedLang::Ja => format!("{n} 分前"),
+                ResolvedLang::Ko => format!("{n}분 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 小时前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 小時前"),
+                ResolvedLang::En => format!("{n}h ago"),
+                ResolvedLang::Ja => format!("{n} 時間前"),
+                ResolvedLang::Ko => format!("{n}시간 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    if let Some(n) = seg.strip_suffix(" 天前") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return Some(match lang {
+                ResolvedLang::ZhTw => format!("{n} 天前"),
+                ResolvedLang::En => format!("{n}d ago"),
+                ResolvedLang::Ja => format!("{n} 日前"),
+                ResolvedLang::Ko => format!("{n}일 전"),
+                ResolvedLang::ZhCn => seg.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn translate_pe_static_segment(seg: &str, lang: ResolvedLang) -> Option<String> {
+    let rest = seg.strip_prefix("PE 静态解析 (")?;
+    let cnt = rest.strip_suffix(" 项)")?;
+    Some(match lang {
+        ResolvedLang::ZhTw => format!("PE 靜態解析 ({cnt} 項)"),
+        ResolvedLang::En => format!("PE Static ({cnt} cmds)"),
+        ResolvedLang::Ja => format!("PE 静的解析 ({cnt} 件)"),
+        ResolvedLang::Ko => format!("PE 정적 분석 ({cnt}개)"),
+        ResolvedLang::ZhCn => seg.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compat_and_mismatch_ui_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "出现播放错误 · 点击查看",
+            "Apple Music 内核版本与命令表",
+            "AMPLibraryAgent 版本与控制指令映射",
+            "检测命令表",
+            "检测中...",
+            "升级 Apple Music",
+            "安装 Apple Music",
+            "正在检测本机 Apple Music 版本与命令表...",
+            "启动时自动静态解析 AMPLibraryAgent 命令表，支持 1.1792+ 与旧版自动兼容",
+            "未检测到微软商店版 Apple Music 客户端",
+            "原生 Apple Music 后端依赖微软商店版客户端（建议安装 1.1792+ 最新版）；也可点击上方「安装 Apple Music」前往商店安装，或切换为 Apple Music 网页后端。",
+            "检测到旧版 Apple Music，已自动切换旧版兼容模式；旧版 AMPLibraryAgent 调试与维护成本较高，建议通过微软商店升级至 1.1792+。",
+            "命令表与内置版本记录存在差异，已优先采用静态解析结果（点击「检测命令表」导出明细）",
+            "清除错误提示",
+            "打开日志目录",
+            "正在检测 Apple Music 版本与命令表并写入日志...",
+            "正在打开 Microsoft Store（Apple Music 页面）...",
+            "已清除播放异常提示（历史诊断记录仍保留在日志文件中）",
+            "播放指令响应异常（旧版 Apple Music 兼容模式）（点击左下角头像查看详情）",
+            "播放异常：实际播放曲目与点播不一致（后续仅记录日志，点击左下角头像查看详情）",
+            "切歌指令未生效，已记录诊断日志（点击左下角头像查看详情）",
+            "检测到播放指令响应异常，已记录诊断日志（后续仅记录日志，点击左下角头像查看详情）",
+        ];
+
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(
+                !contains_cjk(&en),
+                "English translation still contains CJK: {en}"
+            );
+        }
+
+        // Dynamic templates & composite ` · ` lines
+        let templates = [
+            "出现错误 (3) · 点击查看",
+            "播放指令返回错误 (-50)，已记录诊断日志（点击左下角头像查看详情）",
+            "播放指令返回错误 (-50)，已记录诊断日志（后续仅记录日志，点击左下角头像查看详情）",
+            "播放异常详情 (2 条 · 14:32:08)",
+            "发送指令：StartOrQueuePlayback (ID 5000) · 返回错误码：-50",
+            "发送指令：SkipToNextItem (ID 5007)",
+            "预期曲目：Song A (ID: 12345)",
+            "实际播放：Song B (ID: 67890)",
+            "会话内已记录最近 4 条异常，完整诊断上下文均已写入 amlight.log",
+            "1.1792.39942.0 · 1.1792+ 标准分支 · PE 静态解析 (56 项)",
+            "1.1540.23042.0 · 已切换旧版兼容模式（建议升级至 1.1792+）",
+            "命令表检测完成：1.1792.39942.0 · PE 静态解析 (56 项) · GetLyrics=5028",
+            "GetLyrics=5028 · GetPrefs=5036 · 运行时探针已校验",
+        ];
+
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "template failed to translate '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(
+                !contains_cjk(&en),
+                "English template translation still contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn artist_release_categories_and_tabs_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[
+            ("全部", "全部", "All", "すべて", "전체"),
+            ("专辑", "專輯", "Albums", "アルバム", "앨범"),
+            ("专辑与单曲", "專輯與單曲", "Albums & Singles", "アルバム＆シングル", "앨범 및 싱글"),
+            ("单曲与 EP", "單曲與 EP", "Singles & EPs", "シングル＆EP", "싱글 및 EP"),
+            ("现场专辑", "現場專輯", "Live Albums", "ライブアルバム", "라이브 앨범"),
+            ("合辑", "合輯", "Compilations", "コンピレーション", "컴필레이션"),
+            ("参与作品", "參與作品", "Appears On", "参加作品", "참여 앨범"),
+            ("查看全部", "查看全部", "See All", "すべて表示", "모두 보기"),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English artist category still contains CJK: {en}"
+            );
+        }
+
+        let dynamic_cases: &[(&str, &str, &str, &str, &str)] = &[
+            ("专辑 (13)", "專輯 (13)", "Albums (13)", "アルバム (13)", "앨범 (13)"),
+            ("单曲与 EP (42)", "單曲與 EP (42)", "Singles & EPs (42)", "シングル＆EP (42)", "싱글 및 EP (42)"),
+            ("现场专辑 (2)", "現場專輯 (2)", "Live Albums (2)", "ライブアルバム (2)", "라이브 앨범 (2)"),
+            ("合辑 (2)", "合輯 (2)", "Compilations (2)", "コンピレーション (2)", "컴필레이션 (2)"),
+            ("参与作品 (10)", "參與作品 (10)", "Appears On (10)", "参加作品 (10)", "참여 앨범 (10)"),
+            ("查看全部 (42) ›", "查看全部 (42) ›", "See All (42) ›", "すべて表示 (42) ›", "모두 보기 (42) ›"),
+            ("查看全部 (2) ›", "查看全部 (2) ›", "See All (2) ›", "すべて表示 (2) ›", "모두 보기 (2) ›"),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in dynamic_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English dynamic artist tab/button still contains CJK: {en}"
+            );
+        }
+
+        // Negative guard: non-numeric parenthetical titles must never be mangled
+        assert_eq!(
+            translate_ui_text_for("专辑 (Deluxe)", ResolvedLang::En),
+            "专辑 (Deluxe)"
+        );
+        assert_eq!(
+            translate_ui_text_for("参与作品 (Live)", ResolvedLang::Ja),
+            "参与作品 (Live)"
+        );
+    }
+
+    #[test]
+    fn local_nas_bilibili_and_sleep_timer_translate_in_all_five_locales() {
+        let exact_keys = [
+            "本地与 NAS",
+            "B 站音频",
+            "本地与 NAS 音乐库",
+            "B 站音频 · 助眠与电台",
+            "添加本地文件夹",
+            "打开音频文件",
+            "添加网络源",
+            "重新扫描曲库",
+            "测试连接",
+            "保存并扫描",
+            "音频音质档位",
+            "省流 64k",
+            "标准 132k",
+            "极高 192k",
+            "无损 FLAC · 杜比",
+            "定时关闭",
+            "播完当前曲目后暂停",
+            "定时关闭已触发，已暂停播放",
+            "⏱ 播完停",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "剩余 28:14",
+            "定时关闭已开启：30 分钟后暂停播放",
+            "本地/NAS · 2 个源",
+            "已配置 3 个音乐源",
+            "B 站 · 助眠电台",
+            "B 站音频音质已设为：极高 192k",
+            "正在播放所选的 4 首本地音频",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+        }
+        assert!(!contains_cjk(&translate_ui_text_for("剩余 28:14", ResolvedLang::En)));
+        assert!(!contains_cjk(&translate_ui_text_for("定时关闭已开启：30 分钟后暂停播放", ResolvedLang::En)));
+        assert!(!contains_cjk(&translate_ui_text_for("本地/NAS · 2 个源", ResolvedLang::En)));
+        assert!(!contains_cjk(&translate_ui_text_for("B 站音频音质已设为：极高 192k", ResolvedLang::En)));
+    }
+
+    #[test]
+    fn am_upload_virtual_playlist_and_sync_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "未命中歌曲自动下载转码并上传 Apple Music 资料库",
+            "打开导入目录",
+            "上传本地音频",
+            "上传转码中...",
+            "同步至 Apple Music",
+            "同步资料库",
+            "同步验证中...",
+            "取消同步",
+            "重试同步此曲",
+            "移出虚拟歌单",
+            "移除待上传",
+            "删除虚拟歌单",
+            "添加到其他歌单 ›",
+            "添加到其他歌单 ▾",
+            "被 Apple Music 拒收 (Not Added)",
+            "被拒收 · 重试",
+            "本地虚拟歌单",
+            "混合播放列表",
+            "本地虚拟歌单（未登录云端）",
+            "已取消 Apple Music 资料库同步",
+            "云端验证失败：Media-User-Token 已过期，请前往设置重新绑定",
+            "待同步 · 混合歌单曲目",
+            "转码并上传至 Apple Music 资料库",
+            "添加到 Apple Music 歌单 ›",
+            "添加到 Apple Music 歌单 ▾",
+            "待同步",
+            "等待云端确认",
+            "未验证 · 重试",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "推送至 Apple Music (3)",
+            "同步资料库 (4)",
+            "同步歌单 (2)",
+            "待同步至 Apple Music 资料库（5 首）",
+            "被 Apple Music 拒收：corrupt.m4a",
+            "虚拟歌单 · 3 首",
+            "待播清单（混合队列 · 6）",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+        }
+        assert!(!contains_cjk(&translate_ui_text_for("待同步至 Apple Music 资料库（5 首）", ResolvedLang::En)));
+        assert!(!contains_cjk(&translate_ui_text_for("同步歌单 (2)", ResolvedLang::En)));
+        assert!(!contains_cjk(&translate_ui_text_for("待播清单（混合队列 · 6）", ResolvedLang::En)));
+    }
+
+    #[test]
+    fn tray_output_popover_heartbeat_and_fm_translate_in_all_five_locales() {
+        let exact_keys = [
+            "显示主窗口",
+            "播放 / 暂停",
+            "上一首",
+            "下一首",
+            "退出 Auralis",
+            "关闭 Auralis",
+            "您希望最小化到系统托盘继续在后台运行，还是直接退出程序？",
+            "记住我的选择（可在设置中修改）",
+            "最小化到托盘",
+            "直接退出",
+            "关闭窗口时",
+            "每次询问",
+            "Auralis 已最小化到系统托盘",
+            "点击右下角托盘图标（如未直接显示可在 ^ 折叠区查看）可随时恢复主窗口",
+            "系统托盘图标注册失败，已改为最小化到任务栏",
+            "(搁置功能 大概率不能用)",
+            "跟随系统默认",
+            "自动跟随 Windows 默认输出",
+            "系统默认",
+            "选择音频输出设备",
+            "未检测到可用输出设备",
+            "音频输出已设为：跟随系统默认",
+            "心动模式",
+            "正在开启网易云心动模式...",
+            "请先在「设置 -> 网易云音乐」登录账号后再开启心动模式",
+            "未找到「我喜欢的音乐」歌单，请先登录网易云账号",
+            "「我喜欢的音乐」暂无歌曲，请先收藏歌曲后再开启心动模式",
+            "正在加载网易云私人 FM...",
+            "私人 FM 已自动补充新曲",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [ResolvedLang::En, ResolvedLang::Ja, ResolvedLang::Ko] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "跟随系统默认 (Speakers Realtek)",
+            "已开启网易云心动模式 (32 首)",
+            "已开启网易云私人 FM (9 首)",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn spotify_and_experimental_upload_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "Spotify (实验性)",
+            "实验性功能：通过内置 Edge 网页引擎（Widevine）与 Spotify Web API 播放与控制曲库，目前处于测试阶段，可能存在较多 Bug",
+            "搜索 Spotify 歌曲、专辑、艺人，或粘贴 Spotify 链接",
+            "Spotify (实验性) · 主页",
+            "Spotify · 发现与新发行",
+            "Spotify · 随心听",
+            "Spotify · 已点赞的歌曲",
+            "Spotify 网页播放引擎 (实验性)",
+            "实验性 / 测试功能：基于内置 Edge 网页引擎与 Spotify Web API，当前可能存在登录失效、限流或播控异常，欢迎反馈",
+            "连接 Spotify 账号 (实验性)",
+            "打开 Spotify 登录窗口",
+            "同步网页令牌",
+            "粘贴令牌",
+            "验证账号",
+            "关闭网页引擎",
+            "多源上传资料库 (实验性)",
+            "上传本地音频 (实验性)",
+            "Apple Music 资料库同步状态 (实验性)",
+            "本地虚拟歌单 (实验性) · 未登录云端",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "多源上传资料库 (实验性) · 待同步 3 首",
+            "已登录：Alice · 设备：Web Player (Edge) · 令牌已同步",
+            "设备：Web Player (Edge)",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn lyrics_cover_clarity_strings_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "歌词页封面清晰度",
+                "歌詞頁封面清晰度",
+                "Lyrics Cover Clarity",
+                "歌詞画面のカバー画質",
+                "가사 화면 커버 선명도",
+            ),
+            (
+                "仅作用于歌词页（自动：2K 及以上物理分辨率关闭压缩，切歌时生效）",
+                "僅作用於歌詞頁（自動：2K 及以上實體解析度關閉壓縮，切歌時生效）",
+                "Lyrics page only (Auto: disables compression at 2K+ physical resolution; applies on next track)",
+                "歌詞画面のみ適用（自動：物理解像度2K以上で圧縮オフ、次の曲から反映）",
+                "가사 화면에만 적용 (자동: 2K 이상 물리 해상도에서 압축 끄기, 다음 곡부터 적용)",
+            ),
+            ("自动", "自動", "Auto", "自動", "자동"),
+            ("开启压缩", "開啟壓縮", "Compressed", "圧縮オン", "압축 켜기"),
+            ("关闭压缩", "關閉壓縮", "Uncompressed", "圧縮オフ", "압축 끄기"),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English lyrics cover clarity string still contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_artist_picker_and_submenu_strings_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[(
+            "选择要前往的艺人",
+            "選擇要前往的藝人",
+            "Choose Artist",
+            "アーティストを選択",
+            "아티스트 선택",
+        )];
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(!contains_cjk(en), "English string contains CJK: {en}");
+        }
+
+        let templates: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "前往艺人 (3 位) ›",
+                "前往藝人 (3 位) ›",
+                "Go to Artist (3) ›",
+                "アーティストへ (3 組) ›",
+                "아티스트로 이동 (3명) ›",
+            ),
+            (
+                "前往艺人 (2 位) ▾",
+                "前往藝人 (2 位) ▾",
+                "Go to Artist (2) ▾",
+                "アーティストへ (2 組) ▾",
+                "아티스트로 이동 (2명) ▾",
+            ),
+            (
+                "前往艺人 · Tyler, The Creator",
+                "前往藝人 · Tyler, The Creator",
+                "Go to Artist · Tyler, The Creator",
+                "アーティストへ · Tyler, The Creator",
+                "아티스트로 이동 · Tyler, The Creator",
+            ),
+            (
+                "未在当前平台找到艺人「SZA」",
+                "未在目前平台找到藝人「SZA」",
+                "Artist \"SZA\" not found on current platform",
+                "現在のプラットフォームでアーティスト「SZA」が見つかりません",
+                "현재 플랫폼에서 아티스트 \"SZA\"을(를) 찾을 수 없습니다",
+            ),
+            (
+                "已将「Song」加入下一首播放",
+                "已將「Song」加入下一首播放",
+                "Queued \"Song\" to Play Next",
+                "「Song」を次に再生へ追加しました",
+                "\"Song\"을(를) 다음 재생에 추가했습니다",
+            ),
+        ];
+        for &(zh_cn, zh_tw, en, ja, ko) in templates {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(!contains_cjk(en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn native_player_device_and_ogg_errors_translate_in_all_five_locales() {
+        let exact_cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "音频输出设备切换失败，请检查输出设备设置",
+                "音訊輸出裝置切換失敗，請檢查輸出裝置設定",
+                "Failed to switch audio output device. Please check your output device settings.",
+                "オーディオ出力デバイスの切替に失敗しました。出力デバイス設定を確認してください",
+                "오디오 출력 장치 전환에 실패했습니다. 출력 장치 설정을 확인해 주세요",
+            ),
+            (
+                "当前系统未安装 OGG/Vorbis 解码器（可在 Microsoft Store 安装「Web 媒体扩展」），无法播放此 .ogg 文件",
+                "目前系統未安裝 OGG/Vorbis 解碼器（可在 Microsoft Store 安裝「Web 媒體延伸模組」），無法播放此 .ogg 檔案",
+                "OGG/Vorbis decoder is not installed on this system (install \"Web Media Extensions\" from Microsoft Store) - unable to play this .ogg file",
+                "このシステムには OGG/Vorbis デコーダーがインストールされていません（Microsoft Store で「Web メディア拡張機能」をインストールしてください）。この .ogg ファイルを再生できません",
+                "이 시스템에 OGG/Vorbis 디코더가 설치되어 있지 않아 이 .ogg 파일을 재생할 수 없습니다 (Microsoft Store에서 '웹 미디어 확장'을 설치하세요)",
+            ),
+        ];
+
+        for &(zh_cn, zh_tw, en, ja, ko) in exact_cases {
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhCn), zh_cn);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::ZhTw), zh_tw);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::En), en);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ja), ja);
+            assert_eq!(translate_ui_text_for(zh_cn, ResolvedLang::Ko), ko);
+            assert!(
+                !contains_cjk(en),
+                "English native playback error still contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_am_zero_render_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "AM 网页 (不推荐)",
+            "Apple Music 网页版 (不推荐)",
+            "不推荐：通过内置 Edge 后台零渲染引擎（MusicKit JS / Widevine）播放，音质上限为 AAC 256kbps 且依赖浏览器进程；建议优先使用 Apple Music 原生无损后端",
+            "网页版 Apple Music 播放引擎 (后台零渲染引擎)",
+            "网页版 Apple Music 播放引擎 (不推荐 · 后台零渲染引擎)",
+            "启动 / 网页登录",
+            "显示网页窗口",
+            "切回后台无窗",
+            "同步网页 Token",
+            "关闭引擎",
+            "默认使用无窗后台模式运行 MusicKit JS（支持 Widevine 完整曲库与电台，登录后自动切换至后台零渲染引擎并同步 Token）",
+            "不推荐：音质上限为 AAC 256kbps 且依赖本机 Edge 进程，建议优先使用 Apple Music 原生无损后端。默认无窗后台运行 MusicKit JS（Widevine 完整曲库），登录后自动切回后台零渲染引擎并同步 Token。",
+            "未启动（点击「启动 / 网页登录」或在曲库点击播放自动拉起后台零渲染引擎）",
+            "正在启动后台无窗零渲染音频引擎...",
+            "后台无窗零渲染引擎已就绪（未登录 Apple ID：可播官方试听，点击「启动 / 网页登录」解锁完整版）",
+            "正在打开 Apple Music 网页登录窗口（登录成功后将自动切回无窗后台模式）...",
+            "正在打开 Apple Music 网页登录窗口（请在弹出窗口登录 Apple ID）...",
+            "已检测到 Apple ID 登录成功，已自动切换至后台无窗零渲染音频引擎",
+            "已切换至后台零渲染引擎（无窗后台模式）",
+            "正在关闭网页版 Apple Music 引擎...",
+            "已关闭网页版 Apple Music 引擎进程",
+            "网页 Apple Music 引擎已关闭",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "已切换播放后端：Apple Music 网页版 (不推荐)",
+            "后台无窗零渲染引擎已就绪 · 已登录 Apple ID (CN 区 · 完整曲库)",
+            "后台隐藏窗口引擎已就绪 · 已登录 Apple ID (US 区 · 完整曲库)",
+            "网页窗口已就绪 · 已登录 Apple ID (JP 区 · 完整曲库)",
+            "连接异常：timeout",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn freeze_guard_idle_timeout_and_diag_banners_translate_in_all_five_locales() {
+        let exact_keys = [
+            "当前没有正在播放的歌曲",
+            "已到达播放队列末尾",
+            "已在队列第一首",
+            "请先选择一首歌曲开始播放",
+            "播放控制超时，已自动恢复界面，请在设置查看日志",
+            "播放启动超时，已自动恢复界面，请在设置查看日志",
+            "检测到上次运行出现异常卡死，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看",
+            "检测到上次运行出现异常崩溃，已生成诊断日志，可在「设置 → 运行与崩溃日志」查看",
+            "正在关闭 Spotify 网页引擎...",
+            "无法解析一起听房间曲目信息，请稍后重试",
+            "访问本地/NAS 音频文件超时（请检查网络共享连接）",
+            "音频流解码出错（MF_SOURCE_READERF_ERROR）",
+            "Edge CDP 写入超时",
+            "无效的数值参数",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "检测到锁重入死锁保护 [native_player::PLAYER]（持有点: control -> 重入点: get_playback_state），已自动拦截避免卡死",
+            "等待锁超时 [native_player::PLAYER]（持锁线程 42 @ render_loop，已持有 3500ms，等待 3500ms，请求点: control），已自动报错兜底",
+            "锁状态已损坏 [web_am_player::RUNTIME]（请求点: control），已自动拦截避免卡死",
+            "锁状态已损坏并自动恢复 [spotify_player::RUNTIME]（请求点: shutdown），已执行兜底清理",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing lock-fault template for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(
+                !contains_cjk(&en),
+                "English lock-fault template contains CJK: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase2b_multiplatform_ui_strings_translate_in_all_five_locales() {
+        let exact_keys = [
+            "B 站音频 · 音乐与电台",
+            "标准 128k AAC",
+            "高音质 256k AAC",
+            "自动优选",
+            "阿里云 UPOS",
+            "腾讯云 UPOS",
+            "华为云 UPOS",
+            "海外 Akamai",
+            "Hi-Res 无损",
+            "Spotify · 主页",
+            "Spotify · 设置",
+            "连接 Spotify 账号",
+            "Spotify 账号与音频引擎",
+            "粘贴令牌 / sp_dc",
+            "Spotify 音质",
+            "听歌记录上报 (Scrobble)",
+            "CDN 节点优选",
+            "优先杜比音轨 (Dolby)",
+            "同步观看历史至 B 站",
+            "听歌记录",
+            "最近添加与听歌记录",
+            "最近播放",
+            "听歌排行 · 周榜",
+            "听歌排行 · 总榜",
+            "最近歌单与专辑",
+            "清空本地记录",
+            "暂无听歌记录",
+            "暂无听歌排行数据",
+            "暂无最近歌单与专辑",
+            "收起 ▴",
+            "刚刚",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(tr.as_ref(), key, "missing translation for '{key}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "Spotify 音质偏好已设为：高音质 256k AAC",
+            "B 站音频 CDN 偏好已设为：阿里云 UPOS",
+            "播放 42 次",
+            "看到 03:15",
+            "12 分钟前",
+            "5 小时前",
+            "3 天前",
+            "Artist · 播放 7 次",
+            "Artist · 看到 01:02",
+            "查看全部 ›",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(tr.as_ref(), sample, "missing template for '{sample}' in {lang:?}");
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+    }
+
+    #[test]
+    fn audit_ui_docs_five_locale_translations() {
+        let exact_keys = [
+            "仅提取纯音频流播放（不下载视频画面），支持音乐区推荐、ASMR/播客、观看历史同步、多 P 合集与无损 FLAC",
+            "纯 Rust Pathfinder/spclient 曲库与轻量 Widevine 音频引擎，支持主页推荐、最近播放、歌词同步与完整播放控制",
+            "暂无最近收听的歌单或专辑",
+            "暂无听歌排行数据（登录后自动同步，或开始播放歌曲累计记录）",
+            "暂无听歌记录，开始播放任意曲目后将自动记录在此",
+            "臻品母带 FLAC",
+            "本周听歌排行",
+            "所有时间排行",
+            "每日推荐歌曲",
+            "根据你的音乐口味每日更新",
+            "周榜",
+            "雷达",
+            "历史",
+            "动态",
+            "Spotify 音频引擎运行中",
+            "Spotify 音频引擎未启动（点击下方「打开 Spotify 登录窗口」一键启动）",
+            "Spotify 音频引擎未启动，请先点击「打开 Spotify 登录窗口」",
+            "正在关闭 Spotify 音频引擎...",
+            "关闭音频引擎",
+            "提示：尚未登录 Spotify 账号，将先在 Spotify 曲库逐首匹配（登录后可自动写入云端歌单）。",
+            "已连接 Spotify 账号：将自动逐首匹配 Spotify 曲库并新建云端歌单。",
+        ];
+        for key in exact_keys {
+            assert_eq!(translate_ui_text_for(key, ResolvedLang::ZhCn), key);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(key, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    key,
+                    "missing translation for '{key}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(key, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English translation contains CJK: {en}");
+        }
+
+        let templates = [
+            "5 分钟前 · 3 次",
+            "刚刚 · 3 次",
+            "已复制至 Spotify 歌单「My Mix」：成功导入 12/15 首",
+            "已在 Spotify 匹配成功 8/10 首（登录后可自动写入云端歌单）",
+            "已建歌单但写入曲目失败：403",
+        ];
+        for sample in templates {
+            assert_eq!(translate_ui_text_for(sample, ResolvedLang::ZhCn), sample);
+            for lang in [
+                ResolvedLang::ZhTw,
+                ResolvedLang::En,
+                ResolvedLang::Ja,
+                ResolvedLang::Ko,
+            ] {
+                let tr = translate_ui_text_for(sample, lang);
+                assert_ne!(
+                    tr.as_ref(),
+                    sample,
+                    "missing template translation for '{sample}' in {lang:?}"
+                );
+            }
+            let en = translate_ui_text_for(sample, ResolvedLang::En);
+            assert!(!contains_cjk(&en), "English template contains CJK: {en}");
+        }
+        assert_eq!(
+            translate_ui_text_for("5 分钟前 · 3 次", ResolvedLang::En),
+            "5m ago · 3 plays"
+        );
+        assert_eq!(
+            translate_ui_text_for("刚刚 · 3 次", ResolvedLang::En),
+            "Just now · 3 plays"
+        );
+    }
+}
