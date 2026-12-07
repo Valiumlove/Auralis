@@ -24,6 +24,10 @@ pub mod spotify_api;
 pub mod sources;
 pub mod sync_guard;
 pub mod theme;
+#[doc(hidden)]
+pub mod test_sandbox;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod updater;
 pub mod watchdog;
 
@@ -335,7 +339,7 @@ mod win_app {
         WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SIZING,
-        WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
+        WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONUP, WNDCLASSEXW,
         WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
         WS_THICKFRAME,
     };
@@ -1125,6 +1129,21 @@ mod win_app {
                     });
                 }
                 res
+            }
+
+            WM_SETTINGCHANGE => {
+                if crate::theme::is_theme_setting_change(lparam.0 as *const u16) {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.ui.refresh_system_theme();
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
 
             WM_DISPLAYCHANGE => {
@@ -2129,7 +2148,7 @@ mod win_app {
             let h_px = (rc.bottom - rc.top).max(64) as u32;
             let scale = dpi_scale_for_hwnd(hwnd);
 
-            let renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
+            let mut renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
                 Ok(r) => r,
                 Err(e) => {
                     watchdog::stop_ui_watchdog();
@@ -2172,6 +2191,7 @@ mod win_app {
             audio_viz::register_wake_hwnd(hwnd_usize);
             let smtc_ok = crate::smtc::init_publisher(hwnd_usize);
             let mut ui = AppUi::new(hwnd_usize);
+            renderer.apply_theme(&ui.effective_theme());
             ui.attach_dxgi_device_manager(
                 renderer.mf_dxgi_device_manager(),
                 renderer.d3d_device(),

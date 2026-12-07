@@ -117,7 +117,7 @@ fn current_unix_secs() -> u64 {
 // ============================================================================
 
 pub fn updates_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
+    crate::test_sandbox::data_env("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|base| base.join("Auralis").join("updates"))
 }
@@ -127,7 +127,7 @@ pub fn pending_update_manifest_path() -> Option<PathBuf> {
 }
 
 pub fn post_update_summary_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
+    crate::test_sandbox::data_env("APPDATA")
         .map(PathBuf::from)
         .map(|base| base.join("Auralis").join(POST_UPDATE_SUMMARY_FILE))
 }
@@ -135,7 +135,7 @@ pub fn post_update_summary_path() -> Option<PathBuf> {
 pub fn app_settings_paths() -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(2);
     for key in ["APPDATA", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(key) {
+        if let Some(base) = crate::test_sandbox::data_env(key) {
             let p = PathBuf::from(base).join("AMLight").join("settings_v2.json");
             if !paths.contains(&p) {
                 paths.push(p);
@@ -1340,7 +1340,7 @@ mod tests {
     #[test]
     fn update_state_paths_are_isolated_from_upstream_pending_files() {
         // Inspect paths only; do not change process environment or touch live AppData.
-        let expected_updates = std::env::var_os("LOCALAPPDATA")
+        let expected_updates = crate::test_sandbox::data_env("LOCALAPPDATA")
             .map(PathBuf::from)
             .map(|base| base.join("Auralis").join("updates"));
         assert_eq!(updates_dir(), expected_updates);
@@ -1350,13 +1350,13 @@ mod tests {
         );
         assert_eq!(
             post_update_summary_path(),
-            std::env::var_os("APPDATA")
+            crate::test_sandbox::data_env("APPDATA")
                 .map(PathBuf::from)
                 .map(|base| base.join("Auralis").join(POST_UPDATE_SUMMARY_FILE))
         );
         let mut expected_settings = Vec::new();
         for key in ["APPDATA", "LOCALAPPDATA"] {
-            if let Some(base) = std::env::var_os(key) {
+            if let Some(base) = crate::test_sandbox::data_env(key) {
                 let path = PathBuf::from(base).join("AMLight").join("settings_v2.json");
                 if !expected_settings.contains(&path) {
                     expected_settings.push(path);

@@ -1696,10 +1696,16 @@ fn collect_all_variant_segments(m3u8: &str, variant_url: &str) -> (Option<String
 }
 
 fn motion_cache_dir() -> Option<PathBuf> {
+    if crate::test_sandbox::is_active() {
+        let dir = PathBuf::from(crate::test_sandbox::data_env("LOCALAPPDATA")?)
+            .join("AM-Light").join("cache").join("motion_art");
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir);
+    }
     static DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR_CACHE
         .get_or_init(|| {
-            let local = std::env::var_os("LOCALAPPDATA")
+            let local = crate::test_sandbox::data_env("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .or_else(dirs_fallback_local_appdata)?;
             let dir = local.join("AM-Light").join("cache").join("motion_art");
@@ -1710,7 +1716,7 @@ fn motion_cache_dir() -> Option<PathBuf> {
 }
 
 fn dirs_fallback_local_appdata() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Local"))
+    crate::test_sandbox::data_env("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Local"))
 }
 
 fn hash_url_key(url: &str) -> String {

@@ -160,6 +160,9 @@ pub fn diagnose_drm_paths(
 
 #[cfg(target_os = "windows")]
 fn query_hklm_drm_redirections() -> Vec<String> {
+    if crate::test_sandbox::is_active() {
+        return Vec::new();
+    }
     const HKEY_LOCAL_MACHINE: isize = -0x7FFF_FFFE; // 0x80000002
     const KEY_READ: u32 = 0x0002_0019;
     const KEY_WOW64_64KEY: u32 = 0x0100;
@@ -252,7 +255,7 @@ fn query_hklm_drm_redirections() -> Vec<String> {
 }
 
 pub fn check_apple_music_drm_health() -> DrmDiagReport {
-    let pd = std::env::var_os("ProgramData")
+    let pd = crate::test_sandbox::data_env("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     let apple_pd = pd.join("Apple Computer");
@@ -411,7 +414,7 @@ pub fn run_elevated_drm_repair_blocking() -> Result<String, String> {
         fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
 
-    let base_dir = std::env::var_os("LOCALAPPDATA")
+    let base_dir = crate::test_sandbox::data_env("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("AMLight");

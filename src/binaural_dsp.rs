@@ -747,7 +747,7 @@ pub fn pop_restore_marker_in_base(local_app_data: &std::path::Path) -> Option<St
 }
 
 fn local_app_data_root() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+    crate::test_sandbox::data_env("LOCALAPPDATA").map(std::path::PathBuf::from)
 }
 
 fn save_restore_marker(orig_device_id: &str) {
@@ -2313,6 +2313,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn shutdown_binaural_cleanly_recovers_active_bridge_and_clears_active_flag() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         BINAURAL_ACTIVE.store(true, Ordering::Release);
         {
             let mut st = rw_write_recover(&SHARED_STATUS, "test::SHARED_STATUS");

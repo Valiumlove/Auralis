@@ -16,6 +16,19 @@ use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
 use windows_numerics::Matrix3x2;
 
+/// Neutral visible ink; content palettes and opacity animation remain independent.
+fn lyrics_overlay(theme: &Theme, alpha: f32) -> Color {
+    theme.mix_color(
+        Color::rgba(255, 255, 255, alpha),
+        Theme::light().divider.with_alpha(alpha.min(0.08)),
+    )
+}
+
+fn lyrics_ink(theme: &Theme, alpha: f32) -> Color {
+    theme.mix_color(Color::rgba(255, 255, 255, alpha), Color::rgba(0, 0, 0, alpha))
+}
+
+
 /// Minimum word duration (seconds) required to enable weak staggered per-character vertical
 /// floating on non-emphasized English / Latin words. Shorter normal English words stay steady.
 pub const LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC: f64 = 0.80;
@@ -2198,7 +2211,10 @@ impl LyricsViewState {
         self.last_draw_bottom_pill_alpha = self.bottom_pill_alpha;
 
         if !drew_mesh {
-            let base_bg = self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.72);
+            let base_bg = r.theme().mix_color(
+                self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.72),
+                Theme::light().album_background(self.smooth_palette[0]),
+            );
             r.fill_rect(win_rect, base_bg);
 
             let w = win_rect.w;
@@ -2235,13 +2251,14 @@ impl LyricsViewState {
             ];
 
             for (ox, oy, orad, ocol) in orbs {
+                let ocol = r.theme().mix_color(ocol, Theme::light().album_background(ocol).with_alpha(ocol.a * 0.15));
                 r.fill_radial_glow(ox, oy, orad, orad * 0.92, ocol, ocol.with_alpha(0.0));
             }
         }
 
         // Optical contrast veil so white glowing lyrics pop cleanly over vibrant covers
         let veil_alpha = if self.music_free_blur { 0.24 } else { 0.34 };
-        r.fill_rect(win_rect, Color::rgba(7, 7, 12, veil_alpha));
+        r.fill_rect(win_rect, Color::rgba(7, 7, 12, r.theme().mix_scalar(veil_alpha, 0.0)));
 
         // Unified Top-Bar Geometry (`Y = 14.0`, `H = 34.0`, `R = 17.0` -> `center_y = 31.0`)
         let top_y = win_rect.y + Theme::TOP_BAR_Y;
@@ -2373,7 +2390,7 @@ impl LyricsViewState {
                 hovered_pt,
                 glass_off,
             );
-            r.draw_icon(SfIcon::ChevronDown, close_btn.inset(9.0, 9.0), Theme::TEXT_PRIMARY);
+            r.draw_icon(SfIcon::ChevronDown, close_btn.inset(9.0, 9.0), r.theme().text_primary);
             if pushed_tl {
                 r.pop_layer();
             }
@@ -2416,13 +2433,13 @@ impl LyricsViewState {
                     glass_off,
                 );
                 if lt_active {
-                    r.fill_circle(lt_r.x + 13.0, lt_r.center_y(), 3.6, Theme::SIGNAL_GREEN);
+                    r.fill_circle(lt_r.x + 13.0, lt_r.center_y(), 3.6, r.theme().signal_green);
                     r.draw_text(
                         lt_lbl,
                         RectF::new(lt_r.x + 21.0, lt_r.y, lt_r.w - 27.0, lt_r.h),
                         12.0,
                         600,
-                        Theme::TEXT_PRIMARY,
+                        r.theme().text_primary,
                         TextAlign::Left,
                         true,
                         false,
@@ -2433,7 +2450,7 @@ impl LyricsViewState {
                         lt_r.inset(6.0, 0.0),
                         12.2,
                         if lt_hov { 600 } else { 500 },
-                        Theme::TEXT_PRIMARY,
+                        r.theme().text_primary,
                         TextAlign::Center,
                         true,
                         false,
@@ -2467,7 +2484,7 @@ impl LyricsViewState {
                     wb,
                     btn_r,
                     if is_cls && whov {
-                        GlassBtnVariant::Tinted(Theme::ACCENT_RED)
+                        GlassBtnVariant::Tinted(r.theme().accent)
                     } else {
                         GlassBtnVariant::Regular
                     },
@@ -2476,7 +2493,7 @@ impl LyricsViewState {
                     hovered_pt,
                     glass_off,
                 );
-                r.draw_icon(wic, wb.inset(9.5, 9.5), Theme::TEXT_PRIMARY);
+                r.draw_icon(wic, wb.inset(9.5, 9.5), r.theme().text_primary);
                 if a_tr > 0.20 {
                     top_bar_hit_zones.push(LyricsHitZone {
                         rect: wb,
@@ -2630,14 +2647,14 @@ impl LyricsViewState {
                 .map(|k| r.draw_rounded_artwork(k, true, cov_rect, cov_radius, sa))
                 .unwrap_or(false);
         if !drew_art {
-            r.fill_rounded_rect(cov_rect, cov_radius, Color::rgba(255, 255, 255, 0.10));
+            r.fill_rounded_rect(cov_rect, cov_radius, lyrics_overlay(r.theme(), 0.10));
             r.draw_icon(
                 SfIcon::MusicNote,
                 cov_rect.inset(scaled_cov * 0.30, scaled_cov * 0.30),
-                Color::rgba(255, 255, 255, 0.45),
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.45, 0.60)),
             );
         }
-        r.stroke_rounded_rect(cov_rect, cov_radius, Color::rgba(255, 255, 255, 0.16), 1.0);
+        r.stroke_rounded_rect(cov_rect, cov_radius, lyrics_overlay(r.theme(), 0.16), 1.0);
 
         let meta_x = cov_cx - max_cov * 0.5;
         let meta_w = max_cov;
@@ -2683,7 +2700,7 @@ impl LyricsViewState {
             title_rect,
             title_sz,
             700,
-            Theme::TEXT_PRIMARY,
+            r.theme().text_primary,
             true,
             marquee_elapsed,
             reduce_motion,
@@ -2692,7 +2709,7 @@ impl LyricsViewState {
         let dots_btn = RectF::new(meta_x + meta_w - dots_sz, my + 5.0 * ctrl_scale, dots_sz, dots_sz);
         let dots_hov = dots_btn.contains(hovered_pt.0, hovered_pt.1);
         if dots_hov && mouse_down {
-            r.fill_rounded_rect(dots_btn, dots_sz * 0.5, Color::rgba(255, 255, 255, 0.12));
+            r.fill_rounded_rect(dots_btn, dots_sz * 0.5, lyrics_overlay(r.theme(), 0.12));
         }
         let dots_scale = if dots_hov && mouse_down {
             0.93
@@ -2712,9 +2729,9 @@ impl LyricsViewState {
             SfIcon::MoreDots,
             dots_ic_rect,
             if dots_hov {
-                Theme::TEXT_PRIMARY
+                r.theme().text_primary
             } else {
-                Color::rgba(255, 255, 255, 0.68)
+                lyrics_ink(r.theme(), 0.68)
             },
         );
         self.hit_zones.push(LyricsHitZone {
@@ -2729,7 +2746,7 @@ impl LyricsViewState {
             RectF::new(meta_x, my, meta_w - dots_sz - 10.0, artist_sz + 8.0),
             artist_sz,
             500,
-            Color::rgba(255, 255, 255, 0.66),
+            lyrics_ink(r.theme(), 0.66),
             TextAlign::Left,
             true,
             false,
@@ -2745,7 +2762,7 @@ impl LyricsViewState {
         };
         let track_r = RectF::new(meta_x, my + (prog_bar.h - track_h) * 0.5, meta_w, track_h);
         self.progress_bar_rect = track_r;
-        r.fill_rounded_rect(track_r, track_h * 0.5, Color::rgba(255, 255, 255, 0.22));
+        r.fill_rounded_rect(track_r, track_h * 0.5, lyrics_overlay(r.theme(), 0.22));
         let dur = smtc.duration_sec.max(0.0);
         let pos = smtc.position_sec.clamp(0.0, dur.max(0.01));
         let ratio = if dur > 0.5 {
@@ -2759,13 +2776,13 @@ impl LyricsViewState {
             r.fill_rounded_rect(
                 RectF::new(shim_x, track_r.y, shim_w, track_r.h),
                 track_h * 0.5,
-                Color::rgba(255, 255, 255, 0.85),
+                lyrics_ink(r.theme(), 0.85),
             );
         } else if ratio > 0.002 {
             r.fill_rounded_rect(
                 RectF::new(track_r.x, track_r.y, (track_r.w * ratio).max(track_h), track_r.h),
                 track_h * 0.5,
-                Color::rgba(255, 255, 255, 0.92),
+                lyrics_ink(r.theme(), 0.92),
             );
         }
         if dur > 0.5 {
@@ -2789,7 +2806,7 @@ impl LyricsViewState {
             RectF::new(meta_x, my, 76.0, 18.0),
             time_sz,
             500,
-            Color::rgba(255, 255, 255, 0.54),
+            lyrics_ink(r.theme(), r.theme().mix_scalar(0.54, 0.60)),
             TextAlign::Left,
             true,
         );
@@ -2798,7 +2815,7 @@ impl LyricsViewState {
             RectF::new(meta_x + meta_w - 84.0, my, 84.0, 18.0),
             time_sz,
             500,
-            Color::rgba(255, 255, 255, 0.54),
+            lyrics_ink(r.theme(), r.theme().mix_scalar(0.54, 0.60)),
             TextAlign::Right,
             true,
         );
@@ -2874,17 +2891,17 @@ impl LyricsViewState {
                     br.center_y(),
                     sz * 0.36,
                     spinner_phase,
-                    Theme::TEXT_PRIMARY,
+                    r.theme().text_primary,
                 );
             } else {
                 let ic_col = if tint_active || bhov {
-                    Theme::TEXT_PRIMARY
+                    r.theme().text_primary
                 } else if is_center_play {
-                    Color::rgba(255, 255, 255, 0.94)
+                    lyrics_ink(r.theme(), 0.94)
                 } else if sz > sz_sm + 2.0 {
-                    Color::rgba(255, 255, 255, 0.86)
+                    lyrics_ink(r.theme(), 0.86)
                 } else {
-                    Color::rgba(255, 255, 255, 0.56)
+                    lyrics_ink(r.theme(), r.theme().mix_scalar(0.56, 0.60))
                 };
                 let ic_sz = sz * 0.56 * b_scale;
                 let ic_rect = RectF::new(
@@ -2900,7 +2917,7 @@ impl LyricsViewState {
                         cx_pos,
                         ctrl_cy + sz * 0.44,
                         2.0,
-                        Color::rgba(255, 255, 255, 0.92),
+                        lyrics_ink(r.theme(), 0.92),
                     );
                 }
             }
@@ -2919,18 +2936,18 @@ impl LyricsViewState {
             r.draw_icon(
                 SfIcon::Speaker,
                 RectF::new(meta_x, my + 2.0, spk_sz, spk_sz),
-                Color::rgba(255, 255, 255, 0.52),
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.52, 0.60)),
             );
             let vx = meta_x + spk_sz + 9.0;
             let vw = (meta_w - spk_sz - 13.0).max(60.0);
             let vh = 5.0 * ctrl_scale;
             let vbar = RectF::new(vx, my + spk_sz * 0.5 - vh * 0.5 + 2.0, vw, vh);
             self.volume_bar_rect = vbar;
-            r.fill_rounded_rect(vbar, vh * 0.5, Color::rgba(255, 255, 255, 0.20));
+            r.fill_rounded_rect(vbar, vh * 0.5, lyrics_overlay(r.theme(), 0.20));
             r.fill_rounded_rect(
                 RectF::new(vx, vbar.y, (vw * vol).max(vh), vbar.h),
                 vh * 0.5,
-                Color::rgba(255, 255, 255, 0.88),
+                lyrics_ink(r.theme(), 0.88),
             );
             self.hit_zones.push(LyricsHitZone {
                 rect: RectF::new(vx, my - 2.0, vw, 24.0 * ctrl_scale),
@@ -3416,7 +3433,10 @@ impl LyricsViewState {
         let col_clip_rect = lyrics_column_clip_rect(win_rect, right_col);
         let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
             eval_lyrics_reveal_params(self.lyrics_reveal_progress, reduce_motion);
-        let max_blur_bakes = if reveal_extra_blur > 0.25 { 12 } else { 2 };
+        // Every visible cached glyph must use this frame's palette, including the final
+        // transition frame. Retain the normal bake budget outside theme changes.
+        let theme_changing = r.is_theme_transitioning();
+        let max_blur_bakes = if theme_changing { usize::MAX } else if reveal_extra_blur > 0.25 { 12 } else { 2 };
 
         let vocal_max_w = (right_col.w * 0.85).max(180.0); // Specs.vocalGroupWidthCoefficient = 0.85 (+496)
         let max_w_q = vocal_max_w.round().clamp(120.0, 2400.0) as u16;
@@ -3461,7 +3481,7 @@ impl LyricsViewState {
         // PASS 1 (Clip/Layer Depth == 0!):
         // - O(1) float frustum culling using pre-cached `total_h` (zero DirectWrite calls!)
         // - Pre-warm blurred depth-of-field bitmaps ONLY for actually blurred non-vector lines
-        //   (budgeted to max 2 GPU blur bakes/frame steady-state, up to 12 during 0.46s reveal!)
+        //   (max 2/frame steady-state, up to 12 during reveal, all visible rows during theme fades).
         // - Bake per-character/word glyph emission into `active_glow_slots[0..2]` only when units glow
         for i in 0..lyr.lines.len() {
             let line = &lyr.lines[i];
@@ -3600,7 +3620,8 @@ impl LyricsViewState {
                         | ((by_word as u8) << 5)
                         | ((latin_float_on as u8) << 6);
                     let gc = self.glow_slot_cache[slot];
-                    let can_reuse_baked_glow = gc.valid
+                    let can_reuse_baked_glow = !theme_changing
+                        && gc.valid
                         && gc.line_idx == i
                         && gc.content_hash == lyr_content_hash
                         && gc.max_w_q == max_w_q
@@ -3753,7 +3774,7 @@ impl LyricsViewState {
                     base_x + (d as f32) * 20.0,
                     dots_y + 16.0 + wave,
                     rad,
-                    Color::rgba(255, 255, 255, alpha),
+                    lyrics_ink(r.theme(), alpha),
                 );
             }
         }
@@ -3782,7 +3803,7 @@ impl LyricsViewState {
                     r.fill_rounded_rect(
                         hit_pill,
                         16.0,
-                        Color::rgba(255, 255, 255, 0.08 * col_alpha * reveal_opacity_mul),
+                        lyrics_ink(r.theme(), 0.08 * col_alpha * reveal_opacity_mul),
                     );
                 }
                 let seek_target = (line.start_sec - self.sync_offset_sec).max(0.0);
@@ -3811,7 +3832,7 @@ impl LyricsViewState {
             r.set_transform(&line_xform);
 
             let dist = (i as isize - anchor_idx as isize).unsigned_abs();
-            let inactive_base_alpha = if is_hov {
+            let dark_inactive_alpha = if is_hov {
                 0.85 // `Specs.highlightLabelAlpha = 0.85` (+432)
             } else if user_scrolling {
                 0.62 // `Specs.deselectedScrollTextColor` unblurs & brightens on manual scroll!
@@ -3824,6 +3845,9 @@ impl LyricsViewState {
                     _ => 0.14,
                 }
             };
+            let inactive_base_alpha = r.theme().mix_scalar(
+                dark_inactive_alpha, if is_hov { 0.85 } else { 0.68 },
+            );
 
             // Exclusive single-layer rendering: NEVER draw blurred Layer A and lifted/scaled Layer B
             // simultaneously so there is zero double-layer ghosting ("露馅")!
@@ -3849,14 +3873,14 @@ impl LyricsViewState {
                         &cl.main_layout,
                         pl.origin_x,
                         pl.screen_y,
-                        Color::rgba(255, 255, 255, draw_a),
+                        lyrics_ink(r.theme(), draw_a),
                     );
                     if let Some(ref bg_lay) = cl.bg_layout {
                         r.draw_text_layout_subpixel(
                             bg_lay,
                             pl.origin_x,
                             pl.screen_y + cl.bg_dy,
-                            Color::rgba(255, 255, 255, draw_a * 0.72),
+                            lyrics_ink(r.theme(), r.theme().mix_scalar(draw_a * 0.72, draw_a.max(0.60 * line_vis_alpha))),
                         );
                     }
                     if let Some(ref tr_lay) = cl.trans_layout {
@@ -3864,7 +3888,7 @@ impl LyricsViewState {
                             tr_lay,
                             pl.origin_x,
                             pl.screen_y + cl.tr_dy,
-                            Color::rgba(255, 255, 255, draw_a * 0.68),
+                            lyrics_ink(r.theme(), r.theme().mix_scalar(draw_a * 0.68, draw_a.max(0.60 * line_vis_alpha))),
                         );
                     }
                 }
@@ -3889,9 +3913,9 @@ impl LyricsViewState {
                 let sung_a =
                     (inactive_base_alpha + (0.99 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
                 let up_a =
-                    (inactive_base_alpha + (0.40 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
-                let sung_col = Color::rgba(255, 255, 255, sung_a);
-                let up_col = Color::rgba(255, 255, 255, up_a);
+                    (inactive_base_alpha + (r.theme().mix_scalar(0.40, 0.64) - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
+                let sung_col = lyrics_ink(r.theme(), sung_a);
+                let up_col = lyrics_ink(r.theme(), up_a);
                 let main_units = line.units_for_mode(by_word);
                 let main_cells = if by_word {
                     &cl.word_cjk_cells
@@ -3945,8 +3969,8 @@ impl LyricsViewState {
                     let bg_up_a =
                         (inactive_base_alpha * 0.72 + (0.24 - inactive_base_alpha * 0.72) * pl.active_w)
                             * line_vis_alpha;
-                    let bg_sung = Color::rgba(255, 255, 255, bg_sung_a);
-                    let bg_up = Color::rgba(255, 255, 255, bg_up_a);
+                    let bg_sung = lyrics_ink(r.theme(), r.theme().mix_scalar(bg_sung_a, bg_sung_a.max(0.60 * line_vis_alpha)));
+                    let bg_up = lyrics_ink(r.theme(), r.theme().mix_scalar(bg_up_a, bg_up_a.max(0.60 * line_vis_alpha)));
                     let bg_units = line.bg_units_for_mode(by_word);
                     let bg_cells = if by_word {
                         &cl.bg_word_cjk_cells
@@ -4000,7 +4024,7 @@ impl LyricsViewState {
                         tr_lay,
                         pl.origin_x,
                         pl.screen_y + cl.tr_dy,
-                        Color::rgba(255, 255, 255, tr_alpha),
+                        lyrics_ink(r.theme(), r.theme().mix_scalar(tr_alpha, tr_alpha.max(0.60 * line_vis_alpha))),
                     );
                 }
             }
@@ -4025,7 +4049,7 @@ impl LyricsViewState {
                         RectF::new(credit_x, credit_y, vocal_max_w, 48.0),
                         (trans_font_sz * 0.92).clamp(13.5, 22.0),
                         500,
-                        Color::rgba(255, 255, 255, 0.38 * col_alpha * reveal_opacity_mul),
+                        lyrics_ink(r.theme(), r.theme().mix_scalar(0.38, 0.60) * col_alpha * reveal_opacity_mul),
                         TextAlign::Left,
                         false,
                         true,
@@ -4072,7 +4096,7 @@ impl LyricsViewState {
                     layout,
                     local_x,
                     local_y,
-                    Color::rgba(255, 255, 255, 0.28 * active_w),
+                    lyrics_ink(r.theme(), 0.28 * active_w),
                 );
                 return (0.22 * active_w, true, 0.5);
             }
@@ -4217,7 +4241,7 @@ impl LyricsViewState {
                             layout,
                             local_x,
                             local_y,
-                            Color::rgba(255, 255, 255, body_a * active_w),
+                            lyrics_ink(r.theme(), body_a * active_w),
                         );
                         r.pop_clip();
                     }
@@ -4916,7 +4940,7 @@ impl LyricsViewState {
             RectF::new(col_x + 4.0, right_col.y + 4.0, col_w - 110.0, 32.0),
             title_sz,
             700,
-            Color::rgba(255, 255, 255, 0.96 * col_alpha),
+            lyrics_ink(r.theme(), 0.96 * col_alpha),
             TextAlign::Left,
             true,
             false,
@@ -4927,14 +4951,14 @@ impl LyricsViewState {
             RectF::new(col_x + col_w - 112.0, right_col.y + 8.0, 108.0, 26.0),
             12.8,
             500,
-            Color::rgba(255, 255, 255, 0.52 * col_alpha),
+            lyrics_ink(r.theme(), r.theme().mix_scalar(0.52, 0.60) * col_alpha),
             TextAlign::Right,
             true,
             false,
         );
         r.fill_rect(
             RectF::new(col_x + 2.0, right_col.y + header_h - 4.0, col_w - 4.0, 1.0),
-            Color::rgba(255, 255, 255, 0.11 * col_alpha),
+            lyrics_overlay(r.theme(), 0.11 * col_alpha),
         );
 
         let list_rect = RectF::new(
@@ -4958,14 +4982,14 @@ impl LyricsViewState {
                     ic_sz,
                     ic_sz,
                 ),
-                Color::rgba(255, 255, 255, 0.30 * col_alpha),
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.30, 0.60) * col_alpha),
             );
             r.draw_text(
                 "当前待播清单为空",
                 RectF::new(list_rect.x, list_rect.center_y() + 2.0, list_rect.w, 26.0),
                 15.0,
                 600,
-                Color::rgba(255, 255, 255, 0.56 * col_alpha),
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.56, 0.60) * col_alpha),
                 TextAlign::Center,
                 true,
                 false,
@@ -5067,16 +5091,16 @@ impl LyricsViewState {
 
             if is_cur {
                 let bg_a = if is_hov { 0.20 } else { 0.15 };
-                r.fill_rounded_rect(row, 12.0, Color::rgba(255, 255, 255, bg_a * col_alpha));
+                r.fill_rounded_rect(row, 12.0, lyrics_overlay(r.theme(), bg_a * col_alpha));
                 r.stroke_rounded_rect(
                     row,
                     12.0,
-                    Color::rgba(255, 255, 255, 0.14 * col_alpha),
+                    lyrics_overlay(r.theme(), 0.14 * col_alpha),
                     1.0,
                 );
             } else if is_hov {
                 let hov_a = if mouse_down { 0.15 } else { 0.095 };
-                r.fill_rounded_rect(row, 12.0, Color::rgba(255, 255, 255, hov_a * col_alpha));
+                r.fill_rounded_rect(row, 12.0, lyrics_overlay(r.theme(), hov_a * col_alpha));
             }
 
             // Album thumbnail (42x42 rounded)
@@ -5096,12 +5120,12 @@ impl LyricsViewState {
                 r.fill_rounded_rect(
                     thumb_rect,
                     thumb_r,
-                    Color::rgba(255, 255, 255, 0.10 * col_alpha),
+                    lyrics_overlay(r.theme(), 0.10 * col_alpha),
                 );
                 r.draw_icon(
                     SfIcon::MusicNote,
                     thumb_rect.inset(11.0, 11.0),
-                    Color::rgba(255, 255, 255, 0.42 * col_alpha),
+                    lyrics_ink(r.theme(), r.theme().mix_scalar(0.42, 0.60) * col_alpha),
                 );
             }
             if is_cur {
@@ -5119,7 +5143,7 @@ impl LyricsViewState {
             r.stroke_rounded_rect(
                 thumb_rect,
                 thumb_r,
-                Color::rgba(255, 255, 255, 0.12 * col_alpha),
+                lyrics_overlay(r.theme(), 0.12 * col_alpha),
                 1.0,
             );
 
@@ -5127,9 +5151,9 @@ impl LyricsViewState {
             let dur_x = row.right() - dur_w - 10.0;
             if tr.duration_sec > 0.5 {
                 let dur_col = if is_cur {
-                    Color::rgba(255, 255, 255, 0.88 * col_alpha)
+                    lyrics_ink(r.theme(), 0.88 * col_alpha)
                 } else {
-                    Color::rgba(255, 255, 255, 0.48 * col_alpha)
+                    lyrics_ink(r.theme(), r.theme().mix_scalar(0.48, 0.60) * col_alpha)
                 };
                 r.draw_mono_text(
                     &format_mmss(tr.duration_sec),
@@ -5146,14 +5170,14 @@ impl LyricsViewState {
             let text_x = thumb_rect.right() + 12.0;
             let text_w = (dur_x - text_x - 8.0).max(64.0);
             let title_col = if is_cur {
-                Color::rgba(255, 255, 255, 1.0 * col_alpha)
+                lyrics_ink(r.theme(), 1.0 * col_alpha)
             } else {
-                Color::rgba(255, 255, 255, 0.92 * col_alpha)
+                lyrics_ink(r.theme(), 0.92 * col_alpha)
             };
             let artist_col = if is_cur {
-                Color::rgba(255, 255, 255, 0.78 * col_alpha)
+                lyrics_ink(r.theme(), 0.78 * col_alpha)
             } else {
-                Color::rgba(255, 255, 255, 0.56 * col_alpha)
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.56, 0.60) * col_alpha)
             };
             r.draw_text(
                 &tr.name,
@@ -5201,12 +5225,12 @@ impl LyricsViewState {
             r.fill_rounded_rect(
                 RectF::new(sb_x, list_rect.y + 4.0, 3.8, track_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.08 * col_alpha),
+                lyrics_ink(r.theme(), 0.08 * col_alpha),
             );
             r.fill_rounded_rect(
                 RectF::new(sb_x, thumb_y, 3.8, thumb_h),
                 2.0,
-                Color::rgba(255, 255, 255, 0.36 * col_alpha),
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.36, 0.60) * col_alpha),
             );
         }
     }
@@ -5266,8 +5290,8 @@ impl LyricsViewState {
             pill,
             pill_h * 0.5,
             14.0,
-            Color::rgba(22, 24, 30, 0.28),
-            Theme::GLASS_RIM_LIGHT,
+            r.theme().mix_color(Color::rgba(22, 24, 30, 0.28), Theme::light().glass_regular_fill),
+            r.theme().glass_rim_light,
             glass_off,
         );
 
@@ -5291,11 +5315,11 @@ impl LyricsViewState {
                 } else {
                     0.24
                 };
-                r.fill_rounded_rect(br, btn_h * 0.5, Color::rgba(255, 255, 255, fill_a));
-                r.stroke_rounded_rect(br, btn_h * 0.5, Color::rgba(255, 255, 255, 0.28), 1.0);
+                r.fill_rounded_rect(br, btn_h * 0.5, lyrics_overlay(r.theme(), fill_a));
+                r.stroke_rounded_rect(br, btn_h * 0.5, lyrics_overlay(r.theme(), 0.28), 1.0);
             } else if is_hov {
                 let hov_a = if mouse_down { 0.20 } else { 0.14 };
-                r.fill_rounded_rect(br, btn_h * 0.5, Color::rgba(255, 255, 255, hov_a));
+                r.fill_rounded_rect(br, btn_h * 0.5, lyrics_overlay(r.theme(), hov_a));
             }
 
             let ic_sz = 16.5 * scale;
@@ -5306,11 +5330,11 @@ impl LyricsViewState {
                 ic_sz,
             );
             let ic_col = if active {
-                Color::rgb(255, 255, 255)
+                lyrics_ink(r.theme(), 1.0)
             } else if is_hov {
-                Color::rgba(255, 255, 255, 0.92)
+                lyrics_ink(r.theme(), 0.92)
             } else {
-                Color::rgba(255, 255, 255, 0.56)
+                lyrics_ink(r.theme(), r.theme().mix_scalar(0.56, 0.60))
             };
             r.draw_icon(icon, ic_rect, ic_col);
 
@@ -5356,7 +5380,7 @@ impl LyricsViewState {
                 base_x + (d as f32) * spacing,
                 focal_y + dy * scale,
                 rad * scale,
-                Color::rgba(255, 255, 255, eff_a),
+                lyrics_ink(r.theme(), eff_a),
             );
         }
     }
@@ -5409,7 +5433,7 @@ impl LyricsViewState {
             r.fill_rounded_rect(
                 pill,
                 rad,
-                Color::rgba(255, 255, 255, fill_base_a * vis_alpha),
+                lyrics_overlay(r.theme(), fill_base_a * vis_alpha),
             );
         }
 

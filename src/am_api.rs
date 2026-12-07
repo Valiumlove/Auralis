@@ -169,8 +169,8 @@ fn maybe_trigger_runtime_art_cache_prune(dir: std::path::PathBuf) {
 }
 
 static ART_DISK_DIR: Lazy<Option<std::path::PathBuf>> = Lazy::new(|| {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+    let base = crate::test_sandbox::data_env("LOCALAPPDATA")
+        .or_else(|| crate::test_sandbox::data_env("APPDATA"))
         .map(std::path::PathBuf::from)?;
     let dir = base.join("AM-Light").join("art_cache");
     let _ = std::fs::create_dir_all(&dir);
@@ -758,7 +758,7 @@ pub struct CachedDevToken {
 }
 
 fn dev_token_disk_path() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
+    let appdata = crate::test_sandbox::data_env("APPDATA")?;
     let dir = std::path::PathBuf::from(appdata).join("AMLight");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("dev_token.json"))
@@ -3859,8 +3859,8 @@ fn normalize_cjk_profile_name(raw: &str) -> String {
 pub fn detect_official_am_account() -> OfficialClientAccountInfo {
     let mut info = OfficialClientAccountInfo::default();
 
-    let user_profile = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
-    let local_appdata = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let user_profile = crate::test_sandbox::data_env("USERPROFILE").map(std::path::PathBuf::from);
+    let local_appdata = crate::test_sandbox::data_env("LOCALAPPDATA").map(std::path::PathBuf::from);
 
     // 1. PlayActivityFeed.plist in user's Apple Music Library (`DSID`, `store-front`, `sb-enabled`)
     if let Some(ref home) = user_profile {
@@ -4078,7 +4078,7 @@ pub fn import_legacy_amlight_credentials() -> LegacyAmLightCredentials {
     let mut out = LegacyAmLightCredentials::default();
     let mut candidate_dirs = Vec::new();
     for env_key in ["LOCALAPPDATA", "APPDATA"] {
-        if let Some(base) = std::env::var_os(env_key).map(std::path::PathBuf::from) {
+        if let Some(base) = crate::test_sandbox::data_env(env_key).map(std::path::PathBuf::from) {
             for folder in ["com.local.amlight", "am-light"] {
                 candidate_dirs.push(
                     base.join(folder)

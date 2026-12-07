@@ -715,6 +715,7 @@ pub struct LyricsLineBmpKey {
 }
 
 pub struct CachedLyricsLineBmp {
+    theme_revision: u64,
     pub bitmap: ID2D1Bitmap1,
     pub blurred_bmp: Option<ID2D1Bitmap1>,
     pub blurred_sigma_q: u16,
@@ -1170,7 +1171,45 @@ pub(crate) struct GlassAnimState {
     pub(crate) last_frame: u64,
 }
 
+/// Device-owned semantic brushes. Dynamic artwork/effect colors retain the scratch brush.
+struct BrushSet {
+    solids: Vec<(Color, ID2D1SolidColorBrush)>,
+}
+
+impl BrushSet {
+    fn colors(theme: &Theme) -> [Color; 19] {
+        [theme.bg_base, theme.bg_sidebar, theme.bg_card, theme.bg_card_hover,
+         theme.bg_tertiary, theme.bg_settings, theme.bg_settings_card,
+         theme.text_primary, theme.text_secondary, theme.text_muted,
+         theme.divider, theme.accent, theme.accent_hover, theme.shadow,
+         theme.card_border, theme.sidebar_pill, theme.sidebar_selected,
+         theme.glass_regular_fill, theme.glass_opaque_fallback]
+    }
+
+    fn new(dc: &ID2D1DeviceContext, theme: &Theme) -> windows::core::Result<Self> {
+        let mut solids = Vec::with_capacity(19);
+        for color in Self::colors(theme) {
+            let brush = unsafe { dc.CreateSolidColorBrush(&to_d2d_color(color), None)? };
+            solids.push((color, brush));
+        }
+        Ok(Self { solids })
+    }
+
+    fn apply_theme(&mut self, theme: &Theme) {
+        for ((stored, brush), color) in self.solids.iter_mut().zip(Self::colors(theme)) {
+            unsafe { brush.SetColor(&to_d2d_color(color)); }
+            *stored = color;
+        }
+    }
+}
+
 pub struct D2DRenderer {
+    theme: Theme,
+    theme_revision: u64,
+    theme_transitioning: bool,
+    theme_palette_changed: bool,
+    hwnd: HWND,
+    brushes: BrushSet,
     pub d2d_factory: ID2D1Factory1,
     d3d_device: ID3D11Device,
     d3d_video_support: bool,
@@ -2455,7 +2494,14 @@ impl D2DRenderer {
                 dc.CreateLinearGradientBrush(&props, None, &coll).ok()
             });
 
+            let brushes = BrushSet::new(&dc, &Theme::dark()).map_err(|e| e.to_string())?;
             let mut renderer = Self {
+                theme: Theme::dark(),
+                theme_revision: 0,
+                theme_transitioning: false,
+                theme_palette_changed: false,
+                hwnd,
+                brushes,
                 d2d_factory,
                 d3d_device,
                 d3d_video_support,
@@ -2661,6 +2707,75 @@ impl D2DRenderer {
         }
     }
 
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn is_theme_transitioning(&self) -> bool {
+        self.theme_transitioning || self.theme_palette_changed
+    }
+
+    /// Apply once at the beginning of a frame; no device or window is recreated.
+    pub fn apply_theme(&mut self, theme: &Theme) {
+        self.apply_theme_frame(theme, false);
+    }
+
+    /// Update palette resources in place; retain reusable offscreen allocations throughout a fade.
+    pub fn apply_theme_frame(&mut self, theme: &Theme, transitioning: bool) {
+        let was_transitioning = self.theme_transitioning;
+        self.theme_transitioning = transitioning;
+        self.theme_palette_changed = self.theme != *theme;
+        if self.theme == *theme {
+            if was_transitioning && !transitioning {
+                self.invalidate_dirty_history_full();
+            }
+            return;
+        }
+        let chrome_changed = self.theme.is_light != theme.is_light;
+        self.theme = *theme;
+        self.theme_revision = self.theme_revision.wrapping_add(1);
+        self.brushes.apply_theme(theme);
+        self.linear_grad_cache.borrow_mut().clear();
+        self.radial_glow_cache.borrow_mut().clear();
+        self.rebuild_theme_gradients();
+        // Cached lyric lines track their own palette revision and repaint retained bitmaps.
+        // Mesh/glass inputs need new content, not new surfaces.
+        self.mesh_last_bake_at = None;
+        self.invalidate_glass_snapshot_cache();
+        self.invalidate_dirty_history_full();
+        if chrome_changed { unsafe {
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+            let dark = i32::from(!theme.is_light);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const i32 as *const c_void, std::mem::size_of::<i32>() as u32);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+        } }
+    }
+
+    fn rebuild_theme_gradients(&mut self) {
+        let rim = |alpha: f32| {
+            self.theme.mix_color(Color::rgba(255, 255, 255, alpha),
+                Theme::light().card_border.with_alpha(alpha * 0.22))
+        };
+        let make = |colors: &[(f32, Color)], end: (f32, f32)| {
+            let stops: Vec<_> = colors.iter().map(|(position, color)| D2D1_GRADIENT_STOP {
+                position: *position, color: to_d2d_color(*color),
+            }).collect();
+            unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(&self.dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    .ok().and_then(|stops| self.dc.CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt2(0.0, 0.0), endPoint: pt2(end.0, end.1) },
+                        None, &stops).ok())
+            }
+        };
+        self.glass_vrim_brush = make(&[(0.0, rim(0.44)), (0.18, rim(0.14)), (0.5, rim(0.06)), (0.82, rim(0.14)), (1.0, rim(0.34))], (0.0, 64.0));
+        self.glass_vrim_hover_brush = make(&[(0.0, rim(0.58)), (0.18, rim(0.20)), (0.5, rim(0.09)), (0.82, rim(0.20)), (1.0, rim(0.46))], (0.0, 64.0));
+        let gleam_bottom = self.theme.mix_color(Color::rgba(244, 249, 255, 0.14),
+            Theme::light().card_border.with_alpha(0.14 * 0.22));
+        self.glass_inner_gleam_brush = make(&[(0.0, rim(0.22)), (0.15, rim(0.0)), (0.85, rim(0.0)), (1.0, gleam_bottom)], (0.0, 64.0));
+        self.window_rim_brush = make(&[(0.0, rim(0.30)), (0.48, rim(0.09)), (1.0, rim(0.20))], (1200.0, 800.0));
+    }
+
     pub fn mf_dxgi_device_manager(&self) -> Option<IMFDXGIDeviceManager> {
         self.mf_dxgi_device_manager.clone()
     }
@@ -2792,7 +2907,10 @@ impl D2DRenderer {
             return true;
         }
         self.mesh_last_bake_at
-            .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
+            .map(|t| {
+                crate::test_sandbox::mesh_bake_now().saturating_duration_since(t)
+                    >= std::time::Duration::from_millis(33)
+            })
             .unwrap_or(true)
     }
 
@@ -3794,6 +3912,9 @@ impl D2DRenderer {
 
     #[inline]
     fn brush(&self, color: Color) -> &ID2D1SolidColorBrush {
+        if let Some((_, brush)) = self.brushes.solids.iter().find(|(token, _)| *token == color) {
+            return brush;
+        }
         unsafe {
             self.solid_brush.SetColor(&to_d2d_color(color));
         }
@@ -4023,19 +4144,19 @@ impl D2DRenderer {
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: ba },
+                    color: to_d2d_color(self.theme.mix_color(Color::rgba(255, 255, 255, ba), Theme::light().text_primary.with_alpha(ba))),
                 },
                 D2D1_GRADIENT_STOP {
                     position: t_mid,
-                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: mid_a },
+                    color: to_d2d_color(self.theme.mix_color(Color::rgba(255, 255, 255, mid_a), Theme::light().text_primary.with_alpha(mid_a))),
                 },
                 D2D1_GRADIENT_STOP {
                     position: t_peak,
-                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: pa },
+                    color: to_d2d_color(self.theme.mix_color(Color::rgba(255, 255, 255, pa), Theme::light().text_primary.with_alpha(pa))),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: fa },
+                    color: to_d2d_color(self.theme.mix_color(Color::rgba(255, 255, 255, fa), Theme::light().text_primary.with_alpha(fa))),
                 },
             ];
             let coll = ID2D1RenderTarget::CreateGradientStopCollection(
@@ -4766,8 +4887,18 @@ impl D2DRenderer {
                     if hovered { 0.15 } else { 0.06 },
                 ),
             };
+            let light_flat = {
+                let light = Theme::light();
+                match variant {
+                    GlassBtnVariant::Regular | GlassBtnVariant::Subtle => light.bg_card.lerp(light.bg_card_hover.over(light.bg_card), if is_down { 1.0 } else { hover_t }),
+                    GlassBtnVariant::Tinted(tint) => tint.with_alpha(if is_down { 0.20 } else { 0.12 + hover_t * 0.04 }).over(light.bg_card),
+                    GlassBtnVariant::ProminentLight => light.hero_play_bg.lerp(light.bg_card, if is_down { 0.02 } else { hover_t * 0.10 }),
+                }
+            };
+            let flat = self.theme.mix_color(flat, light_flat);
             self.fill_rounded_rect(r, rad, flat);
-            self.stroke_rounded_rect(r, rad, Color::rgba(255, 255, 255, rim_a), 1.0);
+            let rim = self.theme.mix_color(Color::rgba(255, 255, 255, rim_a), Theme::light().card_border);
+            self.stroke_rounded_rect(r, rad, rim, 1.0);
             return;
         }
 
@@ -4852,6 +4983,22 @@ impl D2DRenderer {
             }
         };
 
+        let (light_top, light_bot) = {
+            let light = Theme::light();
+            if matches!(variant, GlassBtnVariant::ProminentLight) {
+                let top = light.hero_play_bg.lerp(light.bg_card, hover_t * 0.10);
+                (top, light.hero_play_bg)
+            } else if let GlassBtnVariant::Tinted(tint) = variant {
+                let top = tint.with_alpha(0.10 + hover_t * 0.04 + press_t * 0.04).over(light.bg_card);
+                let bottom = tint.with_alpha(0.14 + hover_t * 0.04 + press_t * 0.04).over(light.bg_card);
+                (top, bottom)
+            } else {
+                let body = light.bg_card;
+                let hover = light.bg_card_hover.over(body);
+                (body.lerp(hover, hover_t).with_alpha(0.88), light.bg_base.lerp(hover, hover_t).with_alpha(0.94))
+            }
+        };
+        let (c_top, c_bot) = (self.theme.mix_color(c_top, light_top), self.theme.mix_color(c_bot, light_bot));
         self.fill_linear_gradient_rect(r, rad, r.x, r.y, r.x, r.bottom(), c_top, c_bot);
 
         // 3. Smooth Cursor-Tracking Luminous Optical Caustic Glow (cached unit-alpha brush!)
@@ -6974,10 +7121,13 @@ impl D2DRenderer {
         }
         let rad = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
         if reduce_transparency || self.blur_effect.is_none() || self.target_bitmap.is_none() {
-            self.fill_rounded_rect(rect, rad, Color::rgba(30, 30, 36, 0.96));
-            self.stroke_rounded_rect(rect, rad, Color::rgba(255, 255, 255, 0.10), 1.0);
+            let fill = self.theme.mix_color(Color::rgba(30, 30, 36, 0.96), Theme::light().glass_opaque_fallback);
+            let rim = self.theme.mix_color(Color::rgba(255, 255, 255, 0.10), Theme::light().card_border);
+            self.fill_rounded_rect(rect, rad, fill);
+            self.stroke_rounded_rect(rect, rad, rim, 1.0);
             return;
         }
+        let tint = self.theme.mix_color(tint, Theme::light().glass_regular_fill.with_alpha(tint.a.max(0.86)));
 
         let blend = self.glass_refraction_blend.clamp(0.0, 1.0);
         let refracted_drawn = if blend > 0.01 {
@@ -6993,12 +7143,12 @@ impl D2DRenderer {
         }
 
         // Frosted translucent fallback target used smoothly during 250ms adaptive degradation (`blend -> 0.0`)
-        let frost_top = tint
+        let frost_top = self.theme.mix_color(tint
             .lerp(Color::rgb(24, 26, 34), 0.45)
-            .with_alpha(tint.a.clamp(0.68, 0.84));
-        let frost_bot = tint
+            .with_alpha(tint.a.clamp(0.68, 0.84)), Theme::light().bg_card.with_alpha(0.94));
+        let frost_bot = self.theme.mix_color(tint
             .lerp(Color::rgb(14, 16, 22), 0.45)
-            .with_alpha((tint.a + 0.10).clamp(0.76, 0.90));
+            .with_alpha((tint.a + 0.10).clamp(0.76, 0.90)), Theme::light().bg_base.with_alpha(0.96));
 
         if refracted_drawn {
             // Crystal-clear iPadOS 26 translucent glaze: honors restrained `tint.a` (~0.16..0.24
@@ -7042,7 +7192,7 @@ impl D2DRenderer {
                 frost_bot,
             );
         } else {
-            self.fill_rounded_rect(rect, rad, Theme::GLASS_OPAQUE_FALLBACK);
+            self.fill_rounded_rect(rect, rad, self.theme.glass_opaque_fallback);
         }
 
         // Strictly VERTICAL top & bottom iPadOS 26 specular rim highlights (cached brushes!)
@@ -8125,7 +8275,7 @@ impl D2DRenderer {
                 layout,
                 origin_x,
                 origin_y,
-                Color::rgba(255, 255, 255, peak_a),
+                self.theme.mix_color(Color::rgba(255, 255, 255, peak_a), Theme::light().text_primary.with_alpha(peak_a)),
             );
             self.pop_clip();
             return;
@@ -8606,9 +8756,12 @@ impl D2DRenderer {
         let scale = self.effective_lyrics_blur_scale();
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
             if (existing.scale - scale).abs() < 0.01 {
-                return;
+                if existing.theme_revision == self.theme_revision {
+                    return;
+                }
+            } else {
+                self.lyrics_bmp_cache.remove(&key);
             }
-            self.lyrics_bmp_cache.remove(&key);
         }
         if self.target_bitmap.is_none() {
             return;
@@ -8631,7 +8784,12 @@ impl D2DRenderer {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let Ok(bmp) = self.dc.CreateBitmap(
+            let retained = self.lyrics_bmp_cache.get_peek(&key).and_then(|entry| {
+                let size = entry.bitmap.GetPixelSize();
+                (size.width == px_w && size.height == px_h).then(|| entry.bitmap.clone())
+            });
+            let bmp = if let Some(bitmap) = retained { bitmap } else {
+                let Ok(bitmap) = self.dc.CreateBitmap(
                 D2D_SIZE_U {
                     width: px_w,
                     height: px_h,
@@ -8641,6 +8799,8 @@ impl D2DRenderer {
                 &props,
             ) else {
                 return;
+            };
+                bitmap
             };
 
             let scale_xf = Matrix3x2 {
@@ -8672,7 +8832,7 @@ impl D2DRenderer {
                 main_layout,
                 pad_dip,
                 pad_dip,
-                Color::rgba(255, 255, 255, 1.0),
+                self.theme.mix_color(Color::rgba(255, 255, 255, 1.0), Theme::light().text_primary.with_alpha(1.0)),
             );
 
             if let Some((bg_lay, bg_dy)) = bg_layout {
@@ -8697,7 +8857,7 @@ impl D2DRenderer {
                     bg_lay,
                     pad_dip,
                     pad_dip + bg_dy,
-                    Color::rgba(255, 255, 255, 0.72),
+                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary),
                 );
                 self.dc.SetTransform(&scale_xf);
             }
@@ -8707,7 +8867,7 @@ impl D2DRenderer {
                     tr_lay,
                     pad_dip,
                     pad_dip + tr_dy,
-                    Color::rgba(255, 255, 255, 0.68),
+                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary),
                 );
             }
 
@@ -8724,12 +8884,14 @@ impl D2DRenderer {
             self.resume_dirty_clip();
 
             let max_lines = if self.aggressive_memory_release { 18 } else { 44 };
+            let retained_blur = self.lyrics_bmp_cache.get_peek(&key).and_then(|entry| entry.blurred_bmp.clone());
             self.lyrics_bmp_cache.insert(
                 key,
                 CachedLyricsLineBmp {
+                    theme_revision: self.theme_revision,
                     bitmap: bmp,
-                    blurred_bmp: None,
-                    blurred_sigma_q: 0,
+                    blurred_bmp: retained_blur,
+                    blurred_sigma_q: u16::MAX,
                     dip_w,
                     dip_h,
                     pad_dip,
@@ -10045,7 +10207,10 @@ impl D2DRenderer {
                 || self.mesh_last_free_blur != free_blur
                 || self
                     .mesh_last_bake_at
-                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(33))
+                    .map(|t| {
+                        crate::test_sandbox::mesh_bake_now().saturating_duration_since(t)
+                            >= std::time::Duration::from_millis(33)
+                    })
                     .unwrap_or(true);
 
             let (Some(ref src_bmp), Some(ref out_bmp), Some(ref blur)) = (
@@ -10062,9 +10227,9 @@ impl D2DRenderer {
                 self.dc.SetDpi(96.0, 96.0);
                 self.dc.SetTransform(&Matrix3x2::identity());
 
-                let base = palette[0]
-                    .lerp(palette[2], 0.40)
-                    .lerp(Color::rgb(10, 10, 16), 0.44);
+                let base = self.theme.mix_color(
+                    palette[0].lerp(palette[2], 0.40).lerp(Color::rgb(10, 10, 16), 0.44),
+                    Theme::light().album_background(palette[0].lerp(palette[2], 0.40)));
                 self.dc.Clear(Some(&to_d2d_color(base)));
 
                 let full_mesh_rc = D2D_RECT_F {
@@ -10251,11 +10416,12 @@ impl D2DRenderer {
 
                 let blur_input: ID2D1Image = if let Some(ref vib) = self.mesh_vibrancy_effect {
                     vib.SetInput(0, src_bmp, true);
-                    let mb = if free_blur {
-                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.44, 1.06, 0.010))
-                    } else {
-                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.38, 1.03, 0.005))
-                    };
+                    // Interpolate effect parameters as well as the surface tokens.
+                    let (sat, gain, lift) = if free_blur { (1.44, 1.06, 0.010) } else { (1.38, 1.03, 0.005) };
+                    let mb = mat5x4_bytes(Self::build_glass_vibrancy_matrix(
+                        self.theme.mix_scalar(sat, 0.20),
+                        self.theme.mix_scalar(gain, 0.60),
+                        self.theme.mix_scalar(lift, 0.20)));
                     let _ = vib.SetValue(
                         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
                         D2D1_PROPERTY_TYPE_BLOB,
@@ -10306,7 +10472,7 @@ impl D2DRenderer {
                 }
                 self.dc.SetTransform(&Matrix3x2::identity());
                 self.resume_dirty_clip();
-                self.mesh_last_bake_at = Some(std::time::Instant::now());
+                self.mesh_last_bake_at = Some(crate::test_sandbox::mesh_bake_now());
                 self.mesh_last_art_stem = stem;
                 self.mesh_last_free_blur = free_blur;
                 self.mesh_aurora_bake_seq = self.mesh_aurora_bake_seq.wrapping_add(1);
@@ -10319,10 +10485,13 @@ impl D2DRenderer {
                 right: MESH_F - 16.0,
                 bottom: MESH_F - 16.0,
             };
+            if self.theme.light_mix > 0.0 {
+                self.fill_rect(win_rect, self.theme.bg_base.with_alpha(self.theme.light_mix));
+            }
             self.dc.DrawBitmap(
                 out_bmp,
                 Some(&to_d2d_rect(win_rect)),
-                1.0,
+                self.theme.mix_scalar(1.0, 0.15),
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 Some(&crop_src),
                 None,
@@ -10800,7 +10969,7 @@ impl D2DRenderer {
                 self.fill_rounded_rect(
                     rect,
                     radius,
-                    Theme::BG_ELEVATED.with_alpha(reflection_alpha * 0.35),
+                    self.theme.bg_card.with_alpha(reflection_alpha * 0.35),
                 );
             }
             self.pop_clip();
@@ -10815,8 +10984,8 @@ impl D2DRenderer {
                 fade_r.y,
                 fade_r.x,
                 fade_r.bottom(),
-                Color::rgba(14, 14, 18, 0.30),
-                Color::rgba(14, 14, 18, 1.0),
+                self.theme.mix_color(Color::rgba(14, 14, 18, 0.30), Theme::light().bg_base.with_alpha(0.30)),
+                self.theme.mix_color(Color::rgba(14, 14, 18, 1.0), Theme::light().bg_base.with_alpha(1.0)),
             );
         }
 
@@ -10834,11 +11003,11 @@ impl D2DRenderer {
             .filter(|u| !u.is_empty())
             .is_some_and(|u| self.draw_rounded_artwork(u, is_center, rect, radius, 1.0));
         if !drew {
-            self.fill_rounded_rect(rect, radius, Theme::BG_ELEVATED);
+            self.fill_rounded_rect(rect, radius, self.theme.bg_card);
             self.draw_icon(
                 SfIcon::Albums,
                 rect.inset(rect.w * 0.32, rect.h * 0.32),
-                Theme::TEXT_MUTED,
+                self.theme.text_muted,
             );
         }
         if dim_alpha > 0.01 {
@@ -10892,7 +11061,7 @@ impl D2DRenderer {
         let fade_mul = if let Some(t0) = art.fade_in_start {
             let u = (t0.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
             if u < 0.999 {
-                self.fill_rounded_rect(rect, radius, Theme::BG_ELEVATED);
+                self.fill_rounded_rect(rect, radius, self.theme.bg_card);
                 let inv = 1.0 - u;
                 0.08 + 0.92 * (1.0 - inv * inv * inv)
             } else {
@@ -12551,6 +12720,139 @@ mod tests {
         };
         let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
         (hwnd, renderer)
+    }
+
+    #[test]
+    fn theme_switch_updates_brushes_in_place_and_roundtrips_pixels() {
+        let (hwnd, mut renderer) = artwork_working_set_test_renderer();
+        let dwm_dark_mode = || {
+            use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+            let mut value = -1i32;
+            unsafe {
+                DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&mut value as *mut i32).cast(), std::mem::size_of::<i32>() as u32)
+                    .ok().map(|()| value)
+            }
+        };
+        let gradient_signatures = |renderer: &D2DRenderer| {
+            [&renderer.glass_vrim_brush, &renderer.glass_vrim_hover_brush,
+             &renderer.glass_inner_gleam_brush, &renderer.window_rim_brush]
+                .into_iter().map(|brush| brush.as_ref().map(|brush| unsafe {
+                    let stops = brush.GetGradientStopCollection().expect("gradient stops");
+                    let mut values = vec![D2D1_GRADIENT_STOP::default(); stops.GetGradientStopCount() as usize];
+                    stops.GetGradientStops(&mut values);
+                    let mut bits = vec![stops.GetColorInterpolationGamma().0 as u32, stops.GetExtendMode().0 as u32];
+                    for stop in values {
+                        bits.extend([stop.position.to_bits(), stop.color.r.to_bits(), stop.color.g.to_bits(), stop.color.b.to_bits(), stop.color.a.to_bits()]);
+                    }
+                    bits
+                })).collect::<Vec<_>>()
+        };
+        // Render the geometry instead of calling the struct-return COM getters:
+        // GetStartPoint/GetEndPoint on this windows-rs ABI crash on the native host.
+        let draw_gradients = |renderer: &D2DRenderer| {
+            for (index, brush) in [&renderer.glass_vrim_brush, &renderer.glass_vrim_hover_brush,
+                &renderer.glass_inner_gleam_brush, &renderer.window_rim_brush].into_iter().enumerate() {
+                if let Some(brush) = brush {
+                    unsafe { renderer.dc.FillRectangle(&to_d2d_rect(RectF::new(index as f32 * 80.0, 0.0, 80.0, 240.0)), brush); }
+                }
+            }
+        };
+        let original_gradients = gradient_signatures(&renderer);
+        let identities: Vec<_> = renderer.brushes.solids.iter().map(|(_, b)| b.as_raw()).collect();
+        let rect = RectF::new(0.0, 0.0, 320.0, 240.0);
+        renderer.begin_draw(Theme::dark().bg_base);
+        renderer.fill_rect(rect, Theme::dark().bg_card);
+        draw_gradients(&renderer);
+        renderer.end_draw_and_present(false);
+        let original = renderer.readback_backbuffer_bgra().expect("dark readback").2;
+        renderer.apply_theme(&Theme::light());
+        if let Some(value) = dwm_dark_mode() {
+            assert_eq!(value, 0, "supported DWM titlebar attribute did not follow light mode");
+        }
+        for (((stored, brush), expected), original_identity) in renderer.brushes.solids.iter()
+            .zip(BrushSet::colors(&Theme::light())).zip(&identities) {
+            assert_eq!(*stored, expected);
+            assert_eq!(brush.as_raw(), *original_identity, "theme switch recreated a solid brush");
+            let actual = unsafe { brush.GetColor() };
+            assert_eq!((actual.r, actual.g, actual.b, actual.a), (expected.r, expected.g, expected.b, expected.a));
+        }
+        renderer.begin_draw(Theme::light().bg_base);
+        renderer.fill_rect(rect, Theme::light().bg_card);
+        for (x, reduce_transparency) in [(20.0, false), (180.0, true)] {
+            renderer.draw_liquid_glass_button(RectF::new(x, 40.0, 110.0, 50.0), 20.0,
+                GlassBtnVariant::ProminentLight, false, false, (-100.0, -100.0), reduce_transparency);
+        }
+        renderer.draw_cover_flow_sleeve(None, RectF::new(100.0, 110.0, 70.0, 50.0),
+            0.0, 1.0, 0.0, 0.8, false);
+        renderer.end_draw_and_present(false);
+        let light = renderer.readback_backbuffer_bgra().expect("light readback").2;
+        assert_ne!(original, light);
+        for x in [75usize, 235] {
+            let index = (65 * 320 + x) * 4;
+            let background = Color::rgb(light[index + 2], light[index + 1], light[index]);
+            assert!(Theme::light().hero_play_fg.contrast_ratio(background) >= 4.5,
+                "prominent button foreground is unreadable with glass or reduced transparency");
+        }
+        let reflection_floor_index = (194 * 320 + 135) * 4;
+        for channel in &light[reflection_floor_index..reflection_floor_index + 3] {
+            assert!(*channel >= 230, "cover-flow reflection painted a dark floor in light mode");
+        }
+        renderer.apply_theme(&Theme::dark());
+        if let Some(value) = dwm_dark_mode() {
+            assert_eq!(value, 1, "supported DWM titlebar attribute did not follow dark mode");
+        }
+        assert_eq!(original_gradients, gradient_signatures(&renderer), "dark gradient stops/gamma changed after roundtrip");
+        renderer.begin_draw(Theme::dark().bg_base);
+        renderer.fill_rect(rect, Theme::dark().bg_card);
+        draw_gradients(&renderer);
+        renderer.end_draw_and_present(false);
+        assert_eq!(original, renderer.readback_backbuffer_bgra().expect("restored dark readback").2);
+        drop(renderer);
+        unsafe { let _ = DestroyWindow(hwnd); }
+    }
+
+    #[test]
+    fn theme_fade_updates_pixels_and_retains_brush_and_lyric_surfaces() {
+        let (hwnd, mut renderer) = artwork_working_set_test_renderer();
+        let brush_ids: Vec<_> = renderer.brushes.solids.iter().map(|(_, brush)| brush.as_raw()).collect();
+        let (layout, height) = renderer.create_lyrics_text_layout("Theme fade", 24.0, 500, 200.0, TextAlign::Left).unwrap();
+        let key = LyricsLineBmpKey { line_idx: 0, max_w_q: 200, show_trans: false };
+        renderer.begin_draw(Theme::dark().bg_base);
+        renderer.ensure_lyrics_line_bitmap(key, 200.0, height, TextAlign::Left, &layout, None, None);
+        renderer.prepare_lyrics_line_blurred(key, 2.0);
+        renderer.end_draw_and_present(false);
+        let line_id = renderer.lyrics_bmp_cache.get_peek(&key).unwrap().bitmap.as_raw();
+        let blur_id = renderer.lyrics_bmp_cache.get_peek(&key).unwrap().blurred_bmp.as_ref().map(|bitmap| bitmap.as_raw());
+        let mut last_channel = 0;
+        for step in 0..=12 {
+            let t = step as f32 / 12.0;
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let palette = Theme::dark().lerp(&Theme::light(), eased);
+            renderer.apply_theme_frame(&palette, step < 12);
+            assert!(renderer.is_theme_transitioning(), "final changed palette needs one full glyph refresh");
+            renderer.begin_draw(palette.bg_base);
+            renderer.ensure_lyrics_line_bitmap(key, 200.0, height, TextAlign::Left, &layout, None, None);
+            renderer.prepare_lyrics_line_blurred(key, 2.0);
+            renderer.end_draw_and_present(false);
+            let pixels = renderer.readback_backbuffer_bgra().unwrap().2;
+            let channel = pixels[(200 * 320 + 300) * 4];
+            assert!(channel >= last_channel, "theme background flashed backwards during fade");
+            assert!(channel >= 16, "theme fade exposed an empty/black frame");
+            last_channel = channel;
+            for ((_, brush), original_id) in renderer.brushes.solids.iter().zip(&brush_ids) {
+                assert_eq!(brush.as_raw(), *original_id, "fade recreated a semantic brush");
+            }
+            let line = renderer.lyrics_bmp_cache.get_peek(&key).unwrap();
+            assert_eq!(line.bitmap.as_raw(), line_id, "fade reallocated lyric pixels");
+            assert_eq!(line.blurred_bmp.as_ref().map(|bitmap| bitmap.as_raw()), blur_id, "fade reallocated lyric blur pixels");
+            assert_eq!(line.theme_revision, renderer.theme_revision);
+        }
+        renderer.apply_theme_frame(&Theme::light(), false);
+        assert!(!renderer.is_theme_transitioning(), "settled theme kept idle redraw active");
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        drop(renderer);
+        unsafe { let _ = DestroyWindow(hwnd); }
     }
 
     fn seed_twelve_protected_heroes(renderer: &mut D2DRenderer) -> Vec<String> {

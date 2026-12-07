@@ -285,6 +285,7 @@ fn kugou_home_and_browse_reuse_native_sections_with_original_catalog_identities(
 
 #[test]
 fn kugou_song_fallback_route_and_queue_keep_native_identity_across_source_changes() {
+        let _runtime_guard = crate::test_support::lock_runtime();
     assert_eq!(backend_to_u8(PlaybackBackend::KuGou), 8);
     assert_eq!(backend_from_u8(8), PlaybackBackend::KuGou);
     assert_eq!(native_tag_to_backend("kugou"), PlaybackBackend::KuGou);
@@ -418,6 +419,7 @@ fn kugou_playback_handler_preserves_native_timeline_and_releases_loading() {
 
 #[test]
 fn kugou_navigation_rejects_unsupported_routes_and_prunes_cross_source_history() {
+        let _runtime_guard = crate::test_support::lock_runtime();
     let unsupported = [
         PageRoute::Radio,
         PageRoute::LibArtists,

@@ -1345,7 +1345,7 @@ fn find_chromium_browser() -> Option<PathBuf> {
         PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
     ];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local) = crate::test_sandbox::data_env("LOCALAPPDATA") {
         let base = PathBuf::from(local);
         candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
         candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
@@ -1354,8 +1354,8 @@ fn find_chromium_browser() -> Option<PathBuf> {
 }
 
 fn web_profile_dir_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+    let base = crate::test_sandbox::data_env("LOCALAPPDATA")
+        .or_else(|| crate::test_sandbox::data_env("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("AMLight").join("web_am_profile")
@@ -3745,6 +3745,7 @@ mod tests {
 
     #[test]
     fn lifecycle_gen_cancels_inflight_start_check() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let gen_before = current_lifecycle_gen();
         assert!(!is_lifecycle_gen_cancelled(gen_before, gen_before));
 
@@ -4014,6 +4015,7 @@ mod tests {
 
     #[test]
     fn reap_exited_child_skips_while_starting_in_progress() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let mut child = Command::new("cmd.exe")
             .args(["/C", "exit", "0"])
             .stdout(Stdio::null())
@@ -4127,6 +4129,7 @@ mod tests {
 
     #[test]
     fn poll_playback_state_skips_cleanly_while_lifecycle_lock_held_and_preserves_auto_hide() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4197,6 +4200,7 @@ mod tests {
 
     #[test]
     fn control_rejects_non_finite_seek_and_volume_without_mutating_saved_volume() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let prev_vol = get_saved_volume();
         set_saved_volume(0.42);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4225,6 +4229,7 @@ mod tests {
 
     #[test]
     fn hot_ui_reads_use_try_lock_with_cached_fallback_without_blocking() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let seeded_state = SmtcState {
             title: "Fallback Song".to_string(),
             status: "Playing".to_string(),

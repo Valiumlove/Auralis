@@ -8,6 +8,12 @@ use crate::theme::{Color, RectF, Theme};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
+/// Neutral visible ink; content palettes and opacity animation remain independent.
+fn visualizer_ink(theme: &Theme, alpha: f32) -> Color {
+    theme.mix_color(Color::rgba(255, 255, 255, alpha), Color::rgba(0, 0, 0, alpha))
+}
+
+
 /// Maps stereo `(L, R)` samples into an upper-semicircle vector goniometer coordinate `(nx, ny)`
 /// with `ny >= 0.0` and `nx^2 + ny^2 <= 1.0`, folding negative mid across the origin while
 /// preserving stereo panning polarity (`nx < 0` Left, `nx > 0` Right).
@@ -247,6 +253,8 @@ impl Default for VisualizerState {
     fn default() -> Self {
         let mut particles = Vec::with_capacity(56);
         for i in 0..56 {
+            // Preserve the original deterministic visual seed exactly across themes.
+            #[allow(clippy::approx_constant)]
             let seed = (i as f32) * 1.618_034;
             particles.push(OsuParticle {
                 angle: (seed * 2.0 * PI) % (2.0 * PI),
@@ -1098,7 +1106,7 @@ impl VisualizerState {
             RectF::new(area.x + pad, top_y, 120.0, 34.0),
             24.0,
             700,
-            Theme::TEXT_PRIMARY,
+            r.theme().text_primary,
             TextAlign::Left,
             true,
             false,
@@ -1132,7 +1140,7 @@ impl VisualizerState {
                 r.draw_liquid_glass_button(
                     ir,
                     14.0,
-                    GlassBtnVariant::Tinted(Theme::ACCENT_RED),
+                    GlassBtnVariant::Tinted(r.theme().accent),
                     is_hov,
                     mouse_down,
                     hovered_pt,
@@ -1155,9 +1163,9 @@ impl VisualizerState {
                 12.5,
                 if is_sel { 600 } else { 400 },
                 if is_sel || is_hov {
-                    Theme::TEXT_PRIMARY
+                    r.theme().text_primary
                 } else {
-                    Theme::TEXT_SECONDARY
+                    r.theme().text_secondary
                 },
                 TextAlign::Center,
                 true,
@@ -1182,7 +1190,7 @@ impl VisualizerState {
             RectF::new(area.right() - pad - 185.0, top_y, 185.0, 34.0),
             11.5,
             500,
-            Theme::TEXT_MUTED,
+            r.theme().text_muted,
             TextAlign::Right,
             true,
         );
@@ -1255,8 +1263,8 @@ impl VisualizerState {
 
         // --- Card A: Expected Stream Audio Quality (restrained 3-line hierarchy) ---
         let exp_card = RectF::new(body.x, body.y, half_w, top_cards_h);
-        r.fill_rounded_rect(exp_card, 12.0, Theme::BG_ELEVATED);
-        r.stroke_rounded_rect(exp_card, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(exp_card, 12.0, r.theme().bg_card);
+        r.stroke_rounded_rect(exp_card, 12.0, r.theme().divider, 1.0);
 
         let pb_status = if smtc.active {
             smtc.status.as_str()
@@ -1272,9 +1280,9 @@ impl VisualizerState {
         );
 
         let status_col = if exp_status == "Playing" {
-            Theme::SIGNAL_GREEN
+            r.theme().signal_green
         } else {
-            Theme::TEXT_MUTED
+            r.theme().text_muted
         };
         r.draw_text(
             &exp_status,
@@ -1291,7 +1299,7 @@ impl VisualizerState {
             RectF::new(exp_card.x + 14.0, exp_card.y + 30.0, exp_card.w - 28.0, 26.0),
             17.5,
             700,
-            Theme::TEXT_PRIMARY,
+            r.theme().text_primary,
             TextAlign::Left,
             true,
             false,
@@ -1301,7 +1309,7 @@ impl VisualizerState {
             RectF::new(exp_card.x + 14.0, exp_card.y + 59.0, exp_card.w - 28.0, 18.0),
             12.2,
             500,
-            Theme::SIGNAL_CYAN,
+            r.theme().signal_cyan,
             TextAlign::Left,
             true,
         );
@@ -1339,7 +1347,7 @@ impl VisualizerState {
                 pr,
                 10.5,
                 if active {
-                    GlassBtnVariant::Tinted(Theme::ACCENT_RED)
+                    GlassBtnVariant::Tinted(r.theme().accent)
                 } else {
                     GlassBtnVariant::Subtle
                 },
@@ -1354,9 +1362,9 @@ impl VisualizerState {
                 11.0,
                 if active { 600 } else { 400 },
                 if active || is_hov {
-                    Theme::TEXT_PRIMARY
+                    r.theme().text_primary
                 } else {
-                    Theme::TEXT_SECONDARY
+                    r.theme().text_secondary
                 },
                 TextAlign::Center,
                 true,
@@ -1388,9 +1396,9 @@ impl VisualizerState {
                     10.8,
                     500,
                     if dev_hov {
-                        Theme::TEXT_PRIMARY
+                        r.theme().text_primary
                     } else {
-                        Theme::TEXT_SECONDARY
+                        r.theme().text_secondary
                     },
                     TextAlign::Center,
                     true,
@@ -1405,17 +1413,17 @@ impl VisualizerState {
 
         // --- Card B: Actual Detected System Audio Quality (restrained studio layout) ---
         let det_card = RectF::new(exp_card.right() + gap, body.y, half_w, top_cards_h);
-        r.fill_rounded_rect(det_card, 12.0, Theme::BG_ELEVATED);
+        r.fill_rounded_rect(det_card, 12.0, r.theme().bg_card);
         let verdict_accent = if snap.tier_code == "hires_lossless" {
-            Theme::SIGNAL_GREEN
+            r.theme().signal_green
         } else if snap.tier_code.starts_with("lossless") {
-            Theme::SIGNAL_CYAN
+            r.theme().signal_cyan
         } else if snap.tier_code == "narrowband_analyzing" {
-            Theme::SIGNAL_CYAN.lerp(Theme::TEXT_SECONDARY, 0.32)
+            r.theme().signal_cyan.lerp(r.theme().text_secondary, 0.32)
         } else if snap.tier_code.starts_with("lossy") {
-            Theme::SIGNAL_AMBER
+            r.theme().signal_amber
         } else {
-            Theme::TEXT_MUTED
+            r.theme().text_muted
         };
         r.stroke_rounded_rect(det_card, 12.0, verdict_accent.with_alpha(0.32), 1.0);
 
@@ -1461,7 +1469,7 @@ impl VisualizerState {
                 br,
                 10.5,
                 if active_tint {
-                    GlassBtnVariant::Tinted(Theme::SIGNAL_CYAN.with_alpha(0.65))
+                    GlassBtnVariant::Tinted(r.theme().signal_cyan.with_alpha(0.65))
                 } else {
                     GlassBtnVariant::Subtle
                 },
@@ -1475,7 +1483,7 @@ impl VisualizerState {
                 br,
                 10.6,
                 500,
-                Theme::TEXT_PRIMARY,
+                r.theme().text_primary,
                 TextAlign::Center,
                 true,
                 false,
@@ -1491,7 +1499,7 @@ impl VisualizerState {
             RectF::new(det_card.x + 14.0, det_card.y + 30.0, det_card.w - 28.0, 26.0),
             17.5,
             700,
-            Theme::TEXT_PRIMARY,
+            r.theme().text_primary,
             TextAlign::Left,
             true,
             false,
@@ -1533,7 +1541,7 @@ impl VisualizerState {
             RectF::new(det_card.x + 14.0, det_card.bottom() - 26.0, det_card.w - 28.0, 16.0),
             11.0,
             400,
-            Theme::TEXT_MUTED,
+            r.theme().text_muted,
             TextAlign::Left,
             true,
         );
@@ -1564,8 +1572,8 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(panel, 12.0, r.theme().mix_color(Color::rgb(8, 9, 14), Theme::light().bg_card));
+        r.stroke_rounded_rect(panel, 12.0, r.theme().divider, 1.0);
 
         let nyq_hz = snap.nyquist_hz.max(8_000.0);
         let disp_max_hz = self.adaptive_max_hz.clamp(8_000.0, nyq_hz);
@@ -1575,7 +1583,7 @@ impl VisualizerState {
             RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 24.0, 18.0),
             11.5,
             600,
-            Theme::TEXT_SECONDARY,
+            r.theme().text_secondary,
             TextAlign::Left,
             true,
             false,
@@ -1607,13 +1615,13 @@ impl VisualizerState {
         let mut khz = 0.0f32;
         while khz <= disp_khz + 0.05 {
             let y = plot.y + plot.h * (1.0 - (khz / disp_khz).clamp(0.0, 1.0));
-            r.draw_line(plot.x, y, plot.right(), y, Color::rgba(255, 255, 255, 0.08), 1.0);
+            r.draw_line(plot.x, y, plot.right(), y, visualizer_ink(r.theme(), 0.08), 1.0);
             r.draw_mono_text(
                 &format!("{khz:.0}k"),
                 RectF::new(panel.x + 2.0, y - 7.0, 34.0, 14.0),
                 10.0,
                 400,
-                Theme::TEXT_MUTED,
+                r.theme().text_muted,
                 TextAlign::Right,
                 true,
             );
@@ -1625,13 +1633,13 @@ impl VisualizerState {
             let cy = plot.y + plot.h * (1.0 - ratio);
             let is_lossy_cut = snap.tier_code.starts_with("lossy");
             let line_col = if is_lossy_cut {
-                Theme::ACCENT_RED
+                r.theme().accent
             } else {
-                Theme::SIGNAL_CYAN
+                r.theme().signal_cyan
             };
             r.draw_line(plot.x, cy, plot.right(), cy, line_col, 1.5);
             let tag_rect = RectF::new(plot.x + 6.0, (cy - 18.0).max(plot.y + 2.0), 74.0, 16.0);
-            r.fill_rounded_rect(tag_rect, 4.0, Color::rgba(8, 10, 16, 0.84));
+            r.fill_rounded_rect(tag_rect, 4.0, r.theme().mix_color(Color::rgba(8, 10, 16, 0.84), Theme::light().bg_card));
             let tag_lbl = format!("{:.1} kHz", snap.cutoff_hz / 1000.0);
             r.draw_mono_text(
                 &tag_lbl,
@@ -1651,8 +1659,8 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(panel, 12.0, r.theme().mix_color(Color::rgb(8, 9, 14), Theme::light().bg_card));
+        r.stroke_rounded_rect(panel, 12.0, r.theme().divider, 1.0);
 
         let nyq = snap.nyquist_hz.max(8_000.0);
         let disp_max = self.adaptive_max_hz.clamp(8_000.0, nyq);
@@ -1662,7 +1670,7 @@ impl VisualizerState {
             RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 24.0, 18.0),
             11.5,
             600,
-            Theme::TEXT_SECONDARY,
+            r.theme().text_secondary,
             TextAlign::Left,
             true,
             false,
@@ -1679,13 +1687,13 @@ impl VisualizerState {
 
         for &db in &[0.0f32, -24.0, -48.0, -72.0, -96.0] {
             let y = plot.y + plot.h * ((max_db - db) / (max_db - min_db));
-            r.draw_line(plot.x, y, plot.right(), y, Color::rgba(255, 255, 255, 0.065), 1.0);
+            r.draw_line(plot.x, y, plot.right(), y, visualizer_ink(r.theme(), 0.065), 1.0);
             r.draw_mono_text(
                 &format!("{db:.0}"),
                 RectF::new(panel.x + 2.0, y - 7.0, 32.0, 14.0),
                 9.8,
                 400,
-                Theme::TEXT_MUTED,
+                r.theme().text_muted,
                 TextAlign::Right,
                 true,
             );
@@ -1719,7 +1727,7 @@ impl VisualizerState {
                 RectF::new(x - 16.0, plot.bottom() + 2.0, 32.0, 14.0),
                 9.8,
                 400,
-                Theme::TEXT_MUTED,
+                r.theme().text_muted,
                 TextAlign::Center,
                 true,
             );
@@ -1755,7 +1763,7 @@ impl VisualizerState {
         };
         if env_bins.0.len() >= 64 {
             fill_curve(&mut self.scratch_pts_a, env_bins.0, env_bins.1);
-            r.draw_polyline(&self.scratch_pts_a, Theme::SIGNAL_CYAN.with_alpha(0.92), 1.6, false);
+            r.draw_polyline(&self.scratch_pts_a, r.theme().signal_cyan.with_alpha(0.92), 1.6, false);
         }
 
         let inst_bins = if use_low24 && snap.inst_spectrum_low24_db.len() >= 64 {
@@ -1765,12 +1773,12 @@ impl VisualizerState {
         };
         if inst_bins.0.len() >= 64 {
             fill_curve(&mut self.scratch_pts_a, inst_bins.0, inst_bins.1);
-            r.draw_polyline(&self.scratch_pts_a, Theme::ACCENT_RED.with_alpha(0.84), 1.25, false);
+            r.draw_polyline(&self.scratch_pts_a, r.theme().accent.with_alpha(0.84), 1.25, false);
         }
 
         if snap.cutoff_hz > 4000.0 && snap.analyzed_frames >= 4 {
             let cx = plot.x + (snap.cutoff_hz / disp_max).clamp(0.0, 1.0) * plot.w;
-            r.draw_line(cx, plot.y, cx, plot.bottom(), Theme::SIGNAL_AMBER, 1.6);
+            r.draw_line(cx, plot.y, cx, plot.bottom(), r.theme().signal_amber, 1.6);
         }
     }
 
@@ -1787,15 +1795,15 @@ impl VisualizerState {
             action: VizHitAction::ToggleSoundstageColorMode,
         });
 
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(panel, 12.0, r.theme().mix_color(Color::rgb(8, 9, 14), Theme::light().bg_card));
+        r.stroke_rounded_rect(panel, 12.0, r.theme().divider, 1.0);
 
         r.draw_text(
             "声场图",
             RectF::new(panel.x + 12.0, panel.y + 6.0, 64.0, 18.0),
             11.5,
             600,
-            Theme::TEXT_SECONDARY,
+            r.theme().text_secondary,
             TextAlign::Left,
             true,
             false,
@@ -1814,9 +1822,9 @@ impl VisualizerState {
             10.5,
             500,
             if snap.active_signal {
-                Theme::SIGNAL_CYAN
+                r.theme().signal_cyan
             } else {
-                Theme::TEXT_MUTED
+                r.theme().text_muted
             },
             TextAlign::Right,
             true,
@@ -1857,14 +1865,14 @@ impl VisualizerState {
         for (idx, a) in [(0usize, 0.13f32), (1, 0.08), (2, 0.05)] {
             r.draw_polyline(
                 &self.soundstage_arcs_cache.3[idx],
-                Color::rgba(255, 255, 255, a),
+                visualizer_ink(r.theme(), a),
                 1.0,
                 false,
             );
         }
         // Horizontal baseline diameter (antiphase S axis) & center vertical axis (Mono Mid)
-        r.draw_line(cx - rad, cy, cx + rad, cy, Color::rgba(255, 255, 255, 0.12), 1.0);
-        r.draw_line(cx, cy, cx, cy - rad, Color::rgba(255, 255, 255, 0.12), 1.0);
+        r.draw_line(cx - rad, cy, cx + rad, cy, visualizer_ink(r.theme(), 0.12), 1.0);
+        r.draw_line(cx, cy, cx, cy - rad, visualizer_ink(r.theme(), 0.12), 1.0);
         // Diagonal Left (-45 deg) & Right (+45 deg) rays inside upper semicircle
         let diag = rad * FRAC_1_SQRT_2;
         r.draw_line(
@@ -1890,7 +1898,7 @@ impl VisualizerState {
             RectF::new(cx - 10.0, cy - rad - 13.0, 20.0, 12.0),
             9.5,
             600,
-            Theme::TEXT_MUTED,
+            r.theme().text_muted,
             TextAlign::Center,
             true,
         );
@@ -1899,7 +1907,7 @@ impl VisualizerState {
             RectF::new(cx - diag - 15.0, cy - diag - 11.0, 15.0, 12.0),
             9.5,
             600,
-            Theme::SIGNAL_CYAN,
+            r.theme().signal_cyan,
             TextAlign::Center,
             true,
         );
@@ -1908,7 +1916,7 @@ impl VisualizerState {
             RectF::new(cx + diag + 1.0, cy - diag - 11.0, 15.0, 12.0),
             9.5,
             600,
-            Theme::ACCENT_RED,
+            r.theme().accent,
             TextAlign::Center,
             true,
         );
@@ -1927,7 +1935,7 @@ impl VisualizerState {
                     RectF::new(lx + 9.0, ly, lw, 12.0),
                     9.2,
                     500,
-                    Theme::TEXT_MUTED,
+                    r.theme().text_muted,
                     TextAlign::Left,
                     true,
                     false,
@@ -1941,7 +1949,7 @@ impl VisualizerState {
                 RectF::new(lx + 10.0, ly, 34.0, 12.0),
                 9.2,
                 500,
-                Theme::TEXT_MUTED,
+                r.theme().text_muted,
                 TextAlign::Left,
                 true,
                 false,
@@ -2020,9 +2028,9 @@ impl VisualizerState {
         let left_track = RectF::new(total_bar.x, bar_y, half_bar_w, 6.0);
         let right_track = RectF::new(total_bar.x + half_bar_w + gap_mid, bar_y, half_bar_w, 6.0);
 
-        r.fill_rounded_rect(left_track, 3.0, Color::rgba(255, 255, 255, 0.08));
-        r.fill_rounded_rect(right_track, 3.0, Color::rgba(255, 255, 255, 0.08));
-        r.fill_circle(total_bar.center_x(), bar_y + 3.0, 1.6, Theme::TEXT_MUTED);
+        r.fill_rounded_rect(left_track, 3.0, visualizer_ink(r.theme(), 0.08));
+        r.fill_rounded_rect(right_track, 3.0, visualizer_ink(r.theme(), 0.08));
+        r.fill_circle(total_bar.center_x(), bar_y + 3.0, 1.6, r.theme().text_muted);
 
         let (lvl_l, lvl_r) = if snap.paused && snap.active_signal {
             (
@@ -2038,7 +2046,7 @@ impl VisualizerState {
             r.fill_rounded_rect(
                 RectF::new(left_track.right() - fw_l, bar_y, fw_l, 6.0),
                 3.0,
-                Theme::SIGNAL_CYAN,
+                r.theme().signal_cyan,
             );
         }
         if lvl_r > 0.01 {
@@ -2046,7 +2054,7 @@ impl VisualizerState {
             r.fill_rounded_rect(
                 RectF::new(right_track.x, bar_y, fw_r, 6.0),
                 3.0,
-                Theme::ACCENT_RED,
+                r.theme().accent,
             );
         }
 
@@ -2055,7 +2063,7 @@ impl VisualizerState {
             RectF::new(panel.x + 6.0, bar_y - 4.0, 18.0, 14.0),
             9.5,
             600,
-            Theme::SIGNAL_CYAN,
+            r.theme().signal_cyan,
             TextAlign::Left,
             true,
         );
@@ -2064,7 +2072,7 @@ impl VisualizerState {
             RectF::new(panel.right() - 24.0, bar_y - 4.0, 18.0, 14.0),
             9.5,
             600,
-            Theme::ACCENT_RED,
+            r.theme().accent,
             TextAlign::Right,
             true,
         );
@@ -2077,15 +2085,15 @@ impl VisualizerState {
         panel: RectF,
         snap: &LiveVisualizerSnapshot,
     ) {
-        r.fill_rounded_rect(panel, 12.0, Color::rgb(8, 9, 14));
-        r.stroke_rounded_rect(panel, 12.0, Theme::SEPARATOR, 1.0);
+        r.fill_rounded_rect(panel, 12.0, r.theme().mix_color(Color::rgb(8, 9, 14), Theme::light().bg_card));
+        r.stroke_rounded_rect(panel, 12.0, r.theme().divider, 1.0);
 
         r.draw_text(
             "频谱与示波",
             RectF::new(panel.x + 12.0, panel.y + 6.0, panel.w - 150.0, 18.0),
             11.5,
             600,
-            Theme::TEXT_SECONDARY,
+            r.theme().text_secondary,
             TextAlign::Left,
             true,
             false,
@@ -2099,7 +2107,7 @@ impl VisualizerState {
             RectF::new(panel.right() - 148.0, panel.y + 6.0, 136.0, 18.0),
             10.5,
             500,
-            Theme::TEXT_MUTED,
+            r.theme().text_muted,
             TextAlign::Right,
             true,
         );
@@ -2121,7 +2129,7 @@ impl VisualizerState {
             mid_y,
             inner.right(),
             mid_y,
-            Color::rgba(255, 255, 255, 0.07),
+            visualizer_ink(r.theme(), 0.07),
             1.0,
         );
         if snap.wave_l.len() >= 16 {
@@ -2137,8 +2145,8 @@ impl VisualizerState {
                 self.scratch_pts_b
                     .push((x, mid_y - snap.wave_r[i] * wave_h * 0.45));
             }
-            r.draw_polyline(&self.scratch_pts_b, Theme::SIGNAL_CYAN.with_alpha(0.68), 1.3, false);
-            r.draw_polyline(&self.scratch_pts_a, Theme::ACCENT_RED.with_alpha(0.90), 1.6, false);
+            r.draw_polyline(&self.scratch_pts_b, r.theme().signal_cyan.with_alpha(0.68), 1.3, false);
+            r.draw_polyline(&self.scratch_pts_a, r.theme().accent.with_alpha(0.90), 1.6, false);
         }
 
         // Bottom sub-region: 32-band musical spectrum with peak-hold caps
@@ -2149,14 +2157,14 @@ impl VisualizerState {
             let v = snap.spectrum_32[i].clamp(0.0, 1.0);
             let bh = (v * spec_h).max(2.0);
             let bx = inner.x + (i as f32) * step + (step - bw) * 0.5;
-            let bar_col = Theme::SIGNAL_CYAN.lerp(Theme::ACCENT_RED, (i as f32) / 31.0);
+            let bar_col = r.theme().signal_cyan.lerp(r.theme().accent, (i as f32) / 31.0);
             r.fill_rounded_rect(RectF::new(bx, base_y - bh, bw, bh), 2.0, bar_col);
 
             let pk = snap.peaks_32[i].clamp(0.0, 1.0);
             if pk > 0.03 {
                 r.fill_rect(
                     RectF::new(bx, (base_y - pk * spec_h - 2.0).max(spec_y), bw, 2.0),
-                    Color::rgba(255, 255, 255, 0.80),
+                    visualizer_ink(r.theme(), 0.80),
                 );
             }
         }

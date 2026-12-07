@@ -776,8 +776,8 @@ pub fn get_playback_state() -> SmtcState {
 }
 
 fn stream_cache_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+    let base = crate::test_sandbox::data_env("LOCALAPPDATA")
+        .or_else(|| crate::test_sandbox::data_env("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("AMLight").join("stream_cache");
@@ -4108,6 +4108,7 @@ mod tests {
 
     #[test]
     fn stop_after_current_suppresses_auto_advance_and_repeat_on_eof() {
+        let _runtime = crate::test_support::lock_runtime();
         let mk_track = |id: &str, dur: f64| AgentTrackInput {
             id: id.to_string(),
             catalog_id: None,
@@ -4188,6 +4189,7 @@ mod tests {
 
     #[test]
     fn append_queue_tracks_deduplicates_preserves_index_and_bumps_seq() {
+        let _runtime = crate::test_support::lock_runtime();
         let mk_ne = |id: &str, kind: Option<&str>| AgentTrackInput {
             id: id.to_string(),
             catalog_id: None,
@@ -4352,6 +4354,7 @@ mod tests {
 
     #[test]
     fn start_playback_for_gen_rejects_superseded_and_surfaces_last_error_and_pause_monotonicity() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {
@@ -4532,6 +4535,7 @@ mod tests {
 
     #[test]
     fn control_prev_restart_branch_bumps_state_seq_and_resets_position_to_zero() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {
@@ -4593,6 +4597,7 @@ mod tests {
 
     #[test]
     fn control_next_and_prev_on_empty_queue_never_deadlock_and_return_idle() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {
@@ -4628,6 +4633,7 @@ mod tests {
 
     #[test]
     fn control_rejects_non_finite_volume_and_seek_and_gates_inactive_queue() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {
@@ -4704,6 +4710,7 @@ mod tests {
 
     #[test]
     fn stop_and_clear_clears_queue_so_next_does_not_restart_playback() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {
@@ -4774,6 +4781,7 @@ mod tests {
 
     #[test]
     fn ui_reads_and_track_transition_never_block_while_player_lock_is_held() {
+        let _runtime = crate::test_support::lock_runtime();
         struct CleanGuard;
         impl Drop for CleanGuard {
             fn drop(&mut self) {

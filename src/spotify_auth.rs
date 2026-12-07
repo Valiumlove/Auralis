@@ -281,8 +281,8 @@ pub fn spotify_accept_language() -> &'static str {
 }
 
 fn spotify_data_dir_readonly() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+    let base = crate::test_sandbox::data_env("LOCALAPPDATA")
+        .or_else(|| crate::test_sandbox::data_env("APPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("AMLight")

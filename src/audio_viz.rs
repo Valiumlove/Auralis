@@ -4993,6 +4993,7 @@ mod tests {
 
     #[test]
     fn follow_system_default_device_state_and_epoch() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         assert_eq!(FOLLOW_SYSTEM_DEFAULT_DEVICE_ID, "__system_default__");
         assert!(is_follow_system_default_device_id(""));
         assert!(is_follow_system_default_device_id("  "));

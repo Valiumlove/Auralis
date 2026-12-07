@@ -39,7 +39,7 @@ static IMPORT_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_test_sandbox() -> bool {
-    if cfg!(test) {
+    if crate::test_sandbox::is_active() {
         return true;
     }
     if std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
@@ -63,11 +63,10 @@ fn is_test_sandbox() -> bool {
 
 fn app_data_root_dir() -> PathBuf {
     if is_test_sandbox() {
-        return std::env::temp_dir()
-            .join("AMLight_test_sandbox")
-            .join(format!("pid_{}", std::process::id()));
+        return PathBuf::from(crate::test_sandbox::data_env("APPDATA").unwrap())
+            .join("AMLight");
     }
-    let base = std::env::var_os("APPDATA")
+    let base = crate::test_sandbox::data_env("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("AMLight")

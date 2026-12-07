@@ -128,7 +128,7 @@ pub fn resolve_media_music_dir(library_hint: Option<&str>) -> PathBuf {
         }
     }
 
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    if let Some(profile) = crate::test_sandbox::data_env("USERPROFILE") {
         return PathBuf::from(profile)
             .join("Music")
             .join("Apple Music")

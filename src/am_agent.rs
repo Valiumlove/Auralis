@@ -7692,6 +7692,11 @@ mod win {
     }
 
     fn get_worker_sender_with_gen() -> Result<(u64, Sender<WorkerCmd>), String> {
+        // Offline tests dispatch their own playback events. A real COM session
+        // would outlive the fixture and inject the user's live playback state.
+        if crate::test_sandbox::is_active() {
+            return Err("测试沙箱禁止启动真实 Apple Music IPC 会话".to_string());
+        }
         let mut guard = WORKER_TX.lock().unwrap_or_else(|poisoned| {
             report_worker_tx_poison_once("get_worker_sender");
             poisoned.into_inner()
@@ -10651,9 +10656,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
-    static TEST_SHARED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn transient_playback_placeholder_title_matches_known_locales_only() {
         for placeholder in [
@@ -10805,7 +10807,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn connecting_placeholder_plist_sequence_and_unknown_locale_wrong_track_e2e() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         clear_playback_mismatches();
 
         // Scenario A: Real AMPLibraryAgent plist sequence (`pending_play_tracks = true`):
@@ -11031,7 +11033,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn public_mismatch_queue_and_dispatch_playback_event_plist_end_to_end() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         clear_playback_mismatches();
         let rep = get_compat_report();
         assert!(!rep.core_cmd_summary().is_empty());
@@ -11751,7 +11753,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn transient_connecting_placeholder_with_dbid1_produces_zero_mismatch_and_zero_corruption() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         clear_playback_mismatches();
 
         // Exact reproduction of 17:26:14 amlight.log regression:
@@ -11956,7 +11958,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn deferred_pending_queue_later_waits_for_settled_primary_and_cancels_stale_epoch() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         clear_playback_mismatches();
 
         let t_lib1 = sample_track("i.WmYR0bvC6expdBq", None, "人是猫", "张卡斯 / 洛天依");
@@ -12200,7 +12202,7 @@ mod tests {
     #[test]
     #[ignore = "Live SILENT AMPLibraryAgent libraryParams playback verification; run with --ignored --nocapture"]
     fn live_play_uploaded_cloud_library_track_verify() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         let _ = init_process_com_security();
 
         let tracks = vec![
@@ -12319,7 +12321,7 @@ mod tests {
     #[test]
     #[ignore = "Live SILENT bidirectional mixed-playlist switching E2E verification; run with --ignored --nocapture"]
     fn live_mixed_playlist_bidirectional_switch_verify() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         let _ = init_process_com_security();
         clear_playback_mismatches();
 
@@ -12683,6 +12685,7 @@ mod tests {
 
     #[test]
     fn find_track_pos_meta_fallback_and_shared_snapshot_queue_next() {
+        let _runtime = crate::test_support::lock_runtime();
         let mut t0 = sample_track("100", Some("100"), "First Song", "Artist One");
         t0.audio_traits = vec!["lossless".to_string()];
         let t1 = sample_track("101", Some("101"), "Aoi (Remastered)", "サカナクション");
@@ -12879,7 +12882,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn pending_user_queue_next_defers_until_settled_and_queue_later_drained_and_cancels_on_epoch() {
-        let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _runtime = crate::test_support::lock_runtime();
         clear_playback_mismatches();
 
         let track_a = sample_track("1001", Some("1001"), "Song A", "Artist A");
@@ -13274,6 +13277,7 @@ mod tests {
     #[test]
     fn optimistic_pause_freezes_playhead_suppresses_stale_playing_and_clamps_backward_pause_events()
     {
+        let _runtime = crate::test_support::lock_runtime();
         // 1. Seed active Playing snapshot advancing smoothly at ~42.5s
         {
             let mut snap = SHARED.write().expect("write shared");
@@ -13506,6 +13510,7 @@ mod tests {
 
     #[test]
     fn idle_disconnected_control_noop_local_volume_and_nan_rejection() {
+        let _runtime = crate::test_support::lock_runtime();
         {
             let mut snap = SHARED.write().expect("write shared");
             *snap = SharedSnapshot::default();
@@ -13603,6 +13608,7 @@ mod tests {
 
     #[test]
     fn ui_hot_reads_use_try_read_fallback_and_never_block_on_writer() {
+        let _runtime = crate::test_support::lock_runtime();
         let track = sample_track("1440857781", Some("1440857781"), "Cached Song", "Cached Artist");
         {
             let mut snap = SHARED.write().expect("write shared");

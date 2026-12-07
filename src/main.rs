@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod test_support;
+
 fn main() {
     #[cfg(debug_assertions)]
     if std::env::args().nth(1).as_deref() == Some("--auralis-source-diagnose") {
@@ -436,6 +439,7 @@ mod tests {
 
     #[test]
     fn test_edge_cases_empty_inputs_silence_fps_caps_and_hidden_spatial() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         // 1. Empty & malformed lyrics / timestamp inputs must never panic
         assert_eq!(parse_timestamp_str(""), None);
         assert_eq!(parse_timestamp_str("   "), None);
@@ -521,6 +525,7 @@ mod tests {
 
     #[test]
     fn test_regressions_presets_specs_blur_aurora_sliders_and_restraint() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{HitRegion, UiAction};
         use am_light_lib::lyrics::LyricsSourcePref;
         use am_light_lib::theme::RectF;
@@ -664,6 +669,7 @@ mod tests {
 
     #[test]
     fn test_wasapi_waveformatextensible_packed_layout_and_float_detection() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::binaural_dsp::{
             decode_wasapi_frame_to_stereo, encode_stereo_frame_to_wasapi,
             parse_wasapi_waveformat_bytes, PackedWaveFormatEx, PackedWaveFormatExtensible,
@@ -789,6 +795,7 @@ mod tests {
 
     #[test]
     fn test_com_security_init_order_and_playback_delegate_events() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             com_security_init_hr, dispatch_playback_event_plist, get_playback_state,
             init_process_com_security, playback_event_count, query_playback_delegate_iid,
@@ -927,6 +934,7 @@ mod tests {
 
     #[test]
     fn test_forensic_acoustic_piano_intro_no_false_lossy_and_header_fit() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::visualizers::{
             format_inspector_detected_header, inspector_detected_header_avail_w,
             INSPECTOR_HEADER_FONT_SIZE,
@@ -1168,6 +1176,7 @@ mod tests {
 
     #[test]
     fn test_chernobyl_reactor_rods_moderate_vocal_dynamics_and_silence() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::audio_viz::LiveVisualizerSnapshot;
         use am_light_lib::visualizers::VisualizerState;
 
@@ -1282,6 +1291,7 @@ mod tests {
 
     #[test]
     fn test_frameless_corner_radius_reactor_matrix_soundstage_and_loading() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{HitRegion, UiAction};
         use am_light_lib::audio_viz::LiveVisualizerSnapshot;
         use am_light_lib::theme::RectF;
@@ -1369,6 +1379,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_verify_amp_agent_callbacks_forensic_and_rods() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             com_security_init_hr, control, disconnect_agent, get_playback_state,
             init_process_com_security, play_tracks, playback_event_count,
@@ -1562,6 +1573,7 @@ mod tests {
 
     #[test]
     fn test_tempo_tracker_comb_autocorr_bpm_accuracy() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::audio_viz::TempoTracker;
 
         let sr = 48_000u32;
@@ -1635,6 +1647,7 @@ mod tests {
 
     #[test]
     fn test_per_char_lyrics_instrumental_centering_phosphor_and_dense_reactor() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::artwork_canonical_stem;
         use am_light_lib::audio_viz::LiveVisualizerSnapshot;
         use am_light_lib::lyrics::{
@@ -1773,6 +1786,7 @@ mod tests {
 
     #[test]
     fn test_liquid_glass_default_off_cjk_vs_word_granularity_and_audio_lyrics_sync() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             dispatch_playback_event_plist, get_playback_state, notify_optimistic_seek,
         };
@@ -1952,6 +1966,7 @@ mod tests {
 
     #[test]
     fn test_sidebar_spring_animations_and_fast_rhythm_sampler_perf() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, UiAction};
         use am_light_lib::audio_viz::sample_rhythm_levels_fast;
         use std::time::Instant;
@@ -2014,6 +2029,7 @@ mod tests {
 
     #[test]
     fn test_clock_fixes_fast_binaural_onset_soft_pll_alias_epoch_and_smtc() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             current_play_cmd_epoch, dispatch_playback_event_plist, get_live_agent_playhead_ext,
             get_playback_state, state_seq, AgentTrackInput,
@@ -2296,6 +2312,7 @@ mod tests {
 
     #[test]
     fn test_lyrics_sync_fixes_end_offset_line_lrc_strict_match_yrc_ttml_and_cache() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{pick_best_smtc_catalog_candidate, AppUi};
         use am_light_lib::lyrics::{
             has_mismatched_edition_tag, parse_lrc_lyrics, parse_ttml_lyrics, parse_yrc_lyrics,
@@ -2521,6 +2538,7 @@ mod tests {
 
     #[test]
     fn test_word_lyrics_priority_no_romaji_leak_continuous_breath_and_clock_unlock() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{dispatch_playback_event_plist, get_playback_state};
         use am_light_lib::bplist::PlistValue;
         use am_light_lib::lyrics::{parse_ttml_lyrics, LyricsAnimator};
@@ -2629,9 +2647,16 @@ mod tests {
                 },
             "playButtonState='pause' without scrubberState must clear scrubber_indeterminate without 9s freeze!"
         );
-        let p0 = get_playback_state().position_sec;
+        let clock_before = get_playback_state();
+        let events_before = am_light_lib::am_agent::playback_event_count();
+        let p0 = clock_before.position_sec;
         std::thread::sleep(Duration::from_millis(70));
-        let p1 = get_playback_state().position_sec;
+        let clock_after = get_playback_state();
+        let p1 = clock_after.position_sec;
+        assert_eq!(am_light_lib::am_agent::playback_event_count(), events_before,
+            "offline clock fixture must not receive external Agent callbacks");
+        assert_eq!(clock_after.status, "Playing");
+        assert_eq!(clock_after.duration_sec, 213.0);
         assert!(p1 > p0 + 0.03, "unlocked clock must advance cleanly: {p0} -> {p1}");
 
         // Clean up agent state
@@ -2668,6 +2693,7 @@ mod tests {
 
     #[test]
     fn test_backend_clock_immediate_unlock_visualizer_sub_and_non_emph_lyrics() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{dispatch_playback_event_plist, get_playback_state};
         use am_light_lib::audio_viz::{is_viz_subscribed, set_viz_subscribed};
         use am_light_lib::bplist::PlistValue;
@@ -2863,6 +2889,7 @@ mod tests {
 
     #[test]
     fn test_playlist_cache_diff_and_topbar_hit_clipping() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{
             clip_hit_regions_below_topbar, compute_playlist_diff, ContainerDetailData, HitRegion,
@@ -2930,6 +2957,7 @@ mod tests {
 
     #[test]
     fn test_per_page_fps_settings_adaptive_60_72_unfocused_lyrics_and_subpixel_smooth() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{
             resolve_adaptive_60_72_hz, resolve_cap_sync_and_hz, AppSettings, AppUi, FpsCap,
             PageRoute, UiAction,
@@ -3242,6 +3270,7 @@ video_486x486.mp4
 
     #[test]
     fn test_narrow_window_floating_sidebar_state() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
         use am_light_lib::theme::Theme;
 
@@ -3270,6 +3299,7 @@ video_486x486.mp4
 
     #[test]
     fn test_zero_tear_cjk_wave_shear_and_toggle() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, UiAction};
         use am_light_lib::lyrics::eval_frontier_wave_shear;
 
@@ -3297,6 +3327,7 @@ video_486x486.mp4
 
     #[test]
     fn test_v023_mp4_crop_and_blur_downsample_toggle() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, UiAction};
         use am_light_lib::motion_art::compute_clean_display_crop;
 
@@ -3326,6 +3357,7 @@ video_486x486.mp4
 
     #[test]
     fn test_v024_adaptive_spectrogram_and_hires_specs() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::audio_viz::{
             enrich_stream_specs_with_live_and_traits, parse_enhanced_hls_variants,
         };
@@ -3403,6 +3435,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v024_soundstage_5band_colors_and_rms_agc() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::audio_viz::{split_stereo_5band_soundstage, LiveVisualizerSnapshot};
         use am_light_lib::visualizers::{
             soundstage_band_color, VisualizerState, SOUNDSTAGE_BAND_COLORS,
@@ -3487,6 +3520,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v024_playlist_race_cover_flow_launch_and_toggles() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, MediaCardItem, PageRoute, UiAction};
         use am_light_lib::lyrics::eval_frontier_glow_profile;
         use am_light_lib::theme::RectF;
@@ -3575,6 +3609,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v025_cjk_glow_legibility_end_hold_toggle_aurora_and_liquid_glass() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
         use am_light_lib::d2d_renderer::D2DRenderer;
         use am_light_lib::lyrics::{cjk_glow_density_scale, eval_frontier_glow_profile_ex};
@@ -3656,6 +3691,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v026_radio_limit_inspector_copy_soundstage_bpm_and_search_editing() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AudioPrefs;
         use am_light_lib::am_api::{clamp_station_next_tracks_limit, STATION_NEXT_TRACKS_MAX_LIMIT};
         use am_light_lib::app_ui::{AppUi, PageRoute};
@@ -3851,6 +3887,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v027_multi_backend_switching_cookies_flac_specs_and_live_apis() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{
             get_active_playback_backend, AppSettings, AppUi, PageRoute, UiAction,
         };
@@ -4017,6 +4054,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v028_motion_viewport_detail_cover_backend_switch_and_track_desync() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, ContainerDetailData, PageRoute, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::motion_art::MotionArtManager;
@@ -4153,6 +4191,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v028_context_menus_playlist_transfer_matcher_and_immersive_lyrics() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{AppUi, ContainerDetailData, ContextMenuTarget, UiAction};
         use am_light_lib::backends::{match_track_score, normalize_match_text, PlaybackBackend};
@@ -4277,6 +4316,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_i18n_languages_autonyms_templates_and_metadata_safety() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
         use am_light_lib::i18n::{
             active_resolved_language, map_win32_langid, set_active_language, translate_ui_text_for,
@@ -4372,6 +4412,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_volume_persistence_across_startup_and_backend_switches() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent;
         use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
         use am_light_lib::backends::PlaybackBackend;
@@ -4434,6 +4475,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_netease_listen_together_eapi_crypto_invite_parser_and_sync_engine() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, UiAction};
         use am_light_lib::listen_together::{
             aes128_ecb_encrypt_pkcs7, build_share_url, eapi_encrypt_params,
@@ -4579,6 +4621,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_listen_together_v2_shortlink_vip_sync_and_queue_scroll() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::listen_together::{
@@ -4726,6 +4769,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_netease_cookie_normalization_and_disk_persistence_roundtrip() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppSettings, AppUi, PageRoute, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::netease_api::{has_music_u_cookie, normalize_netease_cookie};
@@ -4826,6 +4870,7 @@ lo48.m3u8\n";
     #[test]
     #[ignore]
     fn generate_readme_screenshots() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api;
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
         use am_light_lib::audio_viz::{
@@ -5252,6 +5297,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v0211_ios26_liquid_glass_inter_font_lyrics_ui_and_page_cache() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{AppSettings, AppUi, ContextMenuTarget, PageRoute, UiAction};
         use am_light_lib::d2d_renderer::D2DRenderer;
@@ -5615,6 +5661,7 @@ lo48.m3u8\n";
     #[test]
     #[ignore]
     fn capture_v0211_qa_screenshots() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_api;
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
@@ -5976,6 +6023,7 @@ lo48.m3u8\n";
     #[test]
     #[ignore]
     fn capture_v0211_round2_hidpi_perf_qa() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api;
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
         use am_light_lib::audio_viz::{AudioOutputDevice, StreamAudioSpecs};
@@ -6313,6 +6361,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v0212_am_playlist_pagination_and_fast_search_overhaul() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_api::{
             build_next_amp_path, build_offset_amp_path, parse_next_offset,
@@ -6456,6 +6505,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_v0212_windows_smtc_publisher_timeline_commands_and_self_loop_guard() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::smtc::{
@@ -6638,6 +6688,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_performance_investigation_optimizations() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{AppUi, FpsCap, PageRoute, UiAction};
         use am_light_lib::audio_viz::{is_viz_subscribed, set_viz_sub_mode, viz_sub_mode, VizSubMode};
@@ -6854,6 +6905,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_m1_liquid_glass_pipeline_optimization() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{AppUi, PageRoute};
         use am_light_lib::backends::PlaybackBackend;
@@ -7425,6 +7477,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_r1_home_motion_expanded_slots_prefetch_warm_lru_crossfade_and_sizing() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{AppUi, PageRoute};
         use am_light_lib::backends::PlaybackBackend;
@@ -7733,7 +7786,7 @@ lo48.m3u8\n";
         let slot_k = MotionArtManager::slot_key_for_url(&cached_url);
         let hash_hex = slot_k.strip_prefix("u_").expect("u_ prefix");
         let cache_dir = std::path::PathBuf::from(
-            std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"),
+            am_light_lib::test_sandbox::data_env("LOCALAPPDATA").expect("LOCALAPPDATA"),
         )
         .join("AM-Light")
         .join("cache")
@@ -7800,6 +7853,7 @@ lo48.m3u8\n";
 
     #[test]
     fn test_r3_dxva_target_dim_hls_parser_downscaler_and_gpu_fallback() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::AppUi;
         use am_light_lib::d2d_renderer::{D2DRenderer, MOTION_TEXTURE_LRU_CAP};
         use am_light_lib::motion_art::{
@@ -8086,6 +8140,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_r4_cadence_alignment_dirty_rect_ring_and_r2_glass_synergy() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{AppUi, PageRoute};
         use am_light_lib::backends::PlaybackBackend;
@@ -8427,6 +8482,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_bilibili_resize_consecutive_frames_preserve_native_home_content() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::PageRoute;
         use am_light_lib::backends::{HomeSection, HomeSectionLayout, PlatformCard, PlaybackBackend};
         use am_light_lib::smtc::SmtcState;
@@ -8569,6 +8625,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_bilibili_cover_cache_pressure_preserves_visible_hero_artwork() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{PageRoute, UiAction};
         use am_light_lib::backends::{HomeSection, HomeSectionLayout, PlatformCard, PlaybackBackend};
         use am_light_lib::d2d_renderer::DecodedArtworkCpu;
@@ -9283,6 +9340,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_bug3_cover_artwork_accuracy_smtc_renderer_and_app_ui() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             should_alias_cached_track_meta, AgentTrackInput, CachedTrackMeta,
         };
@@ -9662,6 +9720,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_phase2_perf_ui_revisions_zero_clone_idle_cadence_and_search() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{
             contains_ascii_icase, upgrade_artwork_request_url_dim, AppUi, CachedPlaylistDetail,
@@ -10163,6 +10222,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_phase2_perf_network_audio_dsp_and_aux_storage() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::{
             BoundedLruMap, AGENT_LYRICS_CACHE_MAX_ENTRIES, HLS_MANIFEST_CACHE_MAX_ENTRIES,
             TRACK_META_CACHE_MAX_ENTRIES, TRACK_TRAITS_CACHE_MAX_ENTRIES,
@@ -10449,6 +10509,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_v0213_playlist_transfer_concurrency_and_abort() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{
             match_playlist_tracks_concurrent, AppUi, ContainerDetailData, UiAction,
@@ -10836,6 +10897,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_v0213_auto_updater_release_staging_modals_whats_new_and_settings_merge() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{format_release_notes_preview, AppSettings, AppUi, UiAction};
         use am_light_lib::updater::{
             build_silent_update_args, embedded_changelog_summary,
@@ -11082,6 +11144,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_v0213_lyrics_cjk_typography_english_float_restrained_wave_and_defaults() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppSettings, AppUi, UiAction};
         use am_light_lib::d2d_renderer::{
             D2DRenderer, TextAlign, LYRICS_CJK_FONT_WEIGHT, LYRICS_CJK_PREFERRED_FONTS,
@@ -11236,6 +11299,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_v0213_unfocused_lyrics_motion_cover_and_marquee_scroll() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::AppUi;
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::d2d_renderer::{
@@ -11470,6 +11534,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_audit_part1_lyrics_emphasis_float_ecoqos_seek_time_queue_spacing() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{AppSettings, AppUi, FpsCap, UiAction, UNIFIED_SEEK_ANTIBOUNCE_MS};
         use am_light_lib::backends::PlaybackBackend;
@@ -11927,6 +11992,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_audit_part2_adaptive_perf_policy_and_gpu_controls() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{AppSettings, AppUi, PageRoute};
         use am_light_lib::backends::PlaybackBackend;
@@ -12354,6 +12420,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_audit_part3_hardening_cleanup_throttle_height_snap_and_dirty_rects() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{
             PlaylistProgressThrottle, PLAYLIST_TRANSFER_PROGRESS_THROTTLE_MS,
         };
@@ -12522,53 +12589,57 @@ avc_1080.m3u8
                 ..Default::default()
             };
             let win_r = RectF::new(0.0, 0.0, 1280.0, 760.0);
-            // Draw enough frames (~1.5s) so aurora mesh bakes on frame 1 and corner/cover springs settle
-            for frame in 0..48 {
-                let mut f_smtc = smtc.clone();
-                f_smtc.position_sec = 1.2 + (frame as f64) * 0.05;
-                lv.step(
-                    Some(&parsed),
-                    false,
-                    "part3_key",
-                    f_smtc.position_sec,
-                    true,
-                    0.2,
-                    None,
-                    760.0,
-                    0.05,
-                    true,
-                    true,
-                );
-                renderer.begin_draw(Color::rgb(12, 12, 16));
-                lv.draw(
-                    &mut renderer,
-                    win_r,
-                    &f_smtc,
-                    Some(art_key.as_str()),
-                    Some(&parsed),
-                    "part3_key",
-                    false,
-                    false,
-                    0.0,
-                    0.2,
-                    false,
-                    false,
-                    (-100.0, -100.0),
-                    false,
-                    false,
-                    true, // reduce_motion settles layout springs cleanly
-                    false,
-                    false,
-                    true,
-                    NonEmphasisLyricsEffect::default(),
-                    false,
-                    true,
-                    true,
-                    1.0,
-                    None,
-                );
-                renderer.end_draw_and_present(false);
-            }
+            // Settle layout with explicit frame deltas. Freeze only the mesh cache clock:
+            // the assertion below targets a cached frame within its 33 ms lifetime,
+            // not whether the OS/GPU happened to render the final frame quickly.
+            am_light_lib::test_sandbox::with_mesh_bake_time(Instant::now(), || {
+                for frame in 0..48 {
+                    let mut f_smtc = smtc.clone();
+                    f_smtc.position_sec = 1.2 + (frame as f64) * 0.05;
+                    lv.step(
+                        Some(&parsed),
+                        false,
+                        "part3_key",
+                        f_smtc.position_sec,
+                        true,
+                        0.2,
+                        None,
+                        760.0,
+                        0.05,
+                        true,
+                        true,
+                    );
+                    renderer.begin_draw(Color::rgb(12, 12, 16));
+                    lv.draw(
+                        &mut renderer,
+                        win_r,
+                        &f_smtc,
+                        Some(art_key.as_str()),
+                        Some(&parsed),
+                        "part3_key",
+                        false,
+                        false,
+                        0.0,
+                        0.2,
+                        false,
+                        false,
+                        (-100.0, -100.0),
+                        false,
+                        false,
+                        true, // reduce_motion settles layout springs cleanly
+                        false,
+                        false,
+                        true,
+                        NonEmphasisLyricsEffect::default(),
+                        false,
+                        true,
+                        true,
+                        1.0,
+                        None,
+                    );
+                    renderer.end_draw_and_present(false);
+                }
+            });
             assert!(
                 !lv.last_frame_aurora_rebaked(),
                 "steady Lyrics frame with cached mesh must NOT rebake aurora"
@@ -12591,6 +12662,7 @@ avc_1080.m3u8
     // ========================================================================
     #[test]
     fn test_hard_gate_1_real_main_loop_policy_wiring_long_run() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_api::{EditorialItem, EditorialShelf, EditorialShelfKind};
         use am_light_lib::app_ui::{AppUi, FpsCap, PageRoute};
         use am_light_lib::backends::PlaybackBackend;
@@ -12899,6 +12971,7 @@ avc_1080.m3u8
     // ========================================================================
     #[test]
     fn test_hard_gate_2_zero_d2d_end_draw_errors_and_seek_scroll_unlock() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
@@ -13420,6 +13493,7 @@ avc_1080.m3u8
     // ========================================================================
     #[test]
     fn test_hard_gate_4_zero_disk_pollution_and_visual_png_export() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::app_ui::{AppUi, PageRoute, UiAction};
         use am_light_lib::backends::PlaybackBackend;
         use am_light_lib::d2d_renderer::{D2DRenderer, DecodedArtworkCpu};
@@ -13708,6 +13782,7 @@ avc_1080.m3u8
     // ========================================================================
     #[test]
     fn test_lyrics_lift_distance_3_tiers_and_minimal_mode_visual_png() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{
             AppSettings, AppUi, ContainerDetailData, MediaCardItem, MinimalNavPage, PageRoute,
@@ -14431,6 +14506,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_netease_vip_privilege_classification_and_am_search_merge_ranking() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_import::merge_am_and_netease_search_songs;
         use am_light_lib::netease_api::{
@@ -14562,6 +14638,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_playlist_transfer_fallback_toggle_and_unmatched_splitter() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{
             match_playlist_tracks_with_unmatched, ContainerDetailData, UiAction,
@@ -14639,6 +14716,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_am_merged_search_and_transfer_modal_visual_render_png() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{ContainerDetailData, MediaCardItem, PageRoute, UiAction};
         use am_light_lib::backends::PlaybackBackend;
@@ -14827,6 +14905,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_multi_source_playback_controls_seamless_switch_and_local_am_upload() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_import::{
             copy_staged_files_to_am_auto_add, import_local_audio_file_to_am_library,
@@ -15121,6 +15200,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_hybrid_playlist_red_dot_downloads_sync_button_and_verification() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_import::{
             check_local_am_media_ingested, make_pending_entry_key, merge_hybrid_tracks,
@@ -15412,6 +15492,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_virtual_playlist_sidebar_detail_context_menu_and_cleanup() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_import::{
             make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus, VirtualPlaylist,
         };
@@ -15627,6 +15708,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_hybrid_queue_unified_playback_next_prev_shuffle_and_eof_advance() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_import::{
             make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
@@ -15793,6 +15875,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_swr_cache_invalidation_and_passive_reconciliation_clears_ghost_dots() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::am_import::{
             make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
@@ -15938,6 +16021,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_scoped_dropped_audio_files_local_vs_apple_music_and_cancel_sync() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_import::{
             make_pending_entry_key, AmPendingSyncEntry, AmSyncVerifyStatus,
         };
@@ -16196,6 +16280,7 @@ avc_1080.m3u8
 
     #[test]
     fn test_multiplatform_overhaul_routes_history_settings_and_lyrics_hooks() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         use am_light_lib::am_agent::AgentTrackInput;
         use am_light_lib::app_ui::{
             active_bili_cdn_pref, active_bili_prefer_dolby, active_spotify_quality, AppSettings,

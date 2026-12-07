@@ -220,7 +220,7 @@ pub(super) fn download_media(stream:&crate::backends::ResolvedAudioStream,cache_
     let cover=stream.quality_label=="plugin-cover";
     let limit=if cover {8*1024*1024} else {256*1024*1024};
     let extension=if cover {"img"}else{match stream.file_ext.as_str(){"flac"=>"flac","m4a"=>"m4a","aac"=>"aac","ogg"=>"ogg","wav"=>"wav","opus"=>"opus",_=>"mp3"}};
-    let base=std::env::var_os("LOCALAPPDATA").or_else(||std::env::var_os("APPDATA")).ok_or("无法定位媒体缓存")?;
+    let base=crate::test_sandbox::data_env("LOCALAPPDATA").or_else(||crate::test_sandbox::data_env("APPDATA")).ok_or("无法定位媒体缓存")?;
     let dir=std::path::PathBuf::from(base).join("AMLight").join("source_media");
     std::fs::create_dir_all(&dir).map_err(|_|"无法创建音源媒体缓存")?;
     let key=SourceValidator::digest(format!("{cover}:{cache_key}").as_bytes());

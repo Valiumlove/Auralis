@@ -2471,7 +2471,7 @@ fn find_chromium_browser() -> Option<PathBuf> {
         PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
     ];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local) = crate::test_sandbox::data_env("LOCALAPPDATA") {
         let base = PathBuf::from(local);
         candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
         candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
@@ -6092,6 +6092,7 @@ https://audio-ak-spotify-com.akamaized.net/audio/0123456789abcdef?token=sig1
 
     #[test]
     fn micro_player_html_allows_seek_when_mediasource_ended() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         assert!(
             !MICRO_PLAYER_HTML.contains("ms.readyState !== 'open'"),
             "pump() must allow readyState === 'ended' so seeking back re-opens MediaSource"
@@ -6298,6 +6299,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn micro_player_html_hardens_eme_dedup_pump_abort_and_shutdown() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         assert!(MICRO_PLAYER_HTML.contains("requestedInitKeys"));
         assert!(MICRO_PLAYER_HTML.contains("normalizeWidevinePsshBox"));
         assert!(MICRO_PLAYER_HTML.contains("keystatuseschange"));
@@ -6422,6 +6424,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn lifecycle_gen_job_object_and_poll_skip_guards_work() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let job = MicroHostJob::create_kill_on_close()
             .expect("Spotify Win32 Job Object must initialize cleanly");
         assert_eq!(job.active_processes(), Some(0));
@@ -6478,6 +6481,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn hot_ui_reads_use_try_lock_with_cached_fallback_without_blocking() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let seeded_track = AgentTrackInput {
             id: "sp:4cOdK2wGLETKBW3PvgPWqT".to_string(),
             name: "Never Gonna Give You Up".to_string(),
@@ -6582,6 +6586,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn control_rejects_non_finite_seek_and_volume_without_mutating_saved_volume() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let prev_vol = get_saved_volume();
         set_saved_volume(0.37);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -6743,6 +6748,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn micro_player_html_guards_concurrent_load_and_defers_seek_during_init() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         assert!(MICRO_PLAYER_HTML.contains("let loadSeq = 0;"));
         assert!(MICRO_PLAYER_HTML.contains("const mySeq = ++loadSeq;"));
         assert!(MICRO_PLAYER_HTML.contains("if (mySeq !== loadSeq) return;"));
@@ -6791,6 +6797,7 @@ https://cdn-a.spotifycdn.com/audio/abcdef0123456789?__token__=sig2
 
     #[test]
     fn control_play_and_seek_clear_dead_micro_host_instead_of_fake_playing() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

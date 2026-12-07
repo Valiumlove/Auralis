@@ -916,6 +916,7 @@ mod tests {
 
     #[test]
     fn modal_pause_guards_and_unbalanced_win32_flags_never_underflow() {
+        let _runtime = crate::test_support::lock_runtime();
         reset_watchdog_globals_for_test();
         assert!(!is_modal_paused());
 
@@ -945,6 +946,7 @@ mod tests {
 
     #[test]
     fn nested_ui_busy_guards_preserve_outer_timestamp_and_restore_stage() {
+        let _runtime = crate::test_support::lock_runtime();
         reset_watchdog_globals_for_test();
         record_ui_action("UiAction::NextTrack");
         assert_eq!(last_ui_action(), "UiAction::NextTrack");
@@ -1013,6 +1015,7 @@ mod tests {
 
     #[test]
     fn start_ui_watchdog_skips_when_hwnd_is_zero() {
+        let _runtime = crate::test_support::lock_runtime();
         start_ui_watchdog(0, 0);
         assert!(!is_watchdog_running());
         stop_ui_watchdog();
@@ -1021,6 +1024,7 @@ mod tests {
 
     #[test]
     fn stop_ui_watchdog_exits_fast_normally_and_detaches_when_blocked() {
+        let _runtime = crate::test_support::lock_runtime();
         reset_watchdog_globals_for_test();
         stop_ui_watchdog();
         assert!(!is_watchdog_running());

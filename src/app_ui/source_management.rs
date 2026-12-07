@@ -283,19 +283,19 @@ impl AppUi {
         }
         let status = if self.source_ui.status.is_empty() { "支持 Auralis 原生音源和兼容的 LX Music 脚本" } else { &self.source_ui.status };
         r.draw_text(status, RectF::new(x + 18.0, cy + header_height + 20.0, w - 36.0, 36.0), 11.8, 400,
-            if self.source_ui.error { Theme::ACCENT_RED } else { Theme::TEXT_MUTED }, TextAlign::Left, false, false);
+            if self.source_ui.error { r.theme().accent } else { r.theme().text_muted }, TextAlign::Left, false, false);
         let mut row_y = cy + header_h;
         if self.source_ui.url_open {
             let field_w = if w < 360.0 { w - 36.0 } else { w - 126.0 };
             let rect = RectF::new(x + 18.0, row_y + 4.0, field_w.max(40.0), 34.0);
             self.source_ui.url_rect = rect;
-            r.fill_rounded_rect(rect, 8.0, Color::rgba(255, 255, 255, 0.06));
-            r.stroke_rounded_rect(rect, 8.0, if self.source_ui.url_focused { Color::rgb(10,132,255) } else { Color::rgba(255,255,255,0.12) }, 1.0);
+            r.fill_rounded_rect(rect, 8.0, r.theme().mix_color(Color::rgba(255, 255, 255, 0.06), Theme::light().bg_card_hover));
+            r.stroke_rounded_rect(rect, 8.0, if self.source_ui.url_focused { r.theme().mix_color(Color::rgb(10,132,255), Theme::light().accent) } else { r.theme().mix_color(Color::rgba(255,255,255,0.12), Theme::light().divider) }, 1.0);
             let text = if self.source_ui.url.is_empty() { "https://… 音源脚本地址" } else { &self.source_ui.url };
-            r.draw_text(text, rect.inset(10.0, 0.0), 12.0, 400, Theme::TEXT_PRIMARY, TextAlign::Left, true, false);
+            r.draw_text(text, rect.inset(10.0, 0.0), 12.0, 400, r.theme().text_primary, TextAlign::Left, true, false);
             let install = if self.source_ui.busy { None } else { Some(UiAction::SourceManagement(SourceUiAction::ImportUrl)) };
             let install_y = row_y + if w < 360.0 { 46.0 } else { 6.0 };
-            self.draw_ipad_pill_btn(r, RectF::new(x+w-98.0, install_y, 80.0, 30.0), "安装", Some(Color::rgb(10,132,255)), false, install);
+            self.draw_ipad_pill_btn(r, RectF::new(x+w-98.0, install_y, 80.0, 30.0), "安装", Some(r.theme().mix_color(Color::rgb(10,132,255), Theme::light().accent)), false, install);
             row_y += url_h;
         }
         for source in &rows {
@@ -306,8 +306,8 @@ impl AppUi {
             let current = self.source_ui.active.as_ref() == Some(&source.id);
             let kind = match source.metadata.kind { crate::sources::SourceKind::Auralis => "Auralis 原生", crate::sources::SourceKind::LxMusic => "LX 兼容" };
             let summary = format!("{} · {} · {}{}", source.metadata.version, kind, if source.enabled { "已启用" } else { "已禁用" }, if current { " · 当前搜索音源" } else { "" });
-            self.draw_ipad_action_link_row(r, RectF::new(x,row_y,w,48.0), &source.metadata.name, &summary, Theme::TEXT_PRIMARY, true, Some(UiAction::SourceManagement(SourceUiAction::Details(source.id.clone()))));
-            r.draw_text(&quality_summary, RectF::new(x+18.0,row_y+48.0,w-36.0,quality_h), 11.8, 400, Theme::TEXT_MUTED, TextAlign::Left, false, true);
+            self.draw_ipad_action_link_row(r, RectF::new(x,row_y,w,48.0), &source.metadata.name, &summary, r.theme().text_primary, true, Some(UiAction::SourceManagement(SourceUiAction::Details(source.id.clone()))));
+            r.draw_text(&quality_summary, RectF::new(x+18.0,row_y+48.0,w-36.0,quality_h), 11.8, 400, r.theme().text_muted, TextAlign::Left, false, true);
             let controls = [
                 (if source.enabled { "禁用" } else { "启用" }, SourceUiAction::ToggleEnabled(source.id.clone(), !source.enabled), false, true),
                 (if current { "恢复平台搜索" } else { "设为搜索音源" }, SourceUiAction::SetActive(if current { None } else { Some(source.id.clone()) }), false, source.enabled || current),
@@ -321,7 +321,7 @@ impl AppUi {
             }
             if expanded {
                 let (detail, detail_h) = source_detail_layout(source, w);
-                r.draw_text(&detail, RectF::new(x+18.0,row_y+row_h,w-36.0,detail_h-12.0), 11.8, 400, Theme::TEXT_MUTED, TextAlign::Left, false, false);
+                r.draw_text(&detail, RectF::new(x+18.0,row_y+row_h,w-36.0,detail_h-12.0), 11.8, 400, r.theme().text_muted, TextAlign::Left, false, false);
             }
             row_y += row_h + if expanded { source_detail_layout(source, w).1 } else { 0.0 };
         }

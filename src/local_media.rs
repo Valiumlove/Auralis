@@ -200,7 +200,7 @@ static TRACK_RECORDS_BY_ID: Lazy<RwLock<HashMap<String, TrackRecord>>> =
 static LAST_SNAPSHOT: Lazy<RwLock<Option<CachedSnapshot>>> = Lazy::new(|| RwLock::new(None));
 
 fn is_test_sandbox() -> bool {
-    if cfg!(test) {
+    if crate::test_sandbox::is_active() {
         return true;
     }
     if std::env::var_os("AM_LIGHT_TEST_SANDBOX").is_some()
@@ -222,8 +222,8 @@ fn local_disk_index_path() -> Option<PathBuf> {
     if is_test_sandbox() {
         return None;
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
+    let base = crate::test_sandbox::data_env("LOCALAPPDATA")
+        .or_else(|| crate::test_sandbox::data_env("APPDATA"))
         .map(PathBuf::from)?;
     let dir = base.join("AMLight");
     let _ = fs::create_dir_all(&dir);

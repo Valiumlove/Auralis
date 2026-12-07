@@ -859,6 +859,7 @@ mod tests {
 
     #[test]
     fn reentrancy_is_intercepted_in_o1_without_deadlock() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         drain_banners();
         let m = TrackedMutex::new("test::REENTRANT", 42u32);
         let _outer = m
@@ -897,6 +898,7 @@ mod tests {
 
     #[test]
     fn contended_timeout_reports_holder_details_and_wakes_promptly_when_released() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         drain_banners();
         let m = Arc::new(TrackedMutex::new("test::CONTENDED", 1u32));
         let entered = Arc::new(Barrier::new(2));
@@ -982,6 +984,7 @@ mod tests {
 
     #[test]
     fn poisoned_lock_faults_on_normal_lock_and_recovers_with_log() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         drain_banners();
         let m = Arc::new(TrackedMutex::new("test::POISON", String::from("ok")));
         let m_bg = Arc::clone(&m);
@@ -1024,6 +1027,7 @@ mod tests {
 
     #[test]
     fn registry_slots_are_reclaimed_on_drop_across_many_iterations() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         let baseline = registered_lock_count();
         for i in 0..(MAX_TRACKED_LOCKS * 4) {
             let m = TrackedMutex::new("test::EPHEMERAL", i);
@@ -1046,7 +1050,18 @@ mod tests {
 
     #[test]
     fn panic_while_holding_lock_wakes_all_concurrent_waiters_immediately() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         drain_banners();
+        // Panic hooks run before unwinding and may capture backtraces or flush
+        // diagnostics. Measure wakeup from the start of guard destruction, not
+        // from before the unrelated process-wide panic hook has finished.
+        struct UnwindStarted(Arc<Mutex<Option<Instant>>>);
+        impl Drop for UnwindStarted {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = Some(Instant::now());
+            }
+        }
+        let unwind_started = Arc::new(Mutex::new(None));
         let m = Arc::new(TrackedMutex::new("test::POISON_MULTI_WAITER", 0u32));
         let holder_ready = Arc::new(Barrier::new(2));
         let panic_go = Arc::new(Barrier::new(2));
@@ -1054,10 +1069,13 @@ mod tests {
         let m_a = Arc::clone(&m);
         let ready_a = Arc::clone(&holder_ready);
         let go_a = Arc::clone(&panic_go);
+        let unwind_started_a = Arc::clone(&unwind_started);
         let thread_a = std::thread::spawn(move || {
             let _guard = m_a
                 .lock_timeout(Duration::from_secs(2), "holder::a")
                 .expect("thread A acquire");
+            // Declared after _guard, so this drops immediately before it.
+            let _unwind_started = UnwindStarted(unwind_started_a);
             ready_a.wait();
             go_a.wait();
             panic!("intentional panic to poison lock with multiple parked waiters");
@@ -1095,10 +1113,11 @@ mod tests {
         // Give B and C a tiny margin to enter wait_timeout after incrementing waiters.
         std::thread::sleep(Duration::from_millis(15));
 
-        let panic_triggered_at = Instant::now();
         panic_go.wait();
 
         assert!(thread_a.join().is_err(), "thread A should have panicked");
+        let panic_triggered_at = unwind_started.lock().unwrap()
+            .expect("holder must begin unwinding before releasing its guard");
         let (err_b, woke_b) = thread_b.join().expect("waiter B join");
         let (err_c, woke_c) = thread_c.join().expect("waiter C join");
 
@@ -1154,6 +1173,7 @@ mod tests {
 
     #[test]
     fn fault_banner_queue_is_bounded_to_eight_entries() {
+        let _runtime_guard = crate::test_support::lock_runtime();
         drain_banners();
         for i in 0..12 {
             push_lock_fault_banner(format!("fault-{i}"));

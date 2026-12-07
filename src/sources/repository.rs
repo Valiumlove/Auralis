@@ -77,9 +77,20 @@ impl SourceManager {
         Ok(Self { repository, state: Mutex::new(registry), operations: Mutex::new(()) })
     }
     pub fn global() -> Result<Arc<Self>,String> {
+        if crate::test_sandbox::is_active() {
+            // The bin test target links a normal library, so cfg(test) alone is
+            // insufficient. Every test thread gets its own installed sources.
+            thread_local! {
+                static TEST_INSTANCE: std::cell::OnceCell<Result<Arc<SourceManager>, String>> = const { std::cell::OnceCell::new() };
+            }
+            return TEST_INSTANCE.with(|instance| instance.get_or_init(|| {
+                let base = crate::test_sandbox::data_env("APPDATA").ok_or("找不到测试数据目录")?;
+                Self::new(PathBuf::from(base).join("AMLight").join("sources")).map(Arc::new)
+            }).clone());
+        }
         static INSTANCE: OnceLock<Result<Arc<SourceManager>,String>> = OnceLock::new();
         INSTANCE.get_or_init(|| {
-            let base = std::env::var_os("APPDATA").or_else(||std::env::var_os("LOCALAPPDATA")).ok_or("找不到应用数据目录")?;
+            let base = crate::test_sandbox::data_env("APPDATA").or_else(||crate::test_sandbox::data_env("LOCALAPPDATA")).ok_or("找不到应用数据目录")?;
             Self::new(PathBuf::from(base).join("AMLight").join("sources")).map(Arc::new)
         }).clone()
     }
@@ -228,5 +239,30 @@ impl SourceManager {
             return Err(format!("初始化通过；搜索调用失败：{}（不会重复刷新）",failed.join(", ")));
         }
         Ok(format!("脚本初始化与声明验证通过（{}）；此音源无搜索能力，播放地址需用具体歌曲验证",record.metadata.version))
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn global_source_registry_is_private_to_each_test_thread() {
+        let manager = SourceManager::global().unwrap();
+        assert!(manager.list().unwrap().is_empty());
+        manager.mutate(|registry| {
+            registry.configs.insert("fixture".into(), json!({"private":true}));
+            Ok(())
+        }).unwrap();
+        assert!(Arc::ptr_eq(&manager, &SourceManager::global().unwrap()));
+        let mine = manager.repository.root().to_path_buf();
+        let other = std::thread::spawn(|| {
+            let manager = SourceManager::global().unwrap();
+            assert!(manager.list().unwrap().is_empty());
+            assert!(manager.state.lock().unwrap().configs.is_empty());
+            manager.repository.root().to_path_buf()
+        }).join().unwrap();
+        assert_ne!(mine, other);
+        assert!(mine.starts_with(std::env::temp_dir()));
     }
 }

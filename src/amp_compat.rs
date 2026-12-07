@@ -1003,6 +1003,9 @@ mod win_detect {
     }
 
     pub(super) fn detect_apple_music_from_registry() -> InstalledAppleMusicInfo {
+        if crate::test_sandbox::is_active() {
+            return InstalledAppleMusicInfo::default();
+        }
         let subkey_w = to_wide_nul(
             "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
         );

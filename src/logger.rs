@@ -147,7 +147,28 @@ fn is_cargo_test_exe_path(exe: &Path) -> bool {
             }
         }
     }
-    false
+    // Cargo's separated build layout also places test harnesses at
+    // build/<crate>/<fingerprint>/out/<integration-name>-<fingerprint>.exe.
+    // Integration test names need not start with the package name. Require
+    // both hashes and the full directory shape instead of accepting arbitrary
+    // installed executables merely because their names contain a dash.
+    let is_fingerprint = |value: &str| {
+        value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let Some((name, fingerprint)) = lower.rsplit_once('-') else { return false; };
+    if name.is_empty() || !is_fingerprint(fingerprint) {
+        return false;
+    }
+    let Some(out_dir) = exe.parent() else { return false; };
+    let Some(fingerprint_dir) = out_dir.parent() else { return false; };
+    let Some(crate_dir) = fingerprint_dir.parent() else { return false; };
+    let Some(build_dir) = crate_dir.parent() else { return false; };
+    out_dir.file_name().and_then(|part| part.to_str())
+        .is_some_and(|part| part.eq_ignore_ascii_case("out"))
+        && fingerprint_dir.file_name().and_then(|part| part.to_str())
+            .is_some_and(is_fingerprint)
+        && build_dir.file_name().and_then(|part| part.to_str())
+            .is_some_and(|part| part.eq_ignore_ascii_case("build"))
 }
 
 fn has_cargo_test_args() -> bool {
@@ -728,6 +749,31 @@ pub fn open_logs_folder() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cargo_test_paths_cover_separated_integration_builds_without_matching_production() {
+        for path in [
+            "C:/repo/target/debug/deps/source_plugins-0123456789abcdef.exe",
+            "C:/repo/target/debug/build/source_plugins/0123456789abcdef/out/source_plugins-abcdef0123456789.exe",
+            "C:/repo/target/debug/build/e2e_live_verify/0123456789abcdef/out/e2e_live_verify-abcdef0123456789.exe",
+            "C:/repo/target/release/build/source_diagnostics/0123456789abcdef/out/source_diagnostics-ABCDEF0123456789.exe",
+            "C:/repo/target/debug/build/auralis/0123456789abcdef/out/Auralis-abcdef0123456789.exe",
+        ] {
+            assert!(is_cargo_test_exe_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "C:/Local/Programs/Auralis/Auralis.exe",
+            "C:/repo/target/debug/Auralis.exe",
+            "C:/Local/Programs/Auralis/source_plugins-abcdef0123456789.exe",
+            "C:/repo/target/debug/build/source_plugins/0123456789abcdef/out/source_plugins.exe",
+            "C:/repo/target/debug/build/source_plugins/0123456789abcdef/out/source_plugins-not-a-hash.exe",
+            "C:/repo/target/debug/build/source_plugins/not-a-hash/out/source_plugins-abcdef0123456789.exe",
+            "C:/repo/target/debug/build/source_plugins/0123456789abcdef/out/source_plugins-abc123.exe",
+            "C:/repo/target/debug/unrelated/source_plugins/0123456789abcdef/out/source_plugins-abcdef0123456789.exe",
+        ] {
+            assert!(!is_cargo_test_exe_path(Path::new(path)), "{path}");
+        }
+    }
 
     fn make_temp_log_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
