@@ -169,6 +169,15 @@ The app lands at `target/release/Auralis.exe`, the installer at `installer/targe
 
 ---
 
+## Usage notice
+
+- This app is for personal study and technical research only. Do not use it for commercial purposes.
+- This app does not bundle, host or distribute any music content or third-party source scripts. Everything you hear comes from the platform accounts you sign in with yourself; copyrights belong to the platforms and their rights holders.
+- You use your own platform accounts (including any membership you have paid for). Please follow each platform's terms of service; how your account is used, and the consequences, are your own responsibility.
+- Custom source scripts are imported by you; their content, availability and compliance are the responsibility of their authors and of you, not of this app.
+- Names such as NetEase Cloud Music, QQ Music, Kugou Music, Bilibili, Spotify and Apple Music are trademarks of their respective owners. They appear here only to state what this app is compatible with, and do not imply any affiliation, licence or partnership with those platforms.
+- If you are a rights holder and believe this project infringes your rights, please contact me via GitHub Issues and I will deal with it promptly once verified.
+
 ## License
 
 Released under the [MIT License](LICENSE). Third-party component and font licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
