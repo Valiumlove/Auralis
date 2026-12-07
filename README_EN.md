@@ -24,7 +24,7 @@ Word-by-word lyrics · Liquid-glass UI · Eight sources, switch any time
   <a href="README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-<img src="docs/screenshots/home.png" alt="Auralis home" width="96%" />
+<img src="docs/screenshots/home-light.png" alt="Auralis light mode" width="96%" />
 
 </div>
 
@@ -37,7 +37,7 @@ Auralis is a desktop music player for Windows, built around one simple idea: you
 NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, and Apple Music all share one interface and one playback queue. Switch the source in Settings, and your playlists can even be copied across services. Auralis is written in Rust and draws its interface directly with Direct2D — no embedded web views — so it starts fast, stays light, and keeps up with high-refresh-rate displays.
 
 > [!WARNING]
-> This is v0.1.1, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
+> This is v0.1.2, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
 
 ---
 
@@ -80,6 +80,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 
 **A hand-drawn interface**
 - Liquid-glass look rendered in real time — translucency, refraction and highlights are computed, not textured
+- Three theme modes — Follow system / Light / Dark — with a smooth 200 ms crossfade; the light palette layers with shadows and hairline borders, and text over cover art stays readable
 - Borderless window with adjustable corner radius; five UI languages (Simplified Chinese, Traditional Chinese, English, Japanese, Korean) applied on the next frame
 
 **Sound, taken seriously**
@@ -118,9 +119,9 @@ Switch in **Settings → Playback backends & sources**:
 
 ## Download & install
 
-Grab the latest installer (e.g. `Auralis-Setup-v0.1.1-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
+Grab the latest installer (e.g. `Auralis-Setup-v0.1.2-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
 
-- Silent install: `Auralis-Setup-v0.1.1-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- Silent install: `Auralis-Setup-v0.1.2-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - Uninstall: Windows "Installed apps", or `Uninstall-Auralis.exe` in the install folder
 
 **Requirements**: Windows 10 / 11 (64-bit); a Direct3D 11 capable GPU (software fallback included).

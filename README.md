@@ -24,7 +24,7 @@
   <strong>简体中文</strong> · <a href="README_EN.md">English</a>
 </p>
 
-<img src="docs/screenshots/home.png" alt="Auralis 主页" width="96%" />
+<img src="docs/screenshots/home-light.png" alt="Auralis 浅色模式" width="96%" />
 
 </div>
 
@@ -37,7 +37,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 在 Auralis 里，网易云、QQ 音乐、酷狗、B 站、本地与 NAS、Spotify、Apple Music 共用同一套界面和播放队列，在设置里点一下就能换音源，歌单还能跨平台互相复制。它用 Rust 编写，界面由 Direct2D 直接绘制，没有网页套壳，所以启动快、占用低，高刷新率屏幕上拖动和滚动也跟手。
 
 > [!WARNING]
-> 当前版本为 v0.1.1，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
+> 当前版本为 v0.1.2，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
 
 ---
 
@@ -80,6 +80,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 
 **界面自己画**
 - 液态玻璃质感：半透明、折射和高光都是实时渲染的，不是贴图
+- 深浅三档主题：跟随系统 / 浅色 / 深色，切换时 200ms 平滑过渡；浅色配色用阴影和细边框分层，封面上的文字始终清晰
 - 无边框窗口，圆角可调；界面语言五种（简体、繁體、English、日本語、한국어），切换下一帧生效
 
 **声音不将就**
@@ -118,9 +119,9 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.1-x64.exe`），双击安装即可。
+前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.2-x64.exe`），双击安装即可。
 
-- 静默安装：`Auralis-Setup-v0.1.1-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- 静默安装：`Auralis-Setup-v0.1.2-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - 卸载：Windows「已安装的应用」，或安装目录下的 `Uninstall-Auralis.exe`
 
 **环境要求**：Windows 10 / 11（64 位）；支持 Direct3D 11 的显卡（无硬件加速时自动软件回退）。
