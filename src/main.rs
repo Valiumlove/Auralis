@@ -16252,7 +16252,7 @@ avc_1080.m3u8
         use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
         use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-        assert_eq!(APP_VERSION, "0.1.1");
+        assert_eq!(APP_VERSION, "0.1.2");
         assert!(is_newer_version("0.0.9", "v0.1.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
 

@@ -1208,6 +1208,15 @@ pub fn launch_installer_silent_now(
 pub fn embedded_changelog_summary(version: &str) -> String {
     let ver = normalize_version(version);
     match ver.as_str() {
+        "0.1.2" => format!(
+            "Auralis v{ver} 更新概要 / What's New:\n\
+             • 抽象语义化 Theme，支持 深色 / 浅色 / 跟随系统 三档\n\
+             • 监听 WM_SETTINGCHANGE，系统主题变化时自动切换\n\
+             • 主题选择持久化到配置文件，启动时恢复\n\
+             • 同步 DWM 沉浸式深色属性\n\
+             • 切换时各颜色做 200ms ease-out 过渡，支持中途反向切换\n\
+             • 测试隔离：使用临时目录与可注入的系统主题，cargo test 默认并行全部通过"
+        ),
         "0.1.1" => format!(
             "Auralis v{ver} 更新概要 / What's New:\n\
              • 新增原生自定义音源管理与 LX Music 兼容支持\n\
@@ -1367,20 +1376,21 @@ mod tests {
     }
 
     #[test]
-    fn release_v011_versions_resources_and_upgrade_are_consistent() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.1");
-        assert!(is_newer_version("0.1.0", "v0.1.1"));
-        assert!(!is_newer_version("0.1.1", "v0.1.1"));
-        let summary = embedded_changelog_summary("v0.1.1");
-        assert!(summary.contains("v0.1.1"));
-        assert!(summary.contains("音质"));
+    fn release_v012_versions_resources_and_upgrade_are_consistent() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.2");
+        assert!(is_newer_version("0.1.1", "v0.1.2"));
+        assert!(!is_newer_version("0.1.2", "v0.1.2"));
+        let summary = embedded_changelog_summary("v0.1.2");
+        assert!(summary.contains("v0.1.2"));
+        assert!(summary.contains("浅色"));
+        assert!(summary.contains("200ms"));
         for rc in [include_str!("../app.rc"), include_str!("../installer/installer.rc")] {
-            assert!(rc.contains("FILEVERSION 0,1,1,0"));
-            assert!(rc.contains("PRODUCTVERSION 0,1,1,0"));
-            assert!(!rc.contains("0.1.0.0"));
+            assert!(rc.contains("FILEVERSION 0,1,2,0"));
+            assert!(rc.contains("PRODUCTVERSION 0,1,2,0"));
+            assert!(!rc.contains("0.1.1.0"));
         }
         for manifest in [include_str!("../app.manifest"), include_str!("../installer/installer.manifest")] {
-            assert!(manifest.contains("version=\"0.1.1.0\""));
+            assert!(manifest.contains("version=\"0.1.2.0\""));
         }
     }
 
