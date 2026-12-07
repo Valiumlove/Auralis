@@ -93,7 +93,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 
 **Bring your own sources**
 - Import LX-compatible third-party source scripts (local file or URL): when a native backend can't provide a playable link, Auralis falls back to them automatically
-- Quality follows your setting, stepping down to the highest tier the source declares; sources can be enabled, updated or removed, and the app bundles no third-party scripts
+- Quality follows your setting; if a source doesn't offer that tier, playback uses a tier the source declares available; sources can be enabled, updated or removed, and the app bundles no third-party scripts
 
 ---
 
@@ -107,7 +107,7 @@ Switch in **Settings → Playback backends & sources**:
 | **QQ Music** | QR or Cookie sign-in; Daily 30, top charts, radio, paged library sync |
 | **Kugou Music** | QR or Cookie sign-in; recommendations, charts, playlists and search |
 | **Local & NAS** | Local folders, SMB shares, WebDAV, Subsonic / Navidrome |
-| **Bilibili Audio** | QR sign-in; music-zone picks, watch history, Watch Later, multi-part collections — audio stream only |
+| **Bilibili Audio** | QR sign-in; music-zone picks, watch history, Watch Later, multi-part collections — audio playback only |
 | **Spotify** | Recommendations, playlists, albums, artist pages and live lyrics |
 | **Apple Music (native)** | Works with the Microsoft Store Apple Music app, lossless included; built-in diagnostics |
 | **External SMTC takeover** | Takes over other players' system media sessions and applies Auralis lyrics and visuals |
