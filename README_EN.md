@@ -37,7 +37,7 @@ Auralis is a desktop music player for Windows, built around one simple idea: you
 NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, and Apple Music all share one interface and one playback queue. Switch the source in Settings, and your playlists can even be copied across services. Auralis is written in Rust and draws its interface directly with Direct2D — no embedded web views — so it starts fast, stays light, and keeps up with high-refresh-rate displays.
 
 > [!WARNING]
-> This is v0.1.2, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
+> This is v0.1.3, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
 
 ---
 
@@ -48,7 +48,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
     <td align="center" width="50%">
       <img src="docs/screenshots/lyrics.png" alt="Word-by-word lyrics" width="100%" />
       <br />
-      <sub><b>Word-by-word lyrics</b> · The line being sung lights up while the rest blur back; Traditional and Simplified lines side by side, background tinted from the cover</sub>
+      <sub><b>Word-by-word lyrics</b> · The line being sung lights up while the rest blur back; Traditional and Simplified lines side by side, background is the track's own cover, enlarged and blurred across the page</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/visualizer.png" alt="Audio visualizer" width="100%" />
@@ -76,7 +76,9 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 
 **Lyrics take centre stage**
 - Word-by-word sync for YRC, TTML and LRC, with glow emphasis and smooth line scrolling
-- Flowing background tinted from the cover art; lyric offset fine-tuning, immersive mode, local lyric import and translation toggle
+- Blurred-cover background: the fullscreen page is covered by the current track's own cover, enlarged and heavily blurred, crossfading on track change — every song gets its own backdrop
+- Auto-hide in fullscreen: when the mouse stays idle, the playback controls, progress bar, song info and the "···" button fade out together, leaving only the background and lyrics; the "···" menu has a "Keep controls visible" toggle that persists across restarts
+- Lyric offset fine-tuning, immersive mode, local lyric import and translation toggle
 
 **A hand-drawn interface**
 - Liquid-glass look rendered in real time — translucency, refraction and highlights are computed, not textured
@@ -86,6 +88,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 **Sound, taken seriously**
 - WASAPI output with native decoding for the main sources, Hi-Res / lossless supported
 - Five visualizer views, per-page frame-rate settings, and an idle mode that sleeps to save resources
+- Adaptive fullscreen-lyrics rendering: the render loop keeps measuring frame time and steps down a tier when it can't keep up, cutting background and animation first while lyric sync and readability never degrade; cache budgets are sized in MB, not by count
 
 **Your playlists, unified**
 - Copy playlists between services with per-track smart matching
@@ -119,9 +122,9 @@ Switch in **Settings → Playback backends & sources**:
 
 ## Download & install
 
-Grab the latest installer (e.g. `Auralis-Setup-v0.1.2-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
+Grab the latest installer (e.g. `Auralis-Setup-v0.1.3-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
 
-- Silent install: `Auralis-Setup-v0.1.2-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- Silent install: `Auralis-Setup-v0.1.3-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - Uninstall: Windows "Installed apps", or `Uninstall-Auralis.exe` in the install folder
 
 **Requirements**: Windows 10 / 11 (64-bit); a Direct3D 11 capable GPU (software fallback included).
@@ -169,14 +172,55 @@ The app lands at `target/release/Auralis.exe`, the installer at `installer/targe
 
 ---
 
-## Usage notice
+## Project Statement
 
-- This app is for personal study and technical research only. Do not use it for commercial purposes.
-- This app does not bundle, host or distribute any music content or third-party source scripts. Everything you hear comes from the platform accounts you sign in with yourself; copyrights belong to the platforms and their rights holders.
-- You use your own platform accounts (including any membership you have paid for). Please follow each platform's terms of service; how your account is used, and the consequences, are your own responsibility.
-- Custom source scripts are imported by you; their content, availability and compliance are the responsibility of their authors and of you, not of this app.
-- Names such as NetEase Cloud Music, QQ Music, Kugou Music, Bilibili, Spotify and Apple Music are trademarks of their respective owners. They appear here only to state what this app is compatible with, and do not imply any affiliation, licence or partnership with those platforms.
-- If you are a rights holder and believe this project infringes your rights, please contact me via GitHub Issues and I will deal with it promptly once verified.
+This project is released under the MIT License. The following statement supplements the MIT License; in the event of any conflict, this statement shall prevail.
+
+*Terminology: "this project" refers to the Auralis project; "user" refers to anyone who uses this project; "official music platforms" collectively refers to the music platforms this project connects to, including NetEase Cloud Music, QQ Music, Kugou Music and Bilibili; "copyrighted data" refers to data whose copyright belongs to others, including but not limited to images, audio and names.*
+
+### 1. Data Sources
+
+1.1 Online data from each official platform is pulled from the platforms' public interfaces through the user's own logged-in platform account (the same data the user can obtain in the official platform's app). This project only displays and plays that data, and is not responsible for its legality or accuracy.
+
+1.2 This project does not bundle any third-party custom source scripts. The online links returned by a custom source imported by the user are provided by that source's author: when playing a song, this project merely passes information such as the song title and artist to the source and plays whatever link the source returns; it cannot verify the accuracy or legality of the link, and the risks of importing and using sources are borne by the user.
+
+1.3 Local data in this project (such as local and NAS music, playlists and listening history) comes from the user's local system or from services the user connects to; this project is not responsible for the legality or accuracy of such data.
+
+### 2. Copyrighted Data
+
+2.1 Copyrighted data may be produced while using this project (including but not limited to downloaded and cached audio). This project does not own such data. To avoid infringement, users must delete the copyrighted data downloaded or cached while using this project **within 24 hours**.
+
+### 3. Music Platform Names
+
+3.1 The names of official music platforms appearing in this project are used only to indicate what this project is compatible with. They do not imply any affiliation, authorization or partnership between this project and those platforms, and are used without malice. If an official music platform finds any such use inappropriate, it may contact this project to have it changed or removed.
+
+### 4. Resource Use
+
+4.1 Some resources used in this project, including but not limited to icons and images, come from the internet. If any of them infringes your rights, please contact this project to have it removed.
+
+### 5. Disclaimer
+
+5.1 The user shall be responsible for any damages of any nature — direct, indirect, special, incidental or consequential — arising from this statement or from the use of, or inability to use, this project (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses).
+
+### 6. Use Restrictions
+
+6.1 This project is completely free and is open-sourced on GitHub for people worldwide to use for technical learning and exchange. This project does not guarantee that the technologies within it do not violate local laws and regulations.
+
+6.2 **Do not use this project in violation of local laws and regulations.** Users bear full responsibility for any illegal or non-compliant acts committed while using this project, whether or not they know that their local laws and regulations do not permit it; this project assumes no direct, indirect, special, incidental or consequential responsibility arising therefrom.
+
+### 7. Copyright Protection
+
+7.1 Music platforms have it hard. Please respect copyright and support official releases.
+
+### 8. Non-Commercial Nature
+
+8.1 This project exists solely for exploring and researching technical feasibility. It accepts no commercial cooperation (including but not limited to advertising) or donations.
+
+### 9. Acceptance
+
+9.1 By using this project, you accept this statement.
+
+If you have any questions, please reach out via GitHub Issues.
 
 ## License
 
