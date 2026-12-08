@@ -3,6 +3,8 @@
 
 mod geometry;
 pub use geometry::PlayerGeometry;
+mod fluid_contrast;
+pub use fluid_contrast::{fluid_dark_alpha, fluid_dark_distance_alpha, fluid_light_alpha, fluid_light_distance_alpha};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::OnceLock;
@@ -27,10 +29,10 @@ pub const RECOVER_TAG_PAD_Y: f32 = 7.0;
 pub const RECOVER_TAG_MAX_TEXT_WIDTH: f32 = 280.0;
 pub const RECOVER_CONTROL_HEIGHT: f32 = 88.0;
 pub const FLUID_COVER_X_RATIO: f32 = 0.10;
-pub const FLUID_COVER_Y_RATIO: f32 = 0.06;
+pub const FLUID_COVER_Y_RATIO: f32 = 0.11;
 pub const FLUID_COVER_HEIGHT_RATIO: f32 = 0.74;
 pub const FLUID_COVER_CORNER_RATIO: f32 = 0.04;
-pub const FLUID_LYRIC_COLUMN_WIDTH_RATIO: f32 = 0.43;
+pub const FLUID_LYRIC_COLUMN_WIDTH_RATIO: f32 = 0.39;
 pub const FLUID_LYRIC_FONT_HEIGHT_RATIO: f32 = 0.052;
 pub const FLUID_LYRIC_EDGE_FADE_HEIGHT_RATIO: f32 = 0.12;
 pub const FLUID_CONTROLS_IDLE_SECS: f32 = 2.5;
@@ -111,6 +113,118 @@ pub enum BackgroundMode {
     #[default]
     ColorTint,
     CoverBlurFade,
+    /// Album-derived, low-resolution animated background, consumed only by Fluid.
+    FluidMesh,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluidMode {
+    Layers,
+    #[default]
+    Blobs,
+}
+
+/// Constant theme treatment; independent of audio levels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FluidOverlay {
+    pub mix: [f32; 3],
+    pub opacity: f32,
+    pub brightness: f32,
+}
+impl Default for FluidOverlay {
+    fn default() -> Self {
+        Self { mix: [0.0; 3], opacity: 0.10, brightness: 1.0 }
+    }
+}
+impl FluidOverlay {
+    pub const fn light() -> Self {
+        Self { mix: [1.0; 3], opacity: 0.60, brightness: 1.0 }
+    }
+}
+fn deserialize_light_overlay<'de, D: Deserializer<'de>>(d: D) -> Result<FluidOverlay, D::Error> {
+    #[derive(Deserialize)]
+    struct PartialOverlay {
+        mix: Option<[f32; 3]>,
+        opacity: Option<f32>,
+        brightness: Option<f32>,
+    }
+    let partial = PartialOverlay::deserialize(d)?;
+    let baseline = FluidOverlay::light();
+    Ok(FluidOverlay {
+        mix: partial.mix.unwrap_or(baseline.mix),
+        opacity: partial.opacity.unwrap_or(baseline.opacity),
+        brightness: partial.brightness.unwrap_or(baseline.brightness),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FluidMeshConfig {
+    pub fluid_mode: FluidMode,
+    /// The disabled tier retains the current static mesh without animation.
+    pub enabled: bool,
+    pub layer_count: u8,
+    pub blob_count: u8,
+    /// Multiplier: blobs complete an orbit in roughly 10-15 seconds at 1.0.
+    pub drift_speed: f32,
+    /// Gaussian blur radius in pixels of the 96px cover source.
+    pub blur_radius: f32,
+    pub saturation_boost: f32,
+    /// Fixed brightness differences between blobs/layers, never beat modulation.
+    pub brightness_variation: f32,
+    /// Multiplier for orbital translation, independent of drift speed.
+    pub drift_amplitude: f32,
+    pub brightness: f32,
+    pub dark_overlay: FluidOverlay,
+    #[serde(default = "FluidOverlay::light", deserialize_with = "deserialize_light_overlay")]
+    pub light_overlay: FluidOverlay,
+}
+impl Default for FluidMeshConfig {
+    fn default() -> Self {
+        Self {
+            fluid_mode: FluidMode::Blobs,
+            enabled: true,
+            layer_count: 3,
+            blob_count: 6,
+            drift_speed: 1.0,
+            blur_radius: 10.0,
+            saturation_boost: 1.55,
+            brightness_variation: 0.28,
+            drift_amplitude: 1.3,
+            brightness: 1.0,
+            dark_overlay: FluidOverlay::default(),
+            light_overlay: FluidOverlay::light(),
+        }
+    }
+}
+impl FluidMeshConfig {
+    /// Bound user supplied JSON values before allocating targets or updating time.
+    pub fn sanitized(mut self) -> Self {
+        fn finite(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+            if value.is_finite() { value.clamp(min, max) } else { fallback }
+        }
+        fn overlay(mut value: FluidOverlay, baseline: FluidOverlay) -> FluidOverlay {
+            for (channel, fallback) in value.mix.iter_mut().zip(baseline.mix) {
+                *channel = finite(*channel, fallback, 0.0, 1.0);
+            }
+            value.opacity = finite(value.opacity, baseline.opacity, 0.0, 1.0);
+            value.brightness = finite(value.brightness, baseline.brightness, 0.0, 2.0);
+            value
+        }
+        self.layer_count = self.layer_count.clamp(3, 4);
+        self.blob_count = self.blob_count.clamp(5, 6);
+        self.drift_speed = finite(self.drift_speed, 1.0, 0.0, 4.0);
+        self.blur_radius = finite(self.blur_radius, 10.0, 2.0, 48.0);
+        self.saturation_boost = finite(self.saturation_boost, 1.55, 0.0, 3.0);
+        self.brightness_variation = finite(self.brightness_variation, 0.28, 0.0, 0.6);
+        self.drift_amplitude = finite(self.drift_amplitude, 1.3, 0.0, 2.0);
+        self.brightness = finite(self.brightness, 1.0, 0.0, 2.0);
+        self.dark_overlay = overlay(self.dark_overlay, FluidOverlay::default());
+        self.light_overlay = overlay(self.light_overlay, FluidOverlay::light());
+        self
+    }
 }
 
 /// An optional analytical curve avoids truncating distant rows to the Classic table.
@@ -321,6 +435,7 @@ pub struct PlayerLayout {
     pub past_line_blur_transition: PastLineTransition,
     pub word_glow: WordGlow,
     pub background_mode: BackgroundMode,
+    pub fluid_mesh: FluidMeshConfig,
     pub geometry: PlayerGeometry,
 }
 
@@ -360,6 +475,7 @@ impl Default for PlayerLayout {
             past_line_blur_transition: PastLineTransition::default(),
             word_glow: WordGlow::default(),
             background_mode: BackgroundMode::ColorTint,
+            fluid_mesh: FluidMeshConfig::default(),
             geometry: PlayerGeometry::default(),
         }
     }
@@ -367,7 +483,31 @@ impl Default for PlayerLayout {
 impl PlayerLayout {
     pub fn fluid() -> &'static Self {
         static FLUID: OnceLock<PlayerLayout> = OnceLock::new();
-        FLUID.get_or_init(|| serde_json::from_str(FLUID_JSON).expect("embedded Fluid layout"))
+        FLUID.get_or_init(|| {
+            let mut layout: Self = serde_json::from_str(FLUID_JSON).expect("embedded Fluid layout");
+            // Optional adjacent config is read once per process and affects Fluid only.
+            // Render fixtures keep their embedded defaults unless a path is explicit.
+            let explicit = std::env::var_os("AURALIS_FLUID_CONFIG").map(std::path::PathBuf::from);
+            let path = explicit.or_else(|| {
+                if crate::test_sandbox::is_active() { return None; }
+                std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("fluid-background.json")))
+            });
+            if let Some(path) = path {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    match serde_json::from_slice::<FluidMeshConfig>(&bytes) {
+                        Ok(config) => layout.fluid_mesh = config.sanitized(),
+                        Err(error) => eprintln!("Fluid background config {}: {error}", path.display()),
+                    }
+                }
+            }
+            // Opt-in comparison hook, read once at startup; never a settings-page option.
+            match std::env::var("AURALIS_TEST_FLUID_MODE").as_deref() {
+                Ok("layers") => layout.fluid_mesh.fluid_mode = FluidMode::Layers,
+                Ok("blobs") => layout.fluid_mesh.fluid_mode = FluidMode::Blobs,
+                _ => {}
+            }
+            layout
+        })
     }
 
     pub fn recover() -> &'static Self {
@@ -509,10 +649,10 @@ mod tests {
         assert_eq!(layout.cover_width_ratio, 0.34);
         assert_eq!(layout.cover_height_ratio, 0.74);
         assert_eq!(layout.cover_x_ratio, 0.10);
-        assert_eq!(layout.cover_y_ratio, 0.06);
+        assert_eq!(layout.cover_y_ratio, 0.11);
         assert_eq!(layout.cover_corner_radius_ratio, 0.04);
-        assert_eq!(layout.lyric_x_start_ratio, 0.47);
-        assert_eq!(layout.lyric_column_width_ratio, 0.43);
+        assert_eq!(layout.lyric_x_start_ratio, 0.53);
+        assert_eq!(layout.lyric_column_width_ratio, 0.39);
         assert_eq!(FLUID_LYRIC_FONT_HEIGHT_RATIO, 0.052);
         assert_eq!(FLUID_LYRIC_EDGE_FADE_HEIGHT_RATIO, 0.12);
         for (width, height) in [(1400.0, 920.0), (900.0, 700.0), (1000.0, 700.0)] {
@@ -522,10 +662,49 @@ mod tests {
         }
         assert_eq!(layout.active_line_anchor, 0.34);
         assert_eq!(layout.controls_mode, ControlsMode::AutoHide);
-        assert_eq!(layout.background_mode, BackgroundMode::ColorTint);
+        assert_eq!(layout.background_mode, BackgroundMode::FluidMesh);
         assert!((layout.blur_by_distance.sample(1) - 3.2).abs() < f32::EPSILON);
         assert!((layout.opacity_by_distance.evaluate(1, false) - 0.32).abs() < f32::EPSILON);
         assert!((layout.opacity_by_distance.evaluate(1, true) - 0.224).abs() < 0.001);
+    }
+
+    #[test]
+    fn fluid_mesh_partial_config_keeps_theme_defaults_and_static_tier() {
+        let layout: PlayerLayout = serde_json::from_str(
+            r#"{"fluid_mesh":{"fluid_mode":"layers","enabled":false,"light_overlay":{"opacity":0.65}}}"#,
+        ).unwrap();
+        assert_eq!(layout.fluid_mesh.fluid_mode, FluidMode::Layers);
+        assert!(!layout.fluid_mesh.enabled);
+        assert_eq!(layout.fluid_mesh.layer_count, 3);
+        assert_eq!(layout.fluid_mesh.blob_count, 6);
+        assert_eq!(layout.fluid_mesh.saturation_boost, 1.55);
+        assert_eq!(layout.fluid_mesh.light_overlay.mix, [1.0; 3]);
+        assert_eq!(layout.fluid_mesh.light_overlay.opacity, 0.65);
+        assert_eq!(layout.fluid_mesh.light_overlay.brightness, 1.0);
+        assert_eq!(layout.background_mode, BackgroundMode::ColorTint);
+        let empty: PlayerLayout = serde_json::from_str(r#"{"fluid_mesh":{"light_overlay":{}}}"#).unwrap();
+        assert_eq!(empty.fluid_mesh, FluidMeshConfig::default());
+        let fluid = PlayerLayout::fluid();
+        assert_eq!(fluid.fluid_mesh, FluidMeshConfig::default());
+        assert_eq!(serde_json::from_str::<PlayerLayout>(&serde_json::to_string(fluid).unwrap()).unwrap(), *fluid);
+    }
+
+    #[test]
+    fn fluid_mesh_bounds_resource_counts_and_nonfinite_animation_values() {
+        let config = FluidMeshConfig {
+            layer_count: 255, blob_count: 0, drift_speed: f32::INFINITY,
+            blur_radius: -1.0, brightness: f32::NAN,
+            light_overlay: FluidOverlay { mix: [-1.0, f32::NAN, 9.0], opacity: 3.0, brightness: -2.0 },
+            ..FluidMeshConfig::default()
+        }.sanitized();
+        assert_eq!(config.layer_count, 4);
+        assert_eq!(config.blob_count, 5);
+        assert_eq!(config.drift_speed, 1.0);
+        assert_eq!(config.blur_radius, 2.0);
+        assert_eq!(config.brightness, 1.0);
+        assert_eq!(config.light_overlay.mix, [0.0, 1.0, 1.0]);
+        assert_eq!(config.light_overlay.opacity, 1.0);
+        assert_eq!(config.light_overlay.brightness, 0.0);
     }
 
 }

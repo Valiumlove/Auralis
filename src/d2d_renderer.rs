@@ -1,6 +1,7 @@
 #![cfg(target_os = "windows")]
 
 mod recover_background;
+pub(crate) mod fluid_mesh;
 pub(crate) mod classic_light;
 
 use crate::theme::{Color, RectF, Theme};
@@ -1371,6 +1372,7 @@ pub struct D2DRenderer {
     lyrics_mesh_bmp: Option<ID2D1Bitmap1>,
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
     recover_background: std::cell::RefCell<recover_background::RecoverBackgroundState>,
+    fluid_mesh: std::cell::RefCell<fluid_mesh::FluidMeshState>,
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_art_stem: String,
     mesh_last_free_blur: bool,
@@ -2674,6 +2676,7 @@ impl D2DRenderer {
                 lyrics_mesh_bmp: None,
                 lyrics_mesh_out_bmp: None,
                 recover_background: std::cell::RefCell::new(recover_background::RecoverBackgroundState::default()),
+                fluid_mesh: std::cell::RefCell::new(fluid_mesh::FluidMeshState::default()),
                 mesh_last_bake_at: None,
                 mesh_last_art_stem: String::new(),
                 mesh_last_free_blur: false,
@@ -8507,6 +8510,7 @@ impl D2DRenderer {
     }
 
     pub fn release_lyrics_gpu_surfaces(&mut self) {
+        self.fluid_mesh.get_mut().release_gpu();
         if self.recover_background.get_mut().has_surfaces() {
             *self.recover_background.get_mut() = recover_background::RecoverBackgroundState::default();
             self.gpu_staging_dirty = true;
@@ -8832,6 +8836,22 @@ impl D2DRenderer {
         bg_layout: Option<(&IDWriteTextLayout, f32)>,
         trans_layout: Option<(&IDWriteTextLayout, f32)>,
     ) {
+        self.ensure_lyrics_line_bitmap_with_secondary_alpha(key, vocal_max_w, total_h, align, main_layout, bg_layout, trans_layout, None);
+    }
+
+    /// Fluid can bake readable secondary ink while other layouts retain their exact alpha.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_lyrics_line_bitmap_with_secondary_alpha(
+        &mut self,
+        key: LyricsLineBmpKey,
+        vocal_max_w: f32,
+        total_h: f32,
+        align: TextAlign,
+        main_layout: &IDWriteTextLayout,
+        bg_layout: Option<(&IDWriteTextLayout, f32)>,
+        trans_layout: Option<(&IDWriteTextLayout, f32)>,
+        secondary_alpha: Option<f32>,
+    ) {
         let scale = self.effective_lyrics_blur_scale();
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
             if (existing.scale - scale).abs() < 0.01 {
@@ -8936,7 +8956,7 @@ impl D2DRenderer {
                     bg_lay,
                     pad_dip,
                     pad_dip + bg_dy,
-                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary),
+                    self.theme.mix_color(Color::rgba(255, 255, 255, secondary_alpha.unwrap_or(0.72)), Theme::light().text_primary),
                 );
                 self.dc.SetTransform(&scale_xf);
             }
@@ -8946,7 +8966,7 @@ impl D2DRenderer {
                     tr_lay,
                     pad_dip,
                     pad_dip + tr_dy,
-                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary),
+                    self.theme.mix_color(Color::rgba(255, 255, 255, secondary_alpha.unwrap_or(0.68)), Theme::light().text_primary),
                 );
             }
 
@@ -10846,6 +10866,7 @@ impl D2DRenderer {
         decoded_cpu: DecodedArtworkCpu,
         hero_res: bool,
     ) -> bool {
+        self.fluid_mesh.get_mut().capture(&key, &decoded_cpu);
         let stem = crate::am_api::artwork_canonical_stem(&key);
         let incoming_dim = decoded_cpu.width.max(decoded_cpu.height);
 
@@ -12887,7 +12908,7 @@ mod tests {
         unsafe { let _ = DestroyWindow(hwnd); }
     }
 
-    fn artwork_working_set_test_renderer() -> (HWND, D2DRenderer) {
+    pub(super) fn artwork_working_set_test_renderer() -> (HWND, D2DRenderer) {
         unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             DefWindowProcW(h, m, w, l)
         }

@@ -4,6 +4,11 @@
 mod test_support;
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--auralis-fluid-fixture") {
+        fluid_fixture();
+        return;
+    }
     #[cfg(debug_assertions)]
     if std::env::args().nth(1).as_deref() == Some("--auralis-source-diagnose") {
         if let Err(error) = am_light_lib::sources::diagnostics::command_line() {
@@ -25,6 +30,183 @@ fn main() {
         return;
     }
     am_light_lib::run()
+}
+
+/// Opt-in, isolated Direct2D acceptance capture; optional local PCM playback, no network.
+#[cfg(target_os = "windows")]
+fn fluid_fixture() {
+    use am_light_lib::app_ui::{AppUi, PageRoute};
+    use am_light_lib::backends::PlaybackBackend;
+    use am_light_lib::d2d_renderer::D2DRenderer;
+    use am_light_lib::player_layout::{FluidMode, LayoutPreset};
+    use am_light_lib::smtc::SmtcState;
+    use am_light_lib::theme::ThemeMode;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP};
+    unsafe extern "system" fn fixture_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+    fn cover_bmp(kind: &str) -> Vec<u8> {
+        const SIDE: u32 = 384;
+        let size = 54 + SIDE * SIDE * 4;
+        let mut data = vec![0u8; size as usize];
+        data[..2].copy_from_slice(b"BM");
+        data[2..6].copy_from_slice(&size.to_le_bytes());
+        data[10..14].copy_from_slice(&54u32.to_le_bytes());
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&SIDE.to_le_bytes());
+        data[22..26].copy_from_slice(&SIDE.to_le_bytes());
+        data[26..28].copy_from_slice(&1u16.to_le_bytes());
+        data[28..30].copy_from_slice(&32u16.to_le_bytes());
+        for y in 0..SIDE { for x in 0..SIDE {
+            let [r,g,b] = match kind {
+                "red" => if x < SIDE/2 { [222, 40 + (y/4) as u8, 40] } else { [104 + (y/4) as u8, 22, 67] },
+                "blue" => if x < SIDE/2 { [28, 69 + (y/4) as u8, 228] } else { [34, 28, 111 + (y/4) as u8] },
+                _ => { let v = if x+y < SIDE { 240 } else { 16 }; [v,v,v] },
+            };
+            let at = 54 + ((y*SIDE+x)*4) as usize;
+            data[at..at+4].copy_from_slice(&[b,g,r,255]);
+        }}
+        data
+    }
+    fn audio_wav(path: &std::path::Path) {
+        use std::io::Write;
+        let sample_count = 48_000u32 * 30;
+        let payload_size = sample_count * 4;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        f.write_all(b"RIFF").unwrap(); f.write_all(&(payload_size+36).to_le_bytes()).unwrap(); f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap(); f.write_all(&1u16.to_le_bytes()).unwrap(); f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&48_000u32.to_le_bytes()).unwrap(); f.write_all(&192_000u32.to_le_bytes()).unwrap();
+        f.write_all(&4u16.to_le_bytes()).unwrap(); f.write_all(&16u16.to_le_bytes()).unwrap(); f.write_all(b"data").unwrap(); f.write_all(&payload_size.to_le_bytes()).unwrap();
+        for i in 0..sample_count {
+            let value = ((i as f64 * std::f64::consts::TAU * 220.0 / 48_000.0).sin() * 2048.0) as i16;
+            f.write_all(&value.to_le_bytes()).unwrap(); f.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+    std::env::set_var("AM_LIGHT_TEST_SANDBOX", "1");
+    let output = std::path::PathBuf::from(std::env::args_os().nth(2).expect("fixture output directory"));
+    let selection = std::env::args().nth(3).unwrap_or_else(|| "matrix".into());
+    let audio = selection.ends_with("-audio");
+    std::fs::create_dir_all(&output).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _runtime = rt.enter();
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let cls = w!("AuralisFluidAcceptance");
+        let wc = WNDCLASSW { lpfnWndProc: Some(fixture_proc), hInstance: hinst, lpszClassName: cls, ..Default::default() };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, cls, w!("Fluid acceptance"), WS_POPUP, 0, 0, 1400, 920, None, None, Some(hinst), None).unwrap()
+    };
+    let frozen = std::time::Instant::now() - std::time::Duration::from_secs(10);
+    let step = |ui: &mut AppUi, renderer: &mut D2DRenderer| am_light_lib::test_sandbox::with_mesh_bake_time(frozen, || ui.step_and_render_ex(renderer, 1.0/60.0, false));
+    let presets = if selection == "presets-only" { vec![LayoutPreset::Classic, LayoutPreset::ReCover] } else { vec![LayoutPreset::Fluid] };
+    for preset in presets {
+        let modes = if selection.starts_with("layers-") { vec![FluidMode::Layers] } else if selection.starts_with("blobs-") || preset != LayoutPreset::Fluid { vec![FluidMode::Blobs] } else { vec![FluidMode::Layers, FluidMode::Blobs] };
+        for mode in modes {
+            for light in [false, true] {
+                if selection == "contrast-only" && !light { continue; }
+                for cover in ["red", "blue", "bw"] {
+                    let scenarios: &[&str] = if selection == "presets-only" { &["plain", "translated", "queue", "no-lyrics"] } else { &["plain"] };
+                    for &scenario in scenarios {
+                    if (selection.contains("-playing") || selection.contains("-paused"))
+                        && (light || cover != "red") { continue; }
+                    let mut renderer = D2DRenderer::new(hwnd, 1400, 920, 1.0).unwrap();
+                    let key = format!("fixture:fluid:{cover}");
+                    assert!(renderer.insert_artwork_bytes(key.clone(), &cover_bmp(cover), true));
+                    let mut ui = AppUi::new(0);
+                    ui.settings.theme_mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
+                    ui.settings.playback_backend = PlaybackBackend::NetEase;
+                    ui.settings.player_layout_preset = preset;
+                    ui.settings.reduce_motion = false;
+                    ui.settings.lyrics_free_blur = true;
+                    let mut layout = preset.layout().clone();
+                    layout.fluid_mesh.fluid_mode = mode;
+                    let layout = Box::leak(Box::new(layout));
+                    ui.lyrics_view.set_player_layout(layout);
+                    ui.lyrics_view.music_free_blur = true;
+                    ui.route = PageRoute::Home;
+                    ui.show_lyrics_overlay = true;
+                    ui.is_window_minimized = false;
+                    ui.is_window_focused = true;
+                    let mut state = SmtcState { active: true, title: "Fluid".into(), artist: "Album colour study".into(), album: format!("fixture-{cover}"), status: if selection.contains("-paused") || selection == "presets-only" { "Paused" } else { "Playing" }.into(), position_sec: 12.0, duration_sec: 180.0, artwork_url: Some(key), ..Default::default() };
+                    if audio {
+                        let path = output.join("local-playback-48k-stereo.wav");
+                        audio_wav(&path);
+                        am_light_lib::native_player::set_saved_volume(0.0);
+                        let track = am_light_lib::am_agent::AgentTrackInput { id: "local:fluid-acceptance".into(), name: state.title.clone(), artist_name: state.artist.clone(), album_name: state.album.clone(), duration_sec: 30.0, artwork_url: state.artwork_url.clone(), ..Default::default() };
+                        let stream = am_light_lib::backends::ResolvedAudioStream { file_ext: "wav".into(), codec: "PCM".into(), quality_label: "Local PCM acceptance".into(), ..Default::default() };
+                        state = am_light_lib::native_player::start_playback_file("netease", Some((vec![track],0)), None, stream, path).expect("actual local WAV playback");
+                    }
+                    ui.on_playback_state_changed(state);
+                    ui.current_lyrics_key = format!("fixture:fluid:lyrics:{scenario}");
+                    ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics(if scenario == "no-lyrics" { "" } else { "[00:00.00]The colours move slowly\n[00:08.00]Across the quiet room\n[00:12.00]Let the music flow\n[00:22.00]And carry us away\n[00:32.00]Into the evening light\n[00:42.00]Until we meet again" }, if selection.starts_with("contrast-") || scenario == "translated" { Some("[00:00.00]Colours drifting\n[00:08.00]A quiet room\n[00:12.00]Music keeps flowing\n[00:22.00]Carry us away\n[00:32.00]Evening light\n[00:42.00]Meet again") } else { None }, "Fluid acceptance");
+                    ui.lyrics_loading = false;
+                    ui.lyrics_view.show_lyrics = true;
+                    ui.lyrics_view.show_queue = scenario == "queue";
+                    for _ in 0..120 { step(&mut ui, &mut renderer); }
+                    let retained_surfaces = renderer.fluid_mesh_surface_identities();
+                    if preset == LayoutPreset::Fluid { assert!(retained_surfaces.is_some()); }
+                    let name = if selection == "presets-only" { format!("{:?}-{}-{cover}-{scenario}", preset, if light { "light" } else { "dark" }) } else { format!("{:?}-{:?}-{}-{cover}", preset, mode, if light { "light" } else { "dark" }) }.to_lowercase();
+                    renderer.pending_capture_path = Some(output.join(format!("{name}.png")));
+                    step(&mut ui, &mut renderer);
+                    if selection.starts_with("contrast-") {
+                        for second in 0..=40 {
+                            renderer.begin_draw(renderer.theme().bg_base);
+                            assert!(renderer.draw_fluid_mesh_bg(am_light_lib::theme::RectF { x: 0.0, y: 0.0, w: 1400.0, h: 920.0 }, Some(&format!("fixture:fluid:{cover}")), None, second as f32, false, &layout.fluid_mesh));
+                            renderer.pending_capture_path = Some(output.join(format!("{name}-background-{second:02}.png")));
+                            renderer.end_draw_and_present(false);
+                        }
+                    }
+                    if preset == LayoutPreset::Fluid && cover == "red" && !audio {
+                        for second in 0..=5 {
+                            if second > 0 { for _ in 0..59 { step(&mut ui, &mut renderer); } }
+                            renderer.pending_capture_path = Some(output.join(format!("{name}-sequence-{second}.png")));
+                            step(&mut ui, &mut renderer);
+                        }
+                    }
+                    if selection.contains("-playing") || selection.contains("-paused") {
+                        let start = std::time::Instant::now();
+                        println!("Fluid fixture ready: pid={} mode={selection}", std::process::id());
+                        std::fs::write(output.join("ready.txt"), std::process::id().to_string()).unwrap();
+                        let mut audio_captures = Vec::new();
+                        let audio_initial_position = am_light_lib::native_player::get_playback_state().position_sec;
+                        while start.elapsed().as_secs_f32() < 20.0 {
+                            let frame = std::time::Instant::now();
+                            if audio {
+                                let native = am_light_lib::native_player::get_playback_state();
+                                assert_eq!(native.status, "Playing");
+                                ui.on_playback_state_changed(native.clone());
+                                let second = audio_captures.len();
+                                if second <= 5 && start.elapsed().as_secs_f64() >= second as f64 {
+                                    renderer.pending_capture_path = Some(output.join(format!("{name}-sequence-{second}.png")));
+                                    audio_captures.push(serde_json::json!({"second":second,"wall_seconds":start.elapsed().as_secs_f64(),"native_position_seconds":native.position_sec,"phase_seconds":ui.lyrics_view.fluid_mesh_phase,"status":native.status}));
+                                }
+                            }
+                            if ui.needs_continuous_animation() {
+                                step(&mut ui, &mut renderer);
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs_f64((1.0/60.0-frame.elapsed().as_secs_f64()).max(0.0)));
+                        }
+                        if audio {
+                            let final_position = am_light_lib::native_player::get_playback_state().position_sec;
+                            assert!(final_position - audio_initial_position > 15.0);
+                            std::fs::write(output.join("real-playback-sequence.json"), serde_json::to_vec_pretty(&serde_json::json!({"initial_position":audio_initial_position,"final_position":final_position,"captures":audio_captures,"output_volume":0.0,"source":"30s 48kHz 16bit stereo local WAV through native_player / Media Foundation / WASAPI"})).unwrap()).unwrap();
+                            am_light_lib::native_player::stop_and_clear();
+                        }
+                    }
+                    assert_eq!(renderer.fluid_mesh_surface_identities(), retained_surfaces);
+                    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+                    println!("Captured {name}");
+                    }
+                }
+            }
+        }
+    }
+    unsafe { let _ = DestroyWindow(hwnd); }
 }
 
 #[cfg(test)]
@@ -51,6 +233,50 @@ mod tests {
     use base64::{engine::general_purpose, Engine as _};
     use serde_json::json;
     use std::f32::consts::PI;
+
+    #[test]
+    #[ignore = "manual Fluid layout screenshot acceptance with a local cover"]
+    fn capture_fluid_group_shift() {
+        let _guard = crate::test_support::lock_runtime();
+        use am_light_lib::player_layout::{LayoutPreset, PlayerLayout};
+        use am_light_lib::smtc::SmtcState;
+        let output = std::path::PathBuf::from(std::env::var_os("AURALIS_SHIFT_OUTPUT").expect("output path"));
+        let cover = std::fs::read(std::env::var_os("AURALIS_SHIFT_COVER").expect("local cover")).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        let frozen = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        for (width, height) in [(1920, 1080), (1280, 720)] {
+            for preset in [LayoutPreset::Fluid, LayoutPreset::Classic, LayoutPreset::ReCover] {
+                for before in [true, false] {
+                    let (_window, mut renderer) = bilibili_gpu_test_renderer(width, height);
+                    assert!(renderer.insert_artwork_bytes("shift-cover".into(), &cover, true));
+                    let mut ui = AppUi::new(0);
+                    ui.settings.player_layout_preset = preset;
+                    ui.settings.theme_mode = am_light_lib::theme::ThemeMode::Dark;
+                    let mut layout: PlayerLayout = preset.layout().clone();
+                    if before && preset == LayoutPreset::Fluid {
+                        layout.cover_y_ratio = 0.06;
+                        layout.lyric_x_start_ratio = 0.47;
+                        layout.lyric_column_width_ratio = 0.43;
+                    }
+                    ui.lyrics_view.set_player_layout(Box::leak(Box::new(layout)));
+                    ui.show_lyrics_overlay = true;
+                    ui.is_window_focused = true;
+                    ui.mouse_pos = (-100.0, -100.0);
+                    ui.on_playback_state_changed(SmtcState { active: true, title: "TIRED OF PROBLEMS".into(), artist: "NUEKI / TOLCHONOV / Glichery".into(), status: "Paused".into(), position_sec: 12.0, duration_sec: 180.0, artwork_url: Some("shift-cover".into()), ..Default::default() });
+                    ui.current_lyrics_key = "shift-lyrics".into();
+                    ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics("[00:00]The colours move slowly\n[00:08]Across the quiet room\n[00:12]Let the music flow\n[00:22]And carry us away\n[00:32]Into the evening light", None, "Layout acceptance");
+                    ui.lyrics_loading = false;
+                    ui.lyrics_view.show_lyrics = true;
+                    for _ in 0..120 {
+                        am_light_lib::test_sandbox::with_mesh_bake_time(frozen, || ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true));
+                    }
+                    let name = format!("{preset:?}-{width}x{height}-{}.png", if before { "before" } else { "after" });
+                    renderer.save_backbuffer_to_png(&output.join(name)).unwrap();
+                    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+                }
+            }
+        }
+    }
 
     fn fake_jwt(header_json: &str, payload_json: &str) -> String {
         let h = general_purpose::URL_SAFE_NO_PAD.encode(header_json.as_bytes());
