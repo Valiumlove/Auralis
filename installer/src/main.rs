@@ -745,6 +745,14 @@ fn post_update_summary_path() -> Option<PathBuf> {
 }
 
 fn embedded_changelog_summary(version: &str) -> String {
+    if version.trim_start_matches('v') == "0.1.4" {
+        return format!(
+            "Auralis v{version} 更新概要 / What's New:\n\
+             • 新增「律动流体」背景（Fluid 布局）：背景由当前歌曲的专辑封面映射生成，色彩缓缓流动，每首歌都有自己的背景；深色、黑白、单色封面也做了适配，不会塌成一片黑或一片灰\n\
+             • Fluid 布局调整：封面与播放控制整体下移，歌词列右移，排版更舒展\n\
+             • 暂停时背景自动冻结，流体结果有缓存，切回听过的歌不重复生成"
+        );
+    }
     format!(
         "Auralis v{version} 更新概要 / What's New:\n\
          • 模糊封面背景\n\

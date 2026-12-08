@@ -1,6 +1,6 @@
 [package]
 name = "auralis"
-version = "0.1.3"
+version = "0.1.4"
 description = "Auralis native Windows desktop music client with Direct2D UI, synced lyrics, and audio visualizer"
 authors = ["N20xDuli"]
 license = "MIT"
