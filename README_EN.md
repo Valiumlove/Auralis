@@ -58,6 +58,18 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
   </tr>
   <tr>
     <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid.png" alt="Rhythmic fluid background" width="100%" />
+      <br />
+      <sub><b>Rhythmic fluid</b> · In the Fluid layout the backdrop is mapped from the album artwork and flows with the music; shown here with a bright cover in light mode, dark text staying crisp</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid-2.png" alt="Rhythmic fluid with bilingual lyrics" width="100%" />
+      <br />
+      <sub><b>Rhythmic fluid · bilingual lines</b> · English lines with Chinese translations beneath; change the song and the backdrop takes on that cover's colours</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <img src="docs/screenshots/home.png" alt="Home" width="100%" />
       <br />
       <sub><b>Home</b> · Top picks, chart playlists and top albums in sections, with the liquid-glass player bar floating over every page</sub>
@@ -77,6 +89,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 **Lyrics take centre stage**
 - Word-by-word sync for YRC, TTML and LRC, with glow emphasis and smooth line scrolling
 - Blurred-cover background: the fullscreen page is covered by the current track's own cover, enlarged and heavily blurred, crossfading on track change — every song gets its own backdrop
+- Rhythmic fluid background (Fluid layout): a colour field mapped from the album artwork, flowing with the music where the colours sit in the image; every cover is normalised per song, so dark, monochrome and single-colour covers never collapse into flat black or grey
 - Auto-hide in fullscreen: when the mouse stays idle, the playback controls, progress bar, song info and the "···" button fade out together, leaving only the background and lyrics; the "···" menu has a "Keep controls visible" toggle that persists across restarts
 - Lyric offset fine-tuning, immersive mode, local lyric import and translation toggle
 
