@@ -1,0 +1,45 @@
+{
+  "description": "左侧封面与右侧逐字歌词并列呈现",
+  "layout_kind": "fluid",
+  "use_theme_inactive_opacity": false,
+  "cover_mode": "card",
+  "cover_width_ratio": 0.34,
+  "cover_corner_radius_ratio": 0.04,
+  "cover_x_ratio": 0.10,
+  "cover_y_ratio": 0.06,
+  "cover_height_ratio": 0.74,
+  "title_mode": "below_left",
+  "controls_mode": "auto_hide",
+  "lyric_align": "left",
+  "lyric_x_start_ratio": 0.47,
+  "lyric_column_width_ratio": 0.43,
+  "lyric_font_scale": 1.0,
+  "lyric_font_weight": 700,
+  "active_line_anchor": 0.34,
+  "blur_by_distance": {
+    "values": [0.0, 3.2, 3.8, 4.4, 4.8],
+    "past_multiplier": 1.0
+  },
+  "opacity_by_distance": {
+    "values": [1.0, 0.32, 0.24, 0.16, 0.10],
+    "past_multiplier": 0.70
+  },
+  "word_glow": {
+    "offset": [0.0, 0.0],
+    "opacity": 1.0,
+    "blur": 1.0,
+    "apply_to_unsung": false
+  },
+  "background_mode": "color_tint",
+  "geometry": {
+    "lyric_font_width_ratio": 0.10,
+    "lyric_font_height_ratio": 0.10,
+    "lyric_font_height_min": 30.0,
+    "lyric_font_min": 30.0,
+    "lyric_font_max": 58.0,
+    "lyric_translation_font_ratio": 0.55,
+    "lyric_translation_font_min": 16.0,
+    "lyric_translation_font_max": 32.0,
+    "lyric_translation_font_weight": 500
+  }
+}

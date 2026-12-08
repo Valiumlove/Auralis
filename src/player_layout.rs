@@ -1,4 +1,4 @@
-//! Playback-page parameters shared by Classic and ReCover.
+//! Playback-page parameters shared by Classic, ReCover, and Fluid.
 //! Missing JSON fields, including nested fields, retain the existing Classic values.
 
 mod geometry;
@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 pub const CLASSIC_JSON: &str = include_str!("../assets/presets/player/classic.json");
 pub const RECOVER_JSON: &str = include_str!("../assets/presets/player/recover.json");
+pub const FLUID_JSON: &str = include_str!("../assets/presets/player/fluid.json");
 pub const RECOVER_CONTROLS_IDLE_SECS: f32 = 2.5;
 pub const RECOVER_CONTROLS_FADE_SECS: f32 = 0.20;
 pub const RECOVER_BLUR_MAX: f32 = 2.0;
@@ -25,11 +26,24 @@ pub const RECOVER_TAG_PAD_X: f32 = 10.0;
 pub const RECOVER_TAG_PAD_Y: f32 = 7.0;
 pub const RECOVER_TAG_MAX_TEXT_WIDTH: f32 = 280.0;
 pub const RECOVER_CONTROL_HEIGHT: f32 = 88.0;
+pub const FLUID_COVER_X_RATIO: f32 = 0.10;
+pub const FLUID_COVER_Y_RATIO: f32 = 0.06;
+pub const FLUID_COVER_HEIGHT_RATIO: f32 = 0.74;
+pub const FLUID_COVER_CORNER_RATIO: f32 = 0.04;
+pub const FLUID_LYRIC_COLUMN_WIDTH_RATIO: f32 = 0.43;
+pub const FLUID_LYRIC_FONT_HEIGHT_RATIO: f32 = 0.052;
+pub const FLUID_LYRIC_EDGE_FADE_HEIGHT_RATIO: f32 = 0.12;
+pub const FLUID_CONTROLS_IDLE_SECS: f32 = 2.5;
+pub const FLUID_TITLE_HEIGHT_RATIO: f32 = 0.024;
+pub const FLUID_ARTIST_HEIGHT_RATIO: f32 = 0.018;
+pub const FLUID_METADATA_GAP_RATIO: f32 = 0.012;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutPreset {
     ReCover,
+    #[serde(alias = "compact_right")]
+    Fluid,
     #[default]
     #[serde(other)]
     Classic,
@@ -37,13 +51,14 @@ pub enum LayoutPreset {
 
 impl LayoutPreset {
     pub const fn available() -> &'static [Self] {
-        &[Self::Classic, Self::ReCover]
+        &[Self::Classic, Self::ReCover, Self::Fluid]
     }
 
     /// Older and unknown preset identifiers deserialize as Classic.
     pub const fn effective(self) -> Self {
         match self {
             Self::ReCover => Self::ReCover,
+            Self::Fluid => Self::Fluid,
             Self::Classic => Self::Classic,
         }
     }
@@ -51,6 +66,7 @@ impl LayoutPreset {
     pub fn layout(self) -> &'static PlayerLayout {
         match self.effective() {
             Self::ReCover => PlayerLayout::recover(),
+            Self::Fluid => PlayerLayout::fluid(),
             _ => PlayerLayout::classic(),
         }
     }
@@ -271,16 +287,23 @@ impl<'de> Deserialize<'de> for CoverShape {
 #[serde(default)]
 pub struct PlayerLayout {
     pub description: String,
+    /// Identifies presentation-specific geometry while keeping the parameter schema shared.
+    pub layout_kind: LayoutKind,
     /// Keep Classic's light-theme readability adjustment; analytical presets use their exact curve.
     pub use_theme_inactive_opacity: bool,
     pub cover_mode: CoverMode,
     pub cover_shape: CoverShape,
     pub cover_width_ratio: f32,
     pub cover_corner_radius: f32,
+    pub cover_corner_radius_ratio: f32,
+    pub cover_x_ratio: f32,
+    pub cover_y_ratio: f32,
+    pub cover_height_ratio: f32,
     pub title_mode: TitleMode,
     pub controls_mode: ControlsMode,
     pub lyric_align: LyricAlign,
     pub lyric_x_start_ratio: f32,
+    pub lyric_column_width_ratio: f32,
     pub lyric_font_scale: f32,
     pub lyric_font_weight: u16,
     pub active_line_anchor: f32,
@@ -301,19 +324,33 @@ pub struct PlayerLayout {
     pub geometry: PlayerGeometry,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutKind {
+    #[default]
+    Classic,
+    Fluid,
+}
+
 impl Default for PlayerLayout {
     fn default() -> Self {
         Self {
             description: "原版双栏封面与歌词布局".into(),
+            layout_kind: LayoutKind::Classic,
             use_theme_inactive_opacity: true,
             cover_mode: CoverMode::Card,
             cover_shape: CoverShape::Card,
             cover_width_ratio: 0.46,
             cover_corner_radius: 16.0,
+            cover_corner_radius_ratio: 0.0,
+            cover_x_ratio: 0.0,
+            cover_y_ratio: 0.0,
+            cover_height_ratio: 0.0,
             title_mode: TitleMode::BelowLeft,
             controls_mode: ControlsMode::UnderCover,
             lyric_align: LyricAlign::Left,
             lyric_x_start_ratio: 0.46,
+            lyric_column_width_ratio: 0.0,
             lyric_font_scale: 1.0,
             lyric_font_weight: 700,
             active_line_anchor: 0.24,
@@ -328,6 +365,11 @@ impl Default for PlayerLayout {
     }
 }
 impl PlayerLayout {
+    pub fn fluid() -> &'static Self {
+        static FLUID: OnceLock<PlayerLayout> = OnceLock::new();
+        FLUID.get_or_init(|| serde_json::from_str(FLUID_JSON).expect("embedded Fluid layout"))
+    }
+
     pub fn recover() -> &'static Self {
         static RECOVER: OnceLock<PlayerLayout> = OnceLock::new();
         RECOVER.get_or_init(|| serde_json::from_str(RECOVER_JSON).expect("embedded ReCover layout"))
@@ -402,14 +444,22 @@ mod tests {
     fn all_layout_presets_are_available_and_recover_is_loaded() {
         assert_eq!(
             LayoutPreset::available(),
-            &[LayoutPreset::Classic, LayoutPreset::ReCover]
+            &[
+                LayoutPreset::Classic,
+                LayoutPreset::ReCover,
+                LayoutPreset::Fluid
+            ]
         );
         assert_eq!(LayoutPreset::ReCover.effective(), LayoutPreset::ReCover);
         assert!(std::ptr::eq(
             LayoutPreset::ReCover.layout(),
             PlayerLayout::recover()
         ));
-        for preset in [LayoutPreset::Classic, LayoutPreset::ReCover] {
+        for preset in [
+            LayoutPreset::Classic,
+            LayoutPreset::ReCover,
+            LayoutPreset::Fluid,
+        ] {
             assert_eq!(
                 serde_json::from_str::<LayoutPreset>(&serde_json::to_string(&preset).unwrap())
                     .unwrap(),
@@ -420,6 +470,14 @@ mod tests {
             serde_json::from_str::<LayoutPreset>("\"unknown_future_preset\"").unwrap(),
             LayoutPreset::Classic
         );
+        assert_eq!(
+            serde_json::from_str::<LayoutPreset>("\"compact_right\"").unwrap(),
+            LayoutPreset::Fluid
+        );
+        assert!(std::ptr::eq(
+            LayoutPreset::Fluid.layout(),
+            PlayerLayout::fluid()
+        ));
     }
 
     #[test]
@@ -442,6 +500,32 @@ mod tests {
         assert_eq!(layout.past_line_blur_transition.delay, 0.12);
         assert!(layout.description.contains("全幅封面"));
         assert_eq!(layout.background_mode, BackgroundMode::CoverBlurFade);
+    }
+
+    #[test]
+    fn fluid_matches_requested_geometry_and_legacy_alias() {
+        let layout = LayoutPreset::Fluid.layout();
+        assert_eq!(layout.layout_kind, LayoutKind::Fluid);
+        assert_eq!(layout.cover_width_ratio, 0.34);
+        assert_eq!(layout.cover_height_ratio, 0.74);
+        assert_eq!(layout.cover_x_ratio, 0.10);
+        assert_eq!(layout.cover_y_ratio, 0.06);
+        assert_eq!(layout.cover_corner_radius_ratio, 0.04);
+        assert_eq!(layout.lyric_x_start_ratio, 0.47);
+        assert_eq!(layout.lyric_column_width_ratio, 0.43);
+        assert_eq!(FLUID_LYRIC_FONT_HEIGHT_RATIO, 0.052);
+        assert_eq!(FLUID_LYRIC_EDGE_FADE_HEIGHT_RATIO, 0.12);
+        for (width, height) in [(1400.0, 920.0), (900.0, 700.0), (1000.0, 700.0)] {
+            let column_width = width * layout.lyric_column_width_ratio;
+            let actual_cjk_font = height * FLUID_LYRIC_FONT_HEIGHT_RATIO * 1.14;
+            assert!(actual_cjk_font * 8.0 <= column_width);
+        }
+        assert_eq!(layout.active_line_anchor, 0.34);
+        assert_eq!(layout.controls_mode, ControlsMode::AutoHide);
+        assert_eq!(layout.background_mode, BackgroundMode::ColorTint);
+        assert!((layout.blur_by_distance.sample(1) - 3.2).abs() < f32::EPSILON);
+        assert!((layout.opacity_by_distance.evaluate(1, false) - 0.32).abs() < f32::EPSILON);
+        assert!((layout.opacity_by_distance.evaluate(1, true) - 0.224).abs() < 0.001);
     }
 
 }

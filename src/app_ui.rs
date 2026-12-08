@@ -1002,7 +1002,7 @@ impl AppSettings {
             }
         }
         if migrate_primary_layout {
-            primary.player_layout_preset = LayoutPreset::Classic;
+            primary.player_layout_preset = LayoutPreset::Fluid;
             primary.save_to_paths(paths);
         }
         Some(primary)
@@ -39468,6 +39468,8 @@ impl AppUi {
                             UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic)),
                         ("ReCover", selected_layout == LayoutPreset::ReCover,
                             UiAction::SetPlayerLayoutPreset(LayoutPreset::ReCover)),
+                        ("Fluid", selected_layout == LayoutPreset::Fluid,
+                            UiAction::SetPlayerLayoutPreset(LayoutPreset::Fluid)),
                     ],
                     12.0, false,
                 );
@@ -47865,6 +47867,7 @@ mod tests {
         for (preset, serialized) in [
             (LayoutPreset::Classic, "classic"),
             (LayoutPreset::ReCover, "re_cover"),
+            (LayoutPreset::Fluid, "fluid"),
         ] {
             let settings = AppSettings {
                 player_layout_preset: preset,
@@ -47886,12 +47889,12 @@ mod tests {
             r#"{"player_layout_preset":"compact_right","playback_volume":0.37}"#,
         ).unwrap();
         let migrated = AppSettings::load_from_paths(&paths).expect("migrate old layout");
-        assert_eq!(migrated.player_layout_preset, LayoutPreset::Classic);
+        assert_eq!(migrated.player_layout_preset, LayoutPreset::Fluid);
         assert_eq!(migrated.playback_volume, 0.37);
         let rewritten: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(&paths[0]).unwrap(),
         ).unwrap();
-        assert_eq!(rewritten["player_layout_preset"], "classic");
+        assert_eq!(rewritten["player_layout_preset"], "fluid");
 
         let older_mirror = dir.join("settings_old_mirror.json");
         let newer_primary = dir.join("settings_new_primary.json");
@@ -47920,14 +47923,18 @@ mod tests {
     fn player_layout_setting_selects_all_presets() {
         let _runtime_guard = crate::test_support::lock_runtime();
         let mut ui = AppUi::new(0);
-        for preset in [LayoutPreset::Classic, LayoutPreset::ReCover] {
+        for preset in [LayoutPreset::Classic, LayoutPreset::ReCover, LayoutPreset::Fluid] {
             ui.execute_action(UiAction::SetPlayerLayoutPreset(preset));
             assert_eq!(ui.settings.player_layout_preset, preset);
             assert_eq!(ui.current_player_layout(), preset.layout());
         }
         assert_eq!(LayoutPreset::ReCover.layout(), PlayerLayout::re_cover());
+        assert_eq!(LayoutPreset::Fluid.layout(), PlayerLayout::fluid());
         ui.execute_action(UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic));
-        assert_eq!(LayoutPreset::available(), &[LayoutPreset::Classic, LayoutPreset::ReCover]);
+        assert_eq!(
+            LayoutPreset::available(),
+            &[LayoutPreset::Classic, LayoutPreset::ReCover, LayoutPreset::Fluid]
+        );
     }
 
     #[test]
