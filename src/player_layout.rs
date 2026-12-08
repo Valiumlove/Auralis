@@ -1,4 +1,4 @@
-//! Playback-page parameters shared by Classic and CompactRight.
+//! Playback-page parameters shared by Classic and ReCover.
 //! Missing JSON fields, including nested fields, retain the existing Classic values.
 
 mod geometry;
@@ -8,17 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::OnceLock;
 
 pub const CLASSIC_JSON: &str = include_str!("../assets/presets/player/classic.json");
-pub const COMPACT_RIGHT_JSON: &str = include_str!("../assets/presets/player/compact_right.json");
 pub const RECOVER_JSON: &str = include_str!("../assets/presets/player/recover.json");
-
-pub const COMPACT_RIGHT_MIN_WIDTH: f32 = 900.0;
-pub const COMPACT_RIGHT_ACTIVE_LINE_ANCHOR: f32 = 0.55;
-pub const COMPACT_RIGHT_BLUR_PER_LINE: f32 = 1.2;
-pub const COMPACT_RIGHT_BLUR_MAX: f32 = 6.0;
-pub const COMPACT_RIGHT_OPACITY_PER_LINE: f32 = 0.18;
-pub const COMPACT_RIGHT_OPACITY_MIN: f32 = 0.25;
-pub const COMPACT_RIGHT_PAST_BLUR_MULTIPLIER: f32 = 1.3;
-pub const COMPACT_RIGHT_PAST_OPACITY_MULTIPLIER: f32 = 0.85;
 pub const RECOVER_CONTROLS_IDLE_SECS: f32 = 2.5;
 pub const RECOVER_CONTROLS_FADE_SECS: f32 = 0.20;
 pub const RECOVER_BLUR_MAX: f32 = 2.0;
@@ -39,7 +29,6 @@ pub const RECOVER_CONTROL_HEIGHT: f32 = 88.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutPreset {
-    CompactRight,
     ReCover,
     #[default]
     #[serde(other)]
@@ -48,38 +37,24 @@ pub enum LayoutPreset {
 
 impl LayoutPreset {
     pub const fn available() -> &'static [Self] {
-        &[Self::Classic, Self::CompactRight, Self::ReCover]
+        &[Self::Classic, Self::ReCover]
     }
 
-    /// Unimplemented preset identifiers retain their persisted identity but render Classic.
+    /// Older and unknown preset identifiers deserialize as Classic.
     pub const fn effective(self) -> Self {
         match self {
-            Self::CompactRight => Self::CompactRight,
             Self::ReCover => Self::ReCover,
             Self::Classic => Self::Classic,
         }
     }
 
-    /// Responsive fallback does not rewrite the user's selected preset.
-    pub fn effective_for_width(self, width: f32) -> Self {
-        if self.effective() == Self::CompactRight && width < COMPACT_RIGHT_MIN_WIDTH {
-            Self::Classic
-        } else {
-            self.effective()
-        }
-    }
-
     pub fn layout(self) -> &'static PlayerLayout {
         match self.effective() {
-            Self::CompactRight => PlayerLayout::compact_right(),
             Self::ReCover => PlayerLayout::recover(),
             _ => PlayerLayout::classic(),
         }
     }
 
-    pub fn layout_for_width(self, width: f32) -> &'static PlayerLayout {
-        self.layout().for_viewport_width(width)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +70,6 @@ pub enum CoverMode {
 pub enum TitleMode {
     #[default]
     BelowLeft,
-    BelowCenter,
     OverlayTopLeftChip,
 }
 
@@ -104,7 +78,6 @@ pub enum TitleMode {
 pub enum ControlsMode {
     #[default]
     UnderCover,
-    BottomBar,
     AutoHide,
 }
 
@@ -113,7 +86,6 @@ pub enum ControlsMode {
 pub enum LyricAlign {
     #[default]
     Left,
-    Right,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +94,6 @@ pub enum BackgroundMode {
     /// Retains the existing album-colour mesh and its existing blur preference.
     #[default]
     ColorTint,
-    CoverBlur,
     CoverBlurFade,
 }
 
@@ -300,8 +271,6 @@ impl<'de> Deserialize<'de> for CoverShape {
 #[serde(default)]
 pub struct PlayerLayout {
     pub description: String,
-    /// Minimum logical viewport width; below it the existing Classic layout is used.
-    pub min_viewport_width: f32,
     /// Keep Classic's light-theme readability adjustment; analytical presets use their exact curve.
     pub use_theme_inactive_opacity: bool,
     pub cover_mode: CoverMode,
@@ -336,7 +305,6 @@ impl Default for PlayerLayout {
     fn default() -> Self {
         Self {
             description: "原版双栏封面与歌词布局".into(),
-            min_viewport_width: 0.0,
             use_theme_inactive_opacity: true,
             cover_mode: CoverMode::Card,
             cover_shape: CoverShape::Card,
@@ -360,21 +328,6 @@ impl Default for PlayerLayout {
     }
 }
 impl PlayerLayout {
-    pub fn for_viewport_width(&'static self, width: f32) -> &'static Self {
-        if width < self.min_viewport_width {
-            Self::classic()
-        } else {
-            self
-        }
-    }
-
-    pub fn compact_right() -> &'static Self {
-        static COMPACT_RIGHT: OnceLock<PlayerLayout> = OnceLock::new();
-        COMPACT_RIGHT.get_or_init(|| {
-            serde_json::from_str(COMPACT_RIGHT_JSON).expect("embedded CompactRight layout")
-        })
-    }
-
     pub fn recover() -> &'static Self {
         static RECOVER: OnceLock<PlayerLayout> = OnceLock::new();
         RECOVER.get_or_init(|| serde_json::from_str(RECOVER_JSON).expect("embedded ReCover layout"))
@@ -449,26 +402,14 @@ mod tests {
     fn all_layout_presets_are_available_and_recover_is_loaded() {
         assert_eq!(
             LayoutPreset::available(),
-            &[LayoutPreset::Classic, LayoutPreset::CompactRight, LayoutPreset::ReCover]
+            &[LayoutPreset::Classic, LayoutPreset::ReCover]
         );
-        assert_eq!(
-            LayoutPreset::CompactRight.effective(),
-            LayoutPreset::CompactRight
-        );
-        assert!(std::ptr::eq(
-            LayoutPreset::CompactRight.layout(),
-            PlayerLayout::compact_right()
-        ));
         assert_eq!(LayoutPreset::ReCover.effective(), LayoutPreset::ReCover);
         assert!(std::ptr::eq(
             LayoutPreset::ReCover.layout(),
             PlayerLayout::recover()
         ));
-        for preset in [
-            LayoutPreset::Classic,
-            LayoutPreset::CompactRight,
-            LayoutPreset::ReCover,
-        ] {
+        for preset in [LayoutPreset::Classic, LayoutPreset::ReCover] {
             assert_eq!(
                 serde_json::from_str::<LayoutPreset>(&serde_json::to_string(&preset).unwrap())
                     .unwrap(),
@@ -503,70 +444,4 @@ mod tests {
         assert_eq!(layout.background_mode, BackgroundMode::CoverBlurFade);
     }
 
-    #[test]
-    fn compact_right_responsive_fallback_does_not_change_selection() {
-        let selected = LayoutPreset::CompactRight;
-        for width in [0.0, 640.0, 899.99] {
-            assert_eq!(selected.effective_for_width(width), LayoutPreset::Classic);
-            assert!(std::ptr::eq(
-                selected.layout_for_width(width),
-                PlayerLayout::classic()
-            ));
-        }
-        for width in [900.0, 1200.0, 3840.0] {
-            assert_eq!(selected.effective_for_width(width), selected);
-            assert!(std::ptr::eq(
-                selected.layout_for_width(width),
-                PlayerLayout::compact_right()
-            ));
-        }
-        let saved = serde_json::to_string(&selected).unwrap();
-        assert_eq!(saved, "\"compact_right\"");
-        assert_eq!(
-            serde_json::from_str::<LayoutPreset>(&saved).unwrap(),
-            selected
-        );
-        assert!(std::ptr::eq(
-            selected.layout(),
-            PlayerLayout::compact_right()
-        ));
-    }
-
-    #[test]
-    fn compact_right_curves_follow_the_requested_formula_beyond_four_lines() {
-        let layout = PlayerLayout::compact_right();
-        assert_eq!(layout.active_line_anchor, COMPACT_RIGHT_ACTIVE_LINE_ANCHOR);
-        assert_eq!(layout.min_viewport_width, COMPACT_RIGHT_MIN_WIDTH);
-        assert_eq!(layout.title_mode, TitleMode::BelowCenter);
-        assert_eq!(layout.controls_mode, ControlsMode::BottomBar);
-        assert_eq!(layout.lyric_align, LyricAlign::Right);
-        assert_eq!(layout.background_mode, BackgroundMode::CoverBlur);
-        assert!(!layout.use_theme_inactive_opacity);
-        let blur = layout.blur_by_distance;
-        let opacity = layout.opacity_by_distance;
-        for distance in 0..=12 {
-            let expected_blur =
-                ((distance as f32) * COMPACT_RIGHT_BLUR_PER_LINE).min(COMPACT_RIGHT_BLUR_MAX);
-            let expected_opacity = (1.0 - (distance as f32) * COMPACT_RIGHT_OPACITY_PER_LINE)
-                .max(COMPACT_RIGHT_OPACITY_MIN);
-            assert_eq!(blur.sample(distance).to_bits(), expected_blur.to_bits());
-            assert_eq!(
-                opacity.sample(distance).to_bits(),
-                expected_opacity.to_bits()
-            );
-            assert_eq!(
-                blur.evaluate(distance, true).to_bits(),
-                (expected_blur * COMPACT_RIGHT_PAST_BLUR_MULTIPLIER).to_bits()
-            );
-            assert_eq!(
-                opacity.evaluate(distance, true).to_bits(),
-                (expected_opacity * COMPACT_RIGHT_PAST_OPACITY_MULTIPLIER).to_bits()
-            );
-        }
-        assert_eq!(blur.sample(99), COMPACT_RIGHT_BLUR_MAX);
-        assert_eq!(opacity.sample(99), COMPACT_RIGHT_OPACITY_MIN);
-        let restored: PlayerLayout =
-            serde_json::from_str(&serde_json::to_string(layout).unwrap()).unwrap();
-        assert_eq!(restored, *layout);
-    }
 }

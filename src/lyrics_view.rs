@@ -995,7 +995,6 @@ fn eval_recover_line_effect(
 pub struct LyricsViewState {
     requested_player_layout: &'static crate::player_layout::PlayerLayout,
     player_layout: &'static crate::player_layout::PlayerLayout,
-    cover_background_animating: bool,
     player_layout_cache_dirty: bool,
     pub animator: LyricsAnimator,
     pub show_translation: bool,
@@ -1121,7 +1120,6 @@ impl Default for LyricsViewState {
         Self {
             requested_player_layout: crate::player_layout::PlayerLayout::classic(),
             player_layout: crate::player_layout::PlayerLayout::classic(),
-            cover_background_animating: false,
             player_layout_cache_dirty: false,
             animator: LyricsAnimator::default(),
             show_translation: true,
@@ -1295,53 +1293,35 @@ impl LyricsViewState {
     /// Selects presentation parameters without touching playback or lyric selection.
     pub fn set_player_layout(&mut self, layout: &'static crate::player_layout::PlayerLayout) {
         self.requested_player_layout = layout;
-        let width = self.last_draw_win_size.0;
-        let effective = if width > 1 { layout.for_viewport_width(width as f32) } else { layout };
-        self.apply_effective_player_layout(effective);
+        self.apply_effective_player_layout(layout);
     }
 
     pub fn effective_player_layout(&self) -> &'static crate::player_layout::PlayerLayout {
         self.player_layout
     }
 
-    pub fn resolve_layout_for_width(&mut self, width: f32) {
-        self.apply_effective_player_layout(self.requested_player_layout.for_viewport_width(width));
+    pub fn resolve_layout_for_width(&mut self, _width: f32) {
+        self.apply_effective_player_layout(self.requested_player_layout);
     }
 
     pub fn lyric_viewport_height(&self, window_height: f32) -> f32 {
-        if self.has_bottom_bar() {
-            let g = &self.player_layout.geometry;
-            (window_height - g.bottom_bar_height - g.bottom_bar_stage_gap - g.right_height_inset)
-                .max(g.right_min_height)
-        } else {
-            (window_height - 84.0).max(200.0)
-        }
-    }
-
-    fn has_bottom_bar(&self) -> bool {
-        self.player_layout.controls_mode == crate::player_layout::ControlsMode::BottomBar
-    }
-
-    fn has_cover_backdrop(&self) -> bool {
-        self.player_layout.background_mode == crate::player_layout::BackgroundMode::CoverBlur
+        (window_height - 84.0).max(200.0)
     }
 
     fn effective_center_axis(&self) -> bool {
-        self.center_axis && !self.has_bottom_bar()
+        self.center_axis
     }
 
     fn content_ink(&self, theme: &Theme, alpha: f32) -> Color {
-        if self.has_cover_backdrop() { Color::rgba(255, 255, 255, alpha) }
-        else { lyrics_ink(theme, alpha) }
+        lyrics_ink(theme, alpha)
     }
 
     fn content_overlay(&self, theme: &Theme, alpha: f32) -> Color {
-        if self.has_cover_backdrop() { Color::rgba(255, 255, 255, alpha) }
-        else { lyrics_overlay(theme, alpha) }
+        lyrics_overlay(theme, alpha)
     }
 
     fn content_primary(&self, theme: &Theme) -> Color {
-        if self.has_cover_backdrop() { Color::rgb(255, 255, 255) } else { theme.text_primary }
+        theme.text_primary
     }
 
     fn control_ink(&self, theme: &Theme, alpha: f32) -> Color {
@@ -1362,7 +1342,6 @@ impl LyricsViewState {
 
     fn apply_effective_player_layout(&mut self, layout: &'static crate::player_layout::PlayerLayout) {
         if self.player_layout == layout { return; }
-        self.cover_background_animating = false;
         self.player_layout = layout;
         self.player_layout_cache_dirty = true;
         self.animator.apply_player_layout(layout);
@@ -1640,11 +1619,7 @@ impl LyricsViewState {
     /// Pre-frame check for whether the upcoming Lyrics frame will rebake the full-window aurora.
     #[inline]
     pub fn will_aurora_rebake(&self, r: &D2DRenderer, artwork_key: Option<&str>) -> bool {
-        if self.has_cover_backdrop() {
-            !self.last_draw_drew_mesh || r.will_player_cover_blur_change(artwork_key)
-        } else {
-            !self.last_draw_drew_mesh || r.will_lyrics_aurora_rebake(artwork_key, self.music_free_blur)
-        }
+        !self.last_draw_drew_mesh || r.will_lyrics_aurora_rebake(artwork_key, self.music_free_blur)
     }
 
     /// Computes conservative dynamic dirty rectangles for `Present1` partial presentation on
@@ -1810,7 +1785,6 @@ impl LyricsViewState {
         let reveal_active = lyrics_col_visible
             && (self.loading_dots_exit > 0.01 || self.lyrics_reveal_progress < 0.995);
         self.has_active_core_layout_or_pill_motion()
-            || self.cover_background_animating
             || loading_wave_active
             || reveal_active
             || self.has_active_queue_scroll()
@@ -2464,7 +2438,6 @@ impl LyricsViewState {
             );
             self.cached_bmp_track_sig = bmp_sig;
         }
-        r.set_lyrics_cover_backdrop(self.has_cover_backdrop());
         r.set_lyrics_bmp_track(&self.cached_bmp_track_tag);
         let layout = self.player_layout;
         let recover_layout = layout.cover_mode == crate::player_layout::CoverMode::FullBleedLeft;
@@ -2512,31 +2485,18 @@ impl LyricsViewState {
         // 1. True GPU Rotating Album-Artwork Mesh Background (1:1 with LyricsBlossom & MusicFreeBlur!)
         // Always preserved even when「降低透明度」is enabled so UI opacity never disables Lyrics aurora!
         let prev_aurora_seq = r.lyrics_aurora_bake_seq();
-        let cover_backdrop = self.has_cover_backdrop();
-        let cover_bg_changing = cover_backdrop && r.will_player_cover_blur_change(artwork_key);
         let drew_mesh = if static_background && recover_cover_drawn {
             false
-        } else if cover_backdrop {
-            r.draw_player_cover_blur_bg(
-                win_rect, artwork_key,
-                RectF::new(win_rect.x + win_rect.w * self.player_layout.lyric_x_start_ratio,
-                    win_rect.y + self.player_layout.geometry.right_top,
-                    win_rect.w * (1.0 - self.player_layout.lyric_x_start_ratio),
-                    self.lyric_viewport_height(win_rect.h)),
-                &self.smooth_palette,
-            )
         } else {
             r.draw_lyrics_artwork_mesh_bg(
                 win_rect, artwork_key, self.mesh_phase, bass_energy,
                 &self.smooth_palette, self.music_free_blur,
             )
         };
-        self.cover_background_animating = cover_backdrop && r.player_cover_blur_is_animating();
         let new_aurora_seq = r.lyrics_aurora_bake_seq();
         self.last_frame_aurora_rebaked =
-            !drew_mesh || cover_bg_changing || self.cover_background_animating
+            !drew_mesh
                 || new_aurora_seq != prev_aurora_seq || new_aurora_seq != self.last_seen_aurora_bake_seq;
-        if cover_bg_changing { self.last_glass_bg_sig.valid = false; }
         self.last_seen_aurora_bake_seq = new_aurora_seq;
         self.last_draw_drew_mesh = drew_mesh;
         self.last_draw_win_size = (win_rect.w.round() as i32, win_rect.h.round() as i32);
@@ -2549,10 +2509,7 @@ impl LyricsViewState {
                 && self.recover_controls_alpha != self.recover_controls_target);
         self.last_draw_bottom_pill_alpha = self.bottom_pill_alpha;
 
-        if !drew_mesh && cover_backdrop && !(static_background && recover_cover_drawn) {
-            r.fill_rect(win_rect, self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.75));
-        }
-        if !drew_mesh && !cover_backdrop && !recover_layout && !(adaptive_background && recover_cover_drawn) {
+        if !drew_mesh && !recover_layout && !(adaptive_background && recover_cover_drawn) {
             let base_bg = r.theme().mix_color(
                 self.smooth_palette[0].lerp(Color::rgb(8, 8, 12), 0.72),
                 Theme::light().album_background(self.smooth_palette[0]),
@@ -2601,7 +2558,7 @@ impl LyricsViewState {
 
         // Optical contrast veil so white glowing lyrics pop cleanly over vibrant covers
         let veil_alpha = if self.music_free_blur { 0.24 } else { 0.34 };
-        if !cover_backdrop && !recover_layout {
+        if !recover_layout {
             r.fill_rect(win_rect, Color::rgba(7, 7, 12, r.theme().mix_scalar(veil_alpha, 0.0)));
         }
 
@@ -2863,7 +2820,7 @@ impl LyricsViewState {
 
         let layout = self.player_layout;
         let g = &layout.geometry;
-        let bottom_bar = self.has_bottom_bar();
+        let bottom_bar = false;
         let controls_at_bottom = bottom_bar;
         let enlarged = bottom_bar || self.left_enlarged;
         let stage_rect = if bottom_bar {
@@ -3126,7 +3083,6 @@ impl LyricsViewState {
         let dots_sz = if title_overlay { 0.0 } else {
             (g.more_size * ctrl_scale).clamp(g.more_size_min, g.more_size_max)
         };
-        let centered_title = layout.title_mode == crate::player_layout::TitleMode::BelowCenter;
         let title_sz = if title_overlay {
             (14.0 * ui_scale).clamp(13.0, 16.0)
         } else {
@@ -3150,7 +3106,7 @@ impl LyricsViewState {
         let title_rect = RectF::new(
             meta_x,
             my,
-            if title_overlay || centered_title { meta_w } else { (meta_w - dots_sz - g.metadata_more_gap).max(g.metadata_min_width) },
+            if title_overlay { meta_w } else { (meta_w - dots_sz - g.metadata_more_gap).max(g.metadata_min_width) },
             title_sz + g.metadata_height_pad,
         );
         self.last_draw_title_rect = title_rect;
@@ -3203,10 +3159,6 @@ impl LyricsViewState {
                 true,
                 false,
             );
-        } else if centered_title {
-            self.marquee_overflow_dims = None;
-            r.draw_text(title, title_rect, title_sz, 700, self.content_primary(r.theme()),
-                TextAlign::Center, true, false);
         } else { let _ = r.draw_marquee_text(
             title,
             title_rect,
@@ -3219,7 +3171,7 @@ impl LyricsViewState {
         ); }
         // Clean borderless `•••` icon aligned with title/artist (ZERO circular border!)
         if !title_overlay {
-        let dots_btn = RectF::new(if centered_title { meta_x + meta_w + g.metadata_more_gap } else { meta_x + meta_w - dots_sz }, my + g.more_offset_y * ctrl_scale, dots_sz, dots_sz);
+        let dots_btn = RectF::new(meta_x + meta_w - dots_sz, my + g.more_offset_y * ctrl_scale, dots_sz, dots_sz);
         let dots_hov = dots_btn.contains(hovered_pt.0, hovered_pt.1);
         if dots_hov && mouse_down {
             r.fill_rounded_rect(dots_btn, dots_sz * 0.5, self.content_overlay(r.theme(), 0.12));
@@ -3259,11 +3211,11 @@ impl LyricsViewState {
         my += title_step;
         r.draw_text(
             artist,
-            RectF::new(meta_x, my, if centered_title { meta_w } else { meta_w - dots_sz - g.metadata_more_gap }, artist_sz + g.metadata_height_pad),
+            RectF::new(meta_x, my, meta_w - dots_sz - g.metadata_more_gap, artist_sz + g.metadata_height_pad),
             artist_sz,
             500,
             if title_overlay { Color::rgba(255, 255, 255, 0.78) } else { self.content_ink(r.theme(), 0.66) },
-            if centered_title { TextAlign::Center } else { TextAlign::Left },
+            TextAlign::Left,
             true,
             false,
         );
@@ -3290,7 +3242,7 @@ impl LyricsViewState {
             );
         }
 
-        // BottomBar and UnderCover share progress/transport/volume painting and hit actions.
+        // UnderCover owns progress/transport/volume painting and hit actions.
         if bottom_bar {
             r.fill_rect(bar_rect, Color::rgba(12, 12, 16, 0.70 * sa));
             r.fill_rect(RectF::new(bar_rect.x, bar_rect.y, bar_rect.w, 1.0), Color::rgba(255,255,255,0.08 * sa));
@@ -3890,7 +3842,7 @@ impl LyricsViewState {
             max_w_q,
             font_sz_tenths: (base_font_sz * 10.0).round() as u16,
             font_weight: self.player_layout.lyric_font_weight,
-            align_right: self.player_layout.lyric_align == crate::player_layout::LyricAlign::Right,
+            align_right: false,
             show_trans: self.show_translation,
             latin_letter_spacing: latin_spacing,
         };
@@ -3905,8 +3857,7 @@ impl LyricsViewState {
         self.cached_line_layouts.clear();
         self.cached_line_layouts.reserve(lyr.lines.len());
         for (i, line) in lyr.lines.iter().enumerate() {
-            let align = if line.is_duet_secondary || line.is_rtl
-                || self.player_layout.lyric_align == crate::player_layout::LyricAlign::Right {
+            let align = if line.is_duet_secondary || line.is_rtl {
                 TextAlign::Right
             } else {
                 TextAlign::Left
@@ -4299,7 +4250,6 @@ impl LyricsViewState {
                                 latin_float_on,
                                 self.lift_distance.scale(),
                                 end_hold_glow,
-                                self.has_cover_backdrop(),
                             );
                             if has_glow && peak > 0.005 {
                                 // Keep active glow airy and non-bloated (especially on dense CJK
@@ -4749,12 +4699,8 @@ impl LyricsViewState {
         latin_float_on: bool,
         lift_scale: f32,
         end_hold_glow: bool,
-        cover_backdrop: bool,
     ) -> (f32, bool, f32) {
-        let ink = |theme: &Theme, alpha| {
-            if cover_backdrop { Color::rgba(255, 255, 255, alpha) }
-            else { lyrics_ink(theme, alpha) }
-        };
+        let ink = |theme: &Theme, alpha| lyrics_ink(theme, alpha);
         if char_units.is_empty() {
             if non_emph_fx.glow() {
                 r.draw_text_layout_subpixel(
@@ -6045,14 +5991,14 @@ impl LyricsViewState {
             false
         };
 
-        if !self.has_bottom_bar() { r.draw_liquid_glass(
+        r.draw_liquid_glass(
             pill,
             pill_h * 0.5,
             14.0,
             r.theme().mix_color(Color::rgba(22, 24, 30, 0.28), Theme::light().glass_regular_fill),
             r.theme().glass_rim_light,
             glass_off,
-        ); }
+        );
 
         let mut x = pill.x + pad_h;
         for (icon, active, act) in items {
@@ -6878,53 +6824,6 @@ mod player_layout_state_tests {
                 assert!(col.w > 0.0);
             }
         }
-    }
-
-    #[test]
-    fn compact_resize_falls_back_without_losing_requested_layout() {
-        use crate::player_layout::PlayerLayout;
-        let mut view = LyricsViewState { center_axis: true, ..Default::default() };
-        view.set_player_layout(PlayerLayout::compact_right());
-        for (width, expected) in [
-            (1400.0, PlayerLayout::compact_right()),
-            (899.0, PlayerLayout::classic()),
-            (900.0, PlayerLayout::compact_right()),
-            (640.0, PlayerLayout::classic()),
-            (1200.0, PlayerLayout::compact_right()),
-        ] {
-            view.resolve_layout_for_width(width);
-            assert_eq!(view.effective_player_layout(), expected);
-            assert_eq!(view.requested_player_layout, PlayerLayout::compact_right());
-            assert!(view.center_axis);
-            assert_eq!(view.effective_center_axis(), expected == PlayerLayout::classic());
-        }
-    }
-
-    #[test]
-    fn compact_past_blur_retains_7_8_sigma_and_classic_keeps_6_2_cap() {
-        let args = (false, false, false, false, 0.0, 7.8, false, false, false);
-        let (_, classic) = super::eval_lyric_line_render_blur(
-            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
-        );
-        let (_, compact) = super::eval_lyric_line_render_blur_with_cap(
-            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, 7.8,
-        );
-        assert_eq!(classic, 6.2);
-        assert_eq!(compact, 7.8);
-        assert_eq!(super::eval_lyric_line_render_blur_with_cap(
-            true, false, true, false, 1.0, 7.8, false, false, false, 7.8,
-        ), (true, 0.0));
-    }
-
-    #[test]
-    fn compact_uses_light_ink_on_cover_without_changing_classic_theme() {
-        let mut view = LyricsViewState::default();
-        let theme = crate::theme::Theme::light();
-        let original = view.content_primary(&theme);
-        view.set_player_layout(crate::player_layout::PlayerLayout::compact_right());
-        assert_eq!(view.content_primary(&theme), super::Color::rgb(255, 255, 255));
-        view.resolve_layout_for_width(899.0);
-        assert_eq!(view.content_primary(&theme), original);
     }
 
     #[test]

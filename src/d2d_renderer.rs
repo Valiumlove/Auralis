@@ -1,9 +1,7 @@
 #![cfg(target_os = "windows")]
 
-mod player_cover_blur;
 mod recover_background;
 pub(crate) mod classic_light;
-use player_cover_blur::CoverBlurState;
 
 use crate::theme::{Color, RectF, Theme};
 use std::cell::Cell;
@@ -1365,7 +1363,6 @@ pub struct D2DRenderer {
 
     // Bounded O(1) LRU offscreen premultiplied bitmaps for true GPU Gaussian depth-of-field lyrics blur
     lyrics_bmp_track: String,
-    lyrics_cover_backdrop: bool,
     lyrics_bmp_cache: IndexLru<LyricsLineBmpKey, CachedLyricsLineBmp>,
 
     // Reusable 2-slot active-line glyph bloom bitmaps + 320x320 rotating album-art mesh bitmaps + playlist diff row pool
@@ -1373,7 +1370,6 @@ pub struct D2DRenderer {
     pub row_fx_slots: Vec<RowFxSlot>,
     lyrics_mesh_bmp: Option<ID2D1Bitmap1>,
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
-    player_cover_blur: CoverBlurState,
     recover_background: std::cell::RefCell<recover_background::RecoverBackgroundState>,
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_art_stem: String,
@@ -2672,13 +2668,11 @@ impl D2DRenderer {
                 last_glass_surface_rects: std::cell::RefCell::new(Vec::with_capacity(24)),
                 frame_counter: 0,
                 lyrics_bmp_track: String::new(),
-                lyrics_cover_backdrop: false,
                 lyrics_bmp_cache: IndexLru::with_capacity(44),
                 active_glow_slots,
                 row_fx_slots: Vec::with_capacity(24),
                 lyrics_mesh_bmp: None,
                 lyrics_mesh_out_bmp: None,
-                player_cover_blur: CoverBlurState::default(),
                 recover_background: std::cell::RefCell::new(recover_background::RecoverBackgroundState::default()),
                 mesh_last_bake_at: None,
                 mesh_last_art_stem: String::new(),
@@ -8517,10 +8511,6 @@ impl D2DRenderer {
             *self.recover_background.get_mut() = recover_background::RecoverBackgroundState::default();
             self.gpu_staging_dirty = true;
         }
-        if self.player_cover_blur.has_surfaces() {
-            self.player_cover_blur = CoverBlurState::default();
-            self.gpu_staging_dirty = true;
-        }
         let had_any = !self.lyrics_bmp_cache.is_empty()
             || self.active_glow_slots.iter().any(|s| s.bitmap.is_some())
             || self.lyrics_mesh_bmp.is_some()
@@ -8778,15 +8768,6 @@ impl D2DRenderer {
         }
     }
 
-    /// A darkened cover remains a dark text surface even when application chrome is light.
-    /// Invalidate baked glyph colours only when crossing that presentation boundary.
-    pub fn set_lyrics_cover_backdrop(&mut self, enabled: bool) {
-        if self.lyrics_cover_backdrop != enabled {
-            self.lyrics_cover_backdrop = enabled;
-            self.clear_lyrics_line_cache();
-        }
-    }
-
     pub fn set_lyrics_bmp_track(&mut self, track_key: &str) {
         if self.lyrics_bmp_track != track_key {
             self.lyrics_bmp_track = track_key.to_string();
@@ -8930,8 +8911,7 @@ impl D2DRenderer {
                 main_layout,
                 pad_dip,
                 pad_dip,
-                if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 1.0) }
-                else { self.theme.mix_color(Color::rgba(255, 255, 255, 1.0), Theme::light().text_primary.with_alpha(1.0)) },
+                self.theme.mix_color(Color::rgba(255, 255, 255, 1.0), Theme::light().text_primary.with_alpha(1.0)),
             );
 
             if let Some((bg_lay, bg_dy)) = bg_layout {
@@ -8956,8 +8936,7 @@ impl D2DRenderer {
                     bg_lay,
                     pad_dip,
                     pad_dip + bg_dy,
-                    if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 0.72) }
-                    else { self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary) },
+                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary),
                 );
                 self.dc.SetTransform(&scale_xf);
             }
@@ -8967,8 +8946,7 @@ impl D2DRenderer {
                     tr_lay,
                     pad_dip,
                     pad_dip + tr_dy,
-                    if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 0.68) }
-                    else { self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary) },
+                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary),
                 );
             }
 

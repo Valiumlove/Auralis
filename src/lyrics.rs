@@ -5964,37 +5964,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_right_anchor_and_past_depth_follow_preset_without_changing_selection() {
-        let lyrics = player_layout_fixture_lyrics();
-        let compact = PlayerLayout::compact_right();
-        for viewport_h in [512.0_f32, 760.0, 2160.0] {
-            let mut classic_animator = LyricsAnimator::default();
-            classic_animator.bind_lyrics("compact-right-layout", &lyrics);
-            classic_animator.step(&lyrics, 35.0, viewport_h, 1.0 / 60.0);
-            let mut compact_animator = LyricsAnimator::default();
-            compact_animator.apply_player_layout(compact);
-            compact_animator.bind_lyrics("compact-right-layout", &lyrics);
-            compact_animator.step(&lyrics, 35.0, viewport_h, 1.0 / 60.0);
-            assert_eq!(compact_animator.primary_active_idx, classic_animator.primary_active_idx);
-            assert_eq!(compact_animator.secondary_active_idx, classic_animator.secondary_active_idx);
-            let anchor = compact_animator.anchor_idx();
-            let expected_anchor_y = viewport_h * crate::player_layout::COMPACT_RIGHT_ACTIVE_LINE_ANCHOR;
-            assert_eq!(compact_animator.line_states[anchor].y_spring.target.to_bits(), expected_anchor_y.to_bits());
-            for (index, state) in compact_animator.line_states.iter().enumerate() {
-                let expected = if compact_animator.is_line_selected(index) {
-                    0.0
-                } else {
-                    compact.blur_by_distance.evaluate(index.abs_diff(anchor), index < anchor)
-                };
-                assert_eq!(state.blur_spring.target.to_bits(), expected.to_bits());
-            }
-            compact_animator.line_states[anchor].measured_height = 140.0;
-            compact_animator.snap_y_layout_to_measured_heights(viewport_h);
-            assert_eq!(compact_animator.line_states[anchor].y_spring.target.to_bits(), expected_anchor_y.to_bits());
-        }
-    }
-
-    #[test]
     fn player_layout_json_controls_presentation_without_changing_line_selection() {
         let layout: PlayerLayout = serde_json::from_str(
             r#"{"active_line_anchor":0.35,"blur_by_distance":{"values":[2.0,3.0,4.0,5.0,6.0],"past_multiplier":0.5}}"#,

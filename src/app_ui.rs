@@ -934,10 +934,14 @@ impl AppSettings {
     }
 
     fn load_from_paths_raw(paths: &[PathBuf]) -> Option<Self> {
-        let mut parsed_list: Vec<(std::time::SystemTime, Self)> = Vec::new();
+        let mut parsed_list: Vec<(std::time::SystemTime, Self, bool)> = Vec::new();
         for p in paths {
             if let Ok(txt) = fs::read_to_string(p) {
                 if let Ok(mut s) = serde_json::from_str::<Self>(&txt) {
+                    let is_compact_right = serde_json::from_str::<serde_json::Value>(&txt)
+                        .ok()
+                        .and_then(|value| value.get("player_layout_preset").cloned())
+                        .is_some_and(|preset| preset == "compact_right");
                     // Replace the retired web entry while retaining Apple credentials.
                     if s.playback_backend == PlaybackBackend::AppleMusicWeb {
                         s.playback_backend = PlaybackBackend::KuGou;
@@ -953,7 +957,7 @@ impl AppSettings {
                     let mtime = fs::metadata(p)
                         .and_then(|m| m.modified())
                         .unwrap_or(std::time::UNIX_EPOCH);
-                    parsed_list.push((mtime, s));
+                    parsed_list.push((mtime, s, is_compact_right));
                 }
             }
         }
@@ -963,8 +967,8 @@ impl AppSettings {
         // Prefer the most recently modified valid settings file, while recovering missing
         // credentials from any mirror copy (APPDATA <-> LOCALAPPDATA) if one write was interrupted!
         parsed_list.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut primary = parsed_list.remove(0).1;
-        for (_, other) in parsed_list {
+        let (_, mut primary, migrate_primary_layout) = parsed_list.remove(0);
+        for (_, other, _) in parsed_list {
             if primary.user_token.is_empty()
                 && !primary.token_cleared_by_user
                 && !other.user_token.is_empty()
@@ -996,6 +1000,10 @@ impl AppSettings {
                     primary.qq_nickname = other.qq_nickname;
                 }
             }
+        }
+        if migrate_primary_layout {
+            primary.player_layout_preset = LayoutPreset::Classic;
+            primary.save_to_paths(paths);
         }
         Some(primary)
     }
@@ -39458,8 +39466,6 @@ impl AppUi {
                     [
                         ("Classic", selected_layout == LayoutPreset::Classic,
                             UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic)),
-                        ("CompactRight", selected_layout == LayoutPreset::CompactRight,
-                            UiAction::SetPlayerLayoutPreset(LayoutPreset::CompactRight)),
                         ("ReCover", selected_layout == LayoutPreset::ReCover,
                             UiAction::SetPlayerLayoutPreset(LayoutPreset::ReCover)),
                     ],
@@ -47858,7 +47864,6 @@ mod tests {
         assert_eq!(legacy.player_layout_preset, LayoutPreset::Classic);
         for (preset, serialized) in [
             (LayoutPreset::Classic, "classic"),
-            (LayoutPreset::CompactRight, "compact_right"),
             (LayoutPreset::ReCover, "re_cover"),
         ] {
             let settings = AppSettings {
@@ -47876,6 +47881,38 @@ mod tests {
             r#"{"player_layout_preset":"unknown_future_preset"}"#
         ).unwrap();
         assert_eq!(future.player_layout_preset, LayoutPreset::Classic);
+        std::fs::write(
+            &paths[0],
+            r#"{"player_layout_preset":"compact_right","playback_volume":0.37}"#,
+        ).unwrap();
+        let migrated = AppSettings::load_from_paths(&paths).expect("migrate old layout");
+        assert_eq!(migrated.player_layout_preset, LayoutPreset::Classic);
+        assert_eq!(migrated.playback_volume, 0.37);
+        let rewritten: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&paths[0]).unwrap(),
+        ).unwrap();
+        assert_eq!(rewritten["player_layout_preset"], "classic");
+
+        let older_mirror = dir.join("settings_old_mirror.json");
+        let newer_primary = dir.join("settings_new_primary.json");
+        std::fs::write(
+            &older_mirror,
+            r#"{"player_layout_preset":"compact_right"}"#,
+        ).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            &newer_primary,
+            r#"{"player_layout_preset":"re_cover"}"#,
+        ).unwrap();
+        let mirrored = AppSettings::load_from_paths(&[older_mirror.clone(), newer_primary.clone()])
+            .expect("load latest mirror");
+        assert_eq!(mirrored.player_layout_preset, LayoutPreset::ReCover);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(&newer_primary).unwrap(),
+            ).unwrap()["player_layout_preset"],
+            "re_cover",
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -47883,17 +47920,14 @@ mod tests {
     fn player_layout_setting_selects_all_presets() {
         let _runtime_guard = crate::test_support::lock_runtime();
         let mut ui = AppUi::new(0);
-        for preset in [LayoutPreset::Classic, LayoutPreset::CompactRight, LayoutPreset::ReCover] {
+        for preset in [LayoutPreset::Classic, LayoutPreset::ReCover] {
             ui.execute_action(UiAction::SetPlayerLayoutPreset(preset));
             assert_eq!(ui.settings.player_layout_preset, preset);
             assert_eq!(ui.current_player_layout(), preset.layout());
         }
         assert_eq!(LayoutPreset::ReCover.layout(), PlayerLayout::re_cover());
-        ui.execute_action(UiAction::SetPlayerLayoutPreset(LayoutPreset::CompactRight));
-        assert_ne!(ui.current_player_layout(), PlayerLayout::classic());
-        assert_eq!(ui.settings.player_layout_preset, LayoutPreset::CompactRight);
         ui.execute_action(UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic));
-        assert_eq!(LayoutPreset::available(), &[LayoutPreset::Classic, LayoutPreset::CompactRight, LayoutPreset::ReCover]);
+        assert_eq!(LayoutPreset::available(), &[LayoutPreset::Classic, LayoutPreset::ReCover]);
     }
 
     #[test]
