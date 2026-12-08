@@ -37,7 +37,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 在 Auralis 里，网易云、QQ 音乐、酷狗、B 站、本地与 NAS、Spotify、Apple Music 共用同一套界面和播放队列，在设置里点一下就能换音源，歌单还能跨平台互相复制。它用 Rust 编写，界面由 Direct2D 直接绘制，没有网页套壳，所以启动快、占用低，高刷新率屏幕上拖动和滚动也跟手。
 
 > [!WARNING]
-> 当前版本为 v0.1.3，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
+> 当前版本为 v0.1.4，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
 
 ---
 
@@ -54,6 +54,18 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
       <img src="docs/screenshots/visualizer.png" alt="音频可视化" width="100%" />
       <br />
       <sub><b>音质鉴真与可视化</b> · 声谱瀑布、FFT 频谱、声场图、示波四格同屏；图里这首还顺手验出是真无损（实测置信度 98%）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid.png" alt="律动流体" width="100%" />
+      <br />
+      <sub><b>律动流体</b> · Fluid 布局的背景由专辑封面映射生成，色彩缓缓流动；这张是亮封面配浅色模式，深色文字一样清楚</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid-2.png" alt="律动流体双语歌词" width="100%" />
+      <br />
+      <sub><b>律动流体 · 双语对照</b> · 英文原词带中文翻译双行并行；换一首歌，背景就换成那首封面的颜色</sub>
     </td>
   </tr>
   <tr>
@@ -77,6 +89,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 **歌词是主角**
 - 逐字/逐词同步：支持 YRC、TTML、LRC 格式，唱到哪个字哪个字亮起，带柔光放大和行间平滑滚动
 - 模糊封面背景：全屏页的背景就是这首歌自己的封面，放大、重模糊后铺满整个页面，切歌时淡入淡出，每首歌的背景都不一样
+- 律动流体背景（Fluid 布局）：背景由专辑封面映射生成，色彩长在原图的位置上缓缓流动；每首歌按自己的封面归一化，深色、黑白、单色封面也不会塌成一片黑或一片灰
 - 全屏自动隐藏：鼠标闲置时，播放键、进度条、歌曲信息和「···」按钮一起淡出，只剩背景和歌词；「···」菜单里有「常驻显示控件」开关，打开后控件一直留在界面上，重启后保持上次的选择
 - 歌词支持偏移微调、沉浸模式、本地歌词导入和翻译切换
 
@@ -122,9 +135,9 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.3-x64.exe`），双击安装即可。
+前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.4-x64.exe`），双击安装即可。
 
-- 静默安装：`Auralis-Setup-v0.1.3-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- 静默安装：`Auralis-Setup-v0.1.4-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - 卸载：Windows「已安装的应用」，或安装目录下的 `Uninstall-Auralis.exe`
 
 **环境要求**：Windows 10 / 11（64 位）；支持 Direct3D 11 的显卡（无硬件加速时自动软件回退）。

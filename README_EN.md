@@ -37,7 +37,7 @@ Auralis is a desktop music player for Windows, built around one simple idea: you
 NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, and Apple Music all share one interface and one playback queue. Switch the source in Settings, and your playlists can even be copied across services. Auralis is written in Rust and draws its interface directly with Direct2D — no embedded web views — so it starts fast, stays light, and keeps up with high-refresh-rate displays.
 
 > [!WARNING]
-> This is v0.1.3, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
+> This is v0.1.4, an early release. Expect rough edges and bugs. The project is maintained by an individual with no promised update schedule. Your credentials are stored only on your own machine.
 
 ---
 
@@ -54,6 +54,18 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
       <img src="docs/screenshots/visualizer.png" alt="Audio visualizer" width="100%" />
       <br />
       <sub><b>Audio inspector & visualizer</b> · Spectrogram, FFT spectrum, sound-field plot and oscilloscope on one screen; this track also passed the lossless check (98% confidence)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid.png" alt="Rhythmic fluid background" width="100%" />
+      <br />
+      <sub><b>Rhythmic fluid</b> · In the Fluid layout the backdrop is mapped from the album artwork and drifts slowly; shown here with a bright cover in light mode, dark text staying crisp</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/lyrics-fluid-2.png" alt="Rhythmic fluid with bilingual lyrics" width="100%" />
+      <br />
+      <sub><b>Rhythmic fluid · bilingual lines</b> · English lines with Chinese translations beneath; change the song and the backdrop takes on that cover's colours</sub>
     </td>
   </tr>
   <tr>
@@ -77,6 +89,7 @@ NetEase Cloud Music, QQ Music, Kugou, Bilibili, local files and NAS, Spotify, an
 **Lyrics take centre stage**
 - Word-by-word sync for YRC, TTML and LRC, with glow emphasis and smooth line scrolling
 - Blurred-cover background: the fullscreen page is covered by the current track's own cover, enlarged and heavily blurred, crossfading on track change — every song gets its own backdrop
+- Rhythmic fluid background (Fluid layout): a colour field mapped from the album artwork, drifting slowly where the colours sit in the image; every cover is normalised per song, so dark, monochrome and single-colour covers never collapse into flat black or grey
 - Auto-hide in fullscreen: when the mouse stays idle, the playback controls, progress bar, song info and the "···" button fade out together, leaving only the background and lyrics; the "···" menu has a "Keep controls visible" toggle that persists across restarts
 - Lyric offset fine-tuning, immersive mode, local lyric import and translation toggle
 
@@ -122,9 +135,9 @@ Switch in **Settings → Playback backends & sources**:
 
 ## Download & install
 
-Grab the latest installer (e.g. `Auralis-Setup-v0.1.3-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
+Grab the latest installer (e.g. `Auralis-Setup-v0.1.4-x64.exe`) from [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) and run it.
 
-- Silent install: `Auralis-Setup-v0.1.3-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- Silent install: `Auralis-Setup-v0.1.4-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - Uninstall: Windows "Installed apps", or `Uninstall-Auralis.exe` in the install folder
 
 **Requirements**: Windows 10 / 11 (64-bit); a Direct3D 11 capable GPU (software fallback included).
