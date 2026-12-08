@@ -747,12 +747,9 @@ fn post_update_summary_path() -> Option<PathBuf> {
 fn embedded_changelog_summary(version: &str) -> String {
     format!(
         "Auralis v{version} 更新概要 / What's New:\n\
-         • 抽象语义化 Theme，支持 深色 / 浅色 / 跟随系统 三档\n\
-         • 监听 WM_SETTINGCHANGE，系统主题变化时自动切换\n\
-         • 主题选择持久化到配置文件，启动时恢复\n\
-         • 同步 DWM 沉浸式深色属性\n\
-         • 切换时各颜色做 200ms ease-out 过渡，支持中途反向切换\n\
-         • 测试隔离：使用临时目录与可注入的系统主题，cargo test 默认并行全部通过"
+         • 模糊封面背景\n\
+         • 控件自动隐藏与常驻开关\n\
+         • 性能自适应优化"
     )
 }
 

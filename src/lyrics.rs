@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::player_layout::{DistanceCurve, PlayerGeometry, PlayerLayout};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LyricSyllable {
     pub text: String,
@@ -811,6 +813,10 @@ pub struct LyricsAnimator {
     pub latin_by_word: bool,
     /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
     pub lift_distance_scale: f32,
+    /// Presentation-only values copied from the current playback-page layout.
+    active_line_anchor: f32,
+    blur_by_distance: DistanceCurve,
+    layout_geometry: PlayerGeometry,
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
     heights_backfilled: bool,
@@ -825,6 +831,7 @@ pub struct LyricsAnimator {
 
 impl Default for LyricsAnimator {
     fn default() -> Self {
+        let layout = PlayerLayout::classic();
         Self {
             track_key: String::new(),
             bound_content_hash: 0,
@@ -841,6 +848,9 @@ impl Default for LyricsAnimator {
             hovered_line: None,
             latin_by_word: true,
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
+            active_line_anchor: layout.active_line_anchor,
+            blur_by_distance: layout.blur_by_distance,
+            layout_geometry: layout.geometry,
             interlude_latched: None,
             layout_initialized: false,
             heights_backfilled: false,
@@ -855,6 +865,13 @@ impl Default for LyricsAnimator {
 }
 
 impl LyricsAnimator {
+    /// Changes only presentation targets; lyric selection, clocks and springs stay unchanged.
+    pub fn apply_player_layout(&mut self, layout: &PlayerLayout) {
+        self.active_line_anchor = layout.active_line_anchor;
+        self.blur_by_distance = layout.blur_by_distance;
+        self.layout_geometry = layout.geometry;
+    }
+
     /// Authoritative Specs constants from iPadOS 16.4 `SyncedLyricsViewController.Specs` (`0xAD56F8`)
     pub const LINE_DELAY_SEC: f32 = 0.05; // Specs.lineDelay = 0.05 (+144)
     pub const MAX_END_TIME_OFFSET_SEC: f64 = 0.50; // Specs.maxEndTimeOffset = 0.5 (+152)
@@ -1036,8 +1053,11 @@ impl LyricsAnimator {
             self.last_viewport_h.max(400.0)
         };
         let anchor_idx = self.last_anchor_idx.min(n - 1);
-        let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
-        let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
+        let vp_scale = (eff_vp_h / self.layout_geometry.line_spacing_viewport_ref).clamp(
+            self.layout_geometry.line_spacing_scale_min,
+            self.layout_geometry.line_spacing_scale_max,
+        );
+        let dyn_line_spacing = self.layout_geometry.line_spacing * vp_scale;
 
         self.rel_y_scratch.clear();
         self.rel_y_scratch.reserve(n);
@@ -1053,7 +1073,8 @@ impl LyricsAnimator {
                 cursor += self.interlude_height_spring.value;
             }
         }
-        let selected_screen_y = (eff_vp_h * 0.24).clamp(68.0, 380.0);
+        let selected_screen_y = (eff_vp_h * self.active_line_anchor)
+            .clamp(self.layout_geometry.anchor_min, self.layout_geometry.anchor_max);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
         for i in 0..n {
             let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
@@ -1363,8 +1384,11 @@ impl LyricsAnimator {
         self.last_viewport_h = viewport_h;
 
         // Responsive vertical rhythm for large/fullscreen windows
-        let vp_scale = (viewport_h / 720.0).clamp(0.92, 1.55);
-        let dyn_line_spacing = Self::LINE_SPACING_IPAD * vp_scale;
+        let vp_scale = (viewport_h / self.layout_geometry.line_spacing_viewport_ref).clamp(
+            self.layout_geometry.line_spacing_scale_min,
+            self.layout_geometry.line_spacing_scale_max,
+        );
+        let dyn_line_spacing = self.layout_geometry.line_spacing * vp_scale;
 
         // Compute cumulative vertical layout coordinates (reuses `rel_y_scratch` with 0 per-frame heap alloc!)
         self.rel_y_scratch.clear();
@@ -1381,7 +1405,8 @@ impl LyricsAnimator {
             }
         }
 
-        let selected_screen_y = (viewport_h * 0.24).clamp(68.0, 380.0);
+        let selected_screen_y = (viewport_h * self.active_line_anchor)
+            .clamp(self.layout_geometry.anchor_min, self.layout_geometry.anchor_max);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
 
         for i in 0..lyrics.lines.len() {
@@ -1429,13 +1454,7 @@ impl LyricsAnimator {
             let target_sigma = if is_sel || is_hov || self.user_scroll_until.is_some() {
                 0.0
             } else {
-                match dist {
-                    0 => 1.35,
-                    1 => 1.85,
-                    2 => 3.15,
-                    3 => 4.45,
-                    _ => 5.65,
-                }
+                self.blur_by_distance.evaluate(dist, i < anchor_idx)
             };
             if !self.layout_initialized {
                 st.blur_spring.snap(target_sigma);
@@ -5900,6 +5919,104 @@ mod bg_vocal_blur_regression_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn player_layout_fixture_lyrics() -> ParsedLyrics {
+        parse_lrc_lyrics(
+            "[00:00.00]Line zero\n[00:10.00]Line one\n[00:20.00]Line two\n[00:30.00]Line three\n[00:40.00]Line four\n[00:50.00]Line five\n[01:00.00]Line six\n[01:10.00]Line seven",
+            None,
+            "player-layout-fixture",
+        ).expect("valid synthetic LRC")
+    }
+
+    #[test]
+    fn classic_player_layout_preserves_original_anchor_spacing_and_depth_targets() {
+        let lyrics = player_layout_fixture_lyrics();
+        for viewport_h in [200.0_f32, 400.0, 760.0, 2160.0] {
+            let mut animator = LyricsAnimator::default();
+            animator.bind_lyrics("classic-layout", &lyrics);
+            animator.step(&lyrics, 35.0, viewport_h, 1.0 / 60.0);
+            let anchor = animator.anchor_idx();
+            let expected_anchor_y = (viewport_h * 0.24).clamp(68.0, 380.0);
+            assert_eq!(animator.line_states[anchor].y_spring.target.to_bits(), expected_anchor_y.to_bits());
+            let spacing = original_player_line_spacing_for_test(viewport_h);
+            let mut original_positions = Vec::with_capacity(lyrics.lines.len());
+            let mut cursor = 0.0_f32;
+            for state in &animator.line_states {
+                original_positions.push(cursor);
+                cursor += state.measured_height + spacing;
+            }
+            for (i, state) in animator.line_states.iter().enumerate() {
+                let expected_y = expected_anchor_y + (original_positions[i] - original_positions[anchor]);
+                assert_eq!(state.y_spring.target.to_bits(), expected_y.to_bits());
+                let distance = i.abs_diff(anchor);
+                let expected_blur: f32 = if animator.is_line_selected(i) {
+                    0.0
+                } else {
+                    match distance { 0 => 1.35, 1 => 1.85, 2 => 3.15, 3 => 4.45, _ => 5.65 }
+                };
+                assert_eq!(state.blur_spring.target.to_bits(), expected_blur.to_bits());
+            }
+        }
+    }
+
+    fn original_player_line_spacing_for_test(viewport_h: f32) -> f32 {
+        28.0 * (viewport_h / 720.0).clamp(0.92, 1.55)
+    }
+
+    #[test]
+    fn compact_right_anchor_and_past_depth_follow_preset_without_changing_selection() {
+        let lyrics = player_layout_fixture_lyrics();
+        let compact = PlayerLayout::compact_right();
+        for viewport_h in [512.0_f32, 760.0, 2160.0] {
+            let mut classic_animator = LyricsAnimator::default();
+            classic_animator.bind_lyrics("compact-right-layout", &lyrics);
+            classic_animator.step(&lyrics, 35.0, viewport_h, 1.0 / 60.0);
+            let mut compact_animator = LyricsAnimator::default();
+            compact_animator.apply_player_layout(compact);
+            compact_animator.bind_lyrics("compact-right-layout", &lyrics);
+            compact_animator.step(&lyrics, 35.0, viewport_h, 1.0 / 60.0);
+            assert_eq!(compact_animator.primary_active_idx, classic_animator.primary_active_idx);
+            assert_eq!(compact_animator.secondary_active_idx, classic_animator.secondary_active_idx);
+            let anchor = compact_animator.anchor_idx();
+            let expected_anchor_y = viewport_h * crate::player_layout::COMPACT_RIGHT_ACTIVE_LINE_ANCHOR;
+            assert_eq!(compact_animator.line_states[anchor].y_spring.target.to_bits(), expected_anchor_y.to_bits());
+            for (index, state) in compact_animator.line_states.iter().enumerate() {
+                let expected = if compact_animator.is_line_selected(index) {
+                    0.0
+                } else {
+                    compact.blur_by_distance.evaluate(index.abs_diff(anchor), index < anchor)
+                };
+                assert_eq!(state.blur_spring.target.to_bits(), expected.to_bits());
+            }
+            compact_animator.line_states[anchor].measured_height = 140.0;
+            compact_animator.snap_y_layout_to_measured_heights(viewport_h);
+            assert_eq!(compact_animator.line_states[anchor].y_spring.target.to_bits(), expected_anchor_y.to_bits());
+        }
+    }
+
+    #[test]
+    fn player_layout_json_controls_presentation_without_changing_line_selection() {
+        let layout: PlayerLayout = serde_json::from_str(
+            r#"{"active_line_anchor":0.35,"blur_by_distance":{"values":[2.0,3.0,4.0,5.0,6.0],"past_multiplier":0.5}}"#,
+        ).expect("valid presentation-only overrides");
+        let lyrics = player_layout_fixture_lyrics();
+        let mut classic = LyricsAnimator::default();
+        classic.bind_lyrics("layout-overrides", &lyrics);
+        classic.step(&lyrics, 35.0, 760.0, 1.0 / 60.0);
+        let mut custom = LyricsAnimator::default();
+        custom.apply_player_layout(&layout);
+        custom.bind_lyrics("layout-overrides", &lyrics);
+        custom.step(&lyrics, 35.0, 760.0, 1.0 / 60.0);
+        assert_eq!(custom.primary_active_idx, classic.primary_active_idx);
+        assert_eq!(custom.secondary_active_idx, classic.secondary_active_idx);
+        let anchor = custom.anchor_idx();
+        assert_eq!(custom.line_states[anchor].y_spring.target, (760.0_f32 * 0.35).clamp(68.0, 380.0));
+        assert_eq!(custom.line_states[anchor - 1].blur_spring.target, 1.5);
+        assert_eq!(custom.line_states[anchor + 1].blur_spring.target, 3.0);
+        custom.line_states[anchor].measured_height = 140.0;
+        custom.snap_y_layout_to_measured_heights(760.0);
+        assert_eq!(custom.line_states[anchor].y_spring.target, (760.0_f32 * 0.35).clamp(68.0, 380.0));
+    }
 
     #[test]
     fn parse_any_lyrics_file_accepts_lrc_lines_starting_with_paren_and_falls_through() {

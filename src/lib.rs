@@ -15,9 +15,13 @@ pub mod listen_together;
 pub mod local_media;
 pub mod logger;
 pub mod lyrics;
+pub mod lyrics_adaptive;
+#[cfg(target_os = "windows")]
+mod lyrics_frame_trace;
 pub mod motion_art;
 pub mod netease_api;
 pub mod perf_policy;
+pub mod player_layout;
 pub mod qq_api;
 pub mod smtc;
 pub mod spotify_api;
@@ -2224,6 +2228,8 @@ mod win_app {
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let init_tray_tip = crate::format_tray_tooltip("");
             let tray_added = add_tray_icon(hwnd, tray_icon, &init_tray_tip);
+            let mut lyrics_adaptive = crate::lyrics_adaptive::LyricsAdaptivePolicy::new(
+                renderer.lyrics_adaptive_tier);
 
             WIN_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(WindowContext {
@@ -2262,6 +2268,7 @@ mod win_app {
 
             let mut last_frame = Instant::now();
             let mut next_sw_deadline: Option<Instant> = None;
+            let mut lyrics_frame_trace = crate::lyrics_frame_trace::LyricsFrameTrace::from_env();
             let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
@@ -2343,11 +2350,55 @@ mod win_app {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Drain, 0);
                                     let _ = ctx.ui.drain_messages(&mut ctx.renderer);
                                 }
+                                let mut adaptive_tier_changed = false;
                                 {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
+                                    let render_start = Instant::now();
+                                    let trace_start = lyrics_frame_trace.enabled().then_some(render_start);
+                                    let before_present = trace_start.map(|_| {
+                                        (ctx.renderer.frame_stats(), ctx.renderer.recover_composition_cache_counts())
+                                    });
                                     ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, false);
+                                    let render_work = render_start.elapsed();
+                                    let adaptive_active = ctx.ui.show_lyrics_overlay
+                                        && ctx.ui.lyrics_open_spring.value >= 0.996
+                                        && ctx.ui.smtc.status == "Playing";
+                                    let budget_ms = 1000.0 / f64::from(ctx.ui.effective_frame_pacing().1.max(1));
+                                    if let Some(tier) = lyrics_adaptive.observe(render_start, adaptive_active,
+                                        render_work.as_secs_f64() * 1000.0, budget_ms) {
+                                        ctx.renderer.lyrics_adaptive_tier = tier;
+                                        adaptive_tier_changed = true;
+                                        crate::logger::info("lyrics-perf", &format!("Adaptive render tier: {tier:?}"));
+                                    }
+                                    if let (Some(start), Some((before, cache_before))) = (trace_start, before_present) {
+                                        let work = render_work;
+                                        let stats = ctx.renderer.frame_stats();
+                                        let full_presents = stats.present_full_frames.saturating_sub(before.present_full_frames);
+                                        let partial_presents = stats.present1_dirty_frames.saturating_sub(before.present1_dirty_frames);
+                                        let cache_after = ctx.renderer.recover_composition_cache_counts();
+                                        let submitted = full_presents + partial_presents > 0;
+                                        let rects = ctx.renderer.last_redraw_rects_px();
+                                        let bbox = rects.iter().filter(|r| !r.is_empty()).copied()
+                                            .reduce(|a, b| crate::d2d_renderer::DirtyRectPx::new(
+                                                a.left.min(b.left), a.top.min(b.top),
+                                                a.right.max(b.right), a.bottom.max(b.bottom)));
+                                        let window_area = u64::from(ctx.renderer.width_px) * u64::from(ctx.renderer.height_px);
+                                        let redraw_bbox_fraction = bbox.map_or(0.0, |b| b.area() as f64)
+                                            / window_area.max(1) as f64;
+                                        let active = ctx.ui.show_lyrics_overlay
+                                            && ctx.ui.lyrics_open_spring.value >= 0.996
+                                            && ctx.ui.smtc.status == "Playing";
+                                        let cadence = ctx.ui.effective_frame_pacing();
+                                        lyrics_frame_trace.record(active, submitted, start, work,
+                                            1_000_000_000u64 / u64::from(cadence.1.max(1)),
+                                            crate::lyrics_frame_trace::FrameDrawStats {
+                                                full_presents, partial_presents, redraw_bbox_fraction,
+                                                background_cache_hits: cache_after.0.saturating_sub(cache_before.0),
+                                                background_cache_misses: cache_after.1.saturating_sub(cache_before.1),
+                                            });
+                                    }
                                 }
-                                ctx.dirty = false;
+                                ctx.dirty = adaptive_tier_changed;
                                 pacing = ctx.ui.effective_frame_pacing();
                             }
                         } else {
@@ -2410,6 +2461,12 @@ mod win_app {
                     }
                 } else {
                     next_sw_deadline = None;
+                    lyrics_adaptive.observe(Instant::now(), false, 0.0, 1000.0 / 60.0);
+                    if lyrics_frame_trace.enabled() {
+                        lyrics_frame_trace.record(false, false, Instant::now(),
+                            std::time::Duration::ZERO, 1_000_000_000 / 60,
+                            crate::lyrics_frame_trace::FrameDrawStats::default());
+                    }
                     // === IDLE / SILENT STATE: Monitor-paced non-blocking present if dirty (prevents 300-1000Hz
                     //     paused mouse-move Present(0, 0) GPU storms!), then block in kernel `GetMessageW` (0.00% CPU/GPU!) ===
                     let (should_draw, idle_mon_hz) = if is_minimized {
@@ -2419,7 +2476,11 @@ mod win_app {
                             cell.try_borrow()
                                 .ok()
                                 .and_then(|b| {
-                                    b.as_ref().map(|c| (c.dirty, c.monitor_hz.clamp(30, 240)))
+                                    b.as_ref().map(|c| {
+                                        let max_hz = if c.ui.show_lyrics_overlay
+                                            || c.ui.lyrics_open_spring.value > 0.004 { 60 } else { 240 };
+                                        (c.dirty, c.monitor_hz.clamp(30, max_hz))
+                                    })
                                 })
                                 .unwrap_or((false, 60))
                         })

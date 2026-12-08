@@ -1,0 +1,49 @@
+{
+  "description": "全幅封面下方采用原版信息与控制布局，右侧歌词提前锚定",
+  "use_theme_inactive_opacity": false,
+  "cover_mode": "full_bleed_left",
+  "cover_width_ratio": 0.55,
+  "cover_corner_radius": 0.0,
+  "title_mode": "below_left",
+  "controls_mode": "auto_hide",
+  "lyric_align": "left",
+  "lyric_x_start_ratio": 0.61,
+  "lyric_font_scale": 0.6,
+  "lyric_font_weight": 600,
+  "active_line_anchor": 0.26,
+  "blur_by_distance": {
+    "values": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "linear": {
+      "start": 0.0,
+      "step": 0.0,
+      "min": 0.0,
+      "max": 0.0
+    },
+    "past_multiplier": 1.0
+  },
+  "opacity_by_distance": {
+    "values": [1.0, 1.0, 1.0, 1.0, 1.0],
+    "linear": {
+      "start": 1.0,
+      "step": 0.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "past_multiplier": 1.0
+  },
+  "past_line_opacity_transition": {
+    "secs": 0.22,
+    "delay": 0.12
+  },
+  "past_line_blur_transition": {
+    "secs": 0.22,
+    "delay": 0.12
+  },
+  "word_glow": {
+    "offset": [0.0, 0.0],
+    "opacity": 1.0,
+    "blur": 0.7,
+    "apply_to_unsung": false
+  },
+  "background_mode": "cover_blur_fade"
+}

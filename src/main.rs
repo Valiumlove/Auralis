@@ -3000,8 +3000,8 @@ mod tests {
         ui.show_lyrics_overlay = true;
         assert_eq!(
             ui.effective_frame_pacing(),
-            (0, 240, Some(1_000_000_000 / 240)),
-            "unfocused visible lyrics keeps full 240Hz via single monotonic timer (sync_interval=0)"
+            (0, 60, Some(1_000_000_000 / 60)),
+            "unfocused visible lyrics respects its 60fps ceiling via single monotonic timer"
         );
 
         ui.execute_action(UiAction::ToggleLyricsLimitUnfocusedFps);
@@ -3009,9 +3009,9 @@ mod tests {
         assert_eq!(ui.effective_frame_pacing().1, 60, "240Hz unfocused adaptive limits to 60Hz");
         ui.current_monitor_hz = 144;
         assert_eq!(ui.effective_frame_pacing().0, 0);
-        assert_eq!(ui.effective_frame_pacing().1, 72, "144Hz unfocused adaptive limits to 72Hz");
+        assert_eq!(ui.effective_frame_pacing().1, 60, "144Hz unfocused adaptive still respects lyrics ceiling");
         ui.is_window_focused = true;
-        assert_eq!(ui.effective_frame_pacing(), (1, 144, None), "refocused lyrics restores 144Hz VSync");
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)), "refocused lyrics retains 60fps ceiling");
 
         // Respect stricter user cap (e.g. Custom 45Hz) even when unfocused adaptive limit is on
         ui.execute_action(UiAction::SetLyricsCustomFps(45));
@@ -11719,9 +11719,9 @@ avc_1080.m3u8
         ui.show_lyrics_overlay = true;
         ui.is_window_minimized = false;
         ui.is_window_focused = false;
-        assert_eq!(ui.effective_frame_pacing(), (0, 144, Some(1_000_000_000 / 144)));
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)));
         ui.is_window_focused = true;
-        assert_eq!(ui.effective_frame_pacing(), (1, 144, None));
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)));
 
         // ---- I.3: LyricsAnimator::commit_line_seek + Positive Margin + 450ms Anti-Bounce ----
         let multi_ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -16252,7 +16252,7 @@ avc_1080.m3u8
         use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
         use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-        assert_eq!(APP_VERSION, "0.1.2");
+        assert_eq!(APP_VERSION, "0.1.3");
         assert!(is_newer_version("0.0.9", "v0.1.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
 

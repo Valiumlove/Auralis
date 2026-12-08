@@ -1,5 +1,10 @@
 #![cfg(target_os = "windows")]
 
+mod player_cover_blur;
+mod recover_background;
+pub(crate) mod classic_light;
+use player_cover_blur::CoverBlurState;
+
 use crate::theme::{Color, RectF, Theme};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -52,6 +57,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory3, IDWriteFactory5,
@@ -1204,6 +1210,7 @@ impl BrushSet {
 }
 
 pub struct D2DRenderer {
+    pub lyrics_adaptive_tier: crate::lyrics_adaptive::LyricsRenderTier,
     theme: Theme,
     theme_revision: u64,
     theme_transitioning: bool,
@@ -1358,6 +1365,7 @@ pub struct D2DRenderer {
 
     // Bounded O(1) LRU offscreen premultiplied bitmaps for true GPU Gaussian depth-of-field lyrics blur
     lyrics_bmp_track: String,
+    lyrics_cover_backdrop: bool,
     lyrics_bmp_cache: IndexLru<LyricsLineBmpKey, CachedLyricsLineBmp>,
 
     // Reusable 2-slot active-line glyph bloom bitmaps + 320x320 rotating album-art mesh bitmaps + playlist diff row pool
@@ -1365,6 +1373,8 @@ pub struct D2DRenderer {
     pub row_fx_slots: Vec<RowFxSlot>,
     lyrics_mesh_bmp: Option<ID2D1Bitmap1>,
     lyrics_mesh_out_bmp: Option<ID2D1Bitmap1>,
+    player_cover_blur: CoverBlurState,
+    recover_background: std::cell::RefCell<recover_background::RecoverBackgroundState>,
     mesh_last_bake_at: Option<std::time::Instant>,
     mesh_last_art_stem: String,
     mesh_last_free_blur: bool,
@@ -1662,6 +1672,7 @@ impl D2DRenderer {
 
             let mut d3d_device: Option<ID3D11Device> = None;
             let mut d3d_video_support = false;
+            let mut used_software_renderer = false;
             let hr_hw_vid = D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -1689,6 +1700,7 @@ impl D2DRenderer {
                     None,
                 );
                 if hr_hw_bgra.is_err() || d3d_device.is_none() {
+                    used_software_renderer = true;
                     d3d_device = None;
                     D3D11CreateDevice(
                         None,
@@ -1750,6 +1762,17 @@ impl D2DRenderer {
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter 失败: {e}"))?;
             let dxgi_adapter3 = adapter.cast::<IDXGIAdapter3>().ok();
+            let dedicated_bytes = adapter.GetDesc().map(|desc| desc.DedicatedVideoMemory).unwrap_or(0);
+            // Query UMA: integrated GPUs may report nonzero dedicated video memory.
+            let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+            let unified_memory = d3d_device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                (&mut options as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS2).cast(),
+                std::mem::size_of_val(&options) as u32,
+            ).ok().map(|()| options.UnifiedMemoryArchitecture.as_bool());
+            let lyrics_adaptive_tier = crate::lyrics_adaptive::LyricsRenderTier::initial_for_adapter(
+                used_software_renderer, unified_memory, dedicated_bytes,
+            );
             let dxgi_factory: IDXGIFactory2 = adapter
                 .GetParent()
                 .map_err(|e| format!("GetParent IDXGIFactory2 失败: {e}"))?;
@@ -2496,6 +2519,7 @@ impl D2DRenderer {
 
             let brushes = BrushSet::new(&dc, &Theme::dark()).map_err(|e| e.to_string())?;
             let mut renderer = Self {
+                lyrics_adaptive_tier,
                 theme: Theme::dark(),
                 theme_revision: 0,
                 theme_transitioning: false,
@@ -2648,11 +2672,14 @@ impl D2DRenderer {
                 last_glass_surface_rects: std::cell::RefCell::new(Vec::with_capacity(24)),
                 frame_counter: 0,
                 lyrics_bmp_track: String::new(),
+                lyrics_cover_backdrop: false,
                 lyrics_bmp_cache: IndexLru::with_capacity(44),
                 active_glow_slots,
                 row_fx_slots: Vec::with_capacity(24),
                 lyrics_mesh_bmp: None,
                 lyrics_mesh_out_bmp: None,
+                player_cover_blur: CoverBlurState::default(),
+                recover_background: std::cell::RefCell::new(recover_background::RecoverBackgroundState::default()),
                 mesh_last_bake_at: None,
                 mesh_last_art_stem: String::new(),
                 mesh_last_free_blur: false,
@@ -3375,6 +3402,23 @@ impl D2DRenderer {
     /// `dc.BeginDraw()` is NOT called, and the caller MUST skip drawing and MUST NOT call
     /// `end_window_draw_and_present`.
     pub fn begin_draw_dirty(&mut self, clear_color: Color, plan: &DirtyFramePlan) -> bool {
+        self.begin_draw_dirty_with_limit(clear_color, plan, DIRTY_RECT_FULL_FALLBACK_RATIO)
+    }
+
+    /// ReCover restores its opaque background below distant lyric and transport regions.
+    /// Keep the existing 55% fallback policy unchanged for every other page.
+    pub fn begin_draw_lyrics_dirty(&mut self, clear_color: Color, plan: &DirtyFramePlan) -> bool {
+        self.begin_draw_dirty_with_limit(clear_color, plan, 0.95)
+    }
+
+    fn begin_draw_dirty_with_limit(
+        &mut self, clear_color: Color, plan: &DirtyFramePlan, full_ratio: f32,
+    ) -> bool {
+        let exceeds_limit = |rects: &[DirtyRectPx]| {
+            let total = u64::from(self.width_px) * u64::from(self.height_px);
+            let area = compute_dirty_rects_union_area_px(rects);
+            (area as f64) > (total as f64) * f64::from(full_ratio)
+        };
         let d_t = quantize_and_clamp_dirty_rects(
             &plan.dirty_rects_dip,
             self.dpi_scale,
@@ -3406,7 +3450,7 @@ impl D2DRenderer {
         let dirty_clip_opt: Option<DirtyRectPx> = {
             let mut ds = self.dirty_state.borrow_mut();
             let dt_too_large =
-                !d_t.is_empty() && dirty_area_exceeds_full_threshold(&d_t, self.width_px, self.height_px);
+                !d_t.is_empty() && exceeds_limit(&d_t);
 
             if plan.force_full || dt_too_large {
                 ds.full_invalidation_frames = (DIRTY_RECT_RING_DEPTH as u8).saturating_sub(1);
@@ -3438,7 +3482,7 @@ impl D2DRenderer {
                 );
                 let redraw_bbox = dirty_rects_bounding_box(&redraw_rects);
                 if redraw_bbox.is_none()
-                    || dirty_area_exceeds_full_threshold(&redraw_rects, self.width_px, self.height_px)
+                    || exceeds_limit(&redraw_rects)
                 {
                     ds.full_invalidation_frames = (DIRTY_RECT_RING_DEPTH as u8).saturating_sub(1);
                     ds.history_prev1.clear();
@@ -8420,6 +8464,23 @@ impl D2DRenderer {
         }
     }
 
+    /// Rasterize this small group with its original full-frame coordinate origin.
+    /// Clipping its gradient commands changes D2D tile rounding by one byte even
+    /// with a fixed PushLayer bound. Its entire affected area is restored by the
+    /// ReCover dirty plan; suspend clipping until the matching pop.
+    pub fn push_lyrics_controls_layer(&self, bounds: RectF, opacity: f32) -> bool {
+        self.suspend_dirty_clip();
+        let pushed = self.push_opacity_layer(bounds, opacity);
+        if !pushed { self.resume_dirty_clip(); }
+        pushed
+    }
+
+    pub fn pop_lyrics_controls_layer(&self) {
+        self.suspend_dirty_clip();
+        self.pop_layer();
+        self.resume_dirty_clip();
+    }
+
     pub fn pop_layer(&self) {
         unsafe {
             self.dc.PopLayer();
@@ -8431,7 +8492,35 @@ impl D2DRenderer {
         self.lyrics_unit_layout_cache.clear();
     }
 
+    /// Retained line surfaces use one quarter of the fullscreen bitmap budget.
+    /// Evict between frames, never in the middle of a glyph bake or draw. Scratch
+    /// surfaces and the swapchain are working memory, not reusable cache entries.
+    pub fn trim_lyrics_bitmap_cache_budget(&mut self) {
+        let budget = self.lyrics_cache_budget_bytes().saturating_sub(2 * 1024 * 1024) / 4;
+        let bitmap_bytes = |bitmap: &ID2D1Bitmap1| {
+            let size = unsafe { bitmap.GetPixelSize() };
+            size.width as usize * size.height as usize * 4
+        };
+        let mut bytes: usize = self.lyrics_bmp_cache.nodes.iter().flatten().map(|node| {
+            bitmap_bytes(&node.val.bitmap)
+                + node.val.blurred_bmp.as_ref().map_or(0, &bitmap_bytes)
+        }).sum();
+        while bytes > budget {
+            let Some((_, entry)) = self.lyrics_bmp_cache.pop_lru() else { break; };
+            bytes = bytes.saturating_sub(bitmap_bytes(&entry.bitmap)
+                + entry.blurred_bmp.as_ref().map_or(0, &bitmap_bytes));
+        }
+    }
+
     pub fn release_lyrics_gpu_surfaces(&mut self) {
+        if self.recover_background.get_mut().has_surfaces() {
+            *self.recover_background.get_mut() = recover_background::RecoverBackgroundState::default();
+            self.gpu_staging_dirty = true;
+        }
+        if self.player_cover_blur.has_surfaces() {
+            self.player_cover_blur = CoverBlurState::default();
+            self.gpu_staging_dirty = true;
+        }
         let had_any = !self.lyrics_bmp_cache.is_empty()
             || self.active_glow_slots.iter().any(|s| s.bitmap.is_some())
             || self.lyrics_mesh_bmp.is_some()
@@ -8689,6 +8778,15 @@ impl D2DRenderer {
         }
     }
 
+    /// A darkened cover remains a dark text surface even when application chrome is light.
+    /// Invalidate baked glyph colours only when crossing that presentation boundary.
+    pub fn set_lyrics_cover_backdrop(&mut self, enabled: bool) {
+        if self.lyrics_cover_backdrop != enabled {
+            self.lyrics_cover_backdrop = enabled;
+            self.clear_lyrics_line_cache();
+        }
+    }
+
     pub fn set_lyrics_bmp_track(&mut self, track_key: &str) {
         if self.lyrics_bmp_track != track_key {
             self.lyrics_bmp_track = track_key.to_string();
@@ -8832,7 +8930,8 @@ impl D2DRenderer {
                 main_layout,
                 pad_dip,
                 pad_dip,
-                self.theme.mix_color(Color::rgba(255, 255, 255, 1.0), Theme::light().text_primary.with_alpha(1.0)),
+                if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 1.0) }
+                else { self.theme.mix_color(Color::rgba(255, 255, 255, 1.0), Theme::light().text_primary.with_alpha(1.0)) },
             );
 
             if let Some((bg_lay, bg_dy)) = bg_layout {
@@ -8857,7 +8956,8 @@ impl D2DRenderer {
                     bg_lay,
                     pad_dip,
                     pad_dip + bg_dy,
-                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary),
+                    if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 0.72) }
+                    else { self.theme.mix_color(Color::rgba(255, 255, 255, 0.72), Theme::light().text_primary) },
                 );
                 self.dc.SetTransform(&scale_xf);
             }
@@ -8867,7 +8967,8 @@ impl D2DRenderer {
                     tr_lay,
                     pad_dip,
                     pad_dip + tr_dy,
-                    self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary),
+                    if self.lyrics_cover_backdrop { Color::rgba(255, 255, 255, 0.68) }
+                    else { self.theme.mix_color(Color::rgba(255, 255, 255, 0.68), Theme::light().text_primary) },
                 );
             }
 
@@ -10464,6 +10565,13 @@ impl D2DRenderer {
                     );
                 }
 
+                // Classic alone: retain regional artwork hues on a readable pastel canvas.
+                // Bake into the existing surface so its throttle, revisions and glass snapshots
+                // stay synchronized. At light_mix == 0 this adds no draw calls.
+                self.draw_classic_light_palette(
+                    RectF::new(0.0, 0.0, MESH_F, MESH_F), palette, phase,
+                );
+
                 // Restore active draw target (main backbuffer or lyrics transition sheet)
                 if let Some(main_tgt) = self.active_draw_target() {
                     self.dc.SetTarget(main_tgt);
@@ -10491,13 +10599,36 @@ impl D2DRenderer {
             self.dc.DrawBitmap(
                 out_bmp,
                 Some(&to_d2d_rect(win_rect)),
-                self.theme.mix_scalar(1.0, 0.15),
+                1.0,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 Some(&crop_src),
                 None,
             );
         }
         true
+    }
+
+    /// Shared by Classic's cached mesh and its artwork-not-ready fallback only.
+    /// Convex blends of opaque HSL pastels keep the same readability bound throughout.
+    pub(crate) fn draw_classic_light_palette(
+        &self, rect: RectF, palette: &[Color; 4], phase: f32,
+    ) {
+        let mix = self.theme.light_mix;
+        if mix <= 0.0 {
+            return;
+        }
+        let colors = classic_light::colors(palette);
+        self.fill_rect(rect, classic_light::base(&colors).with_alpha(mix));
+        for (index, (glow, color)) in classic_light::GLOWS.iter().zip(colors).enumerate() {
+            let angle = phase * classic_light::GLOW_PHASE_SPEED + index as f32;
+            let x = glow.x + angle.sin() * classic_light::GLOW_DRIFT_RATIO;
+            let y = glow.y + angle.cos() * classic_light::GLOW_DRIFT_RATIO;
+            self.fill_radial_glow(
+                rect.x + rect.w * x, rect.y + rect.h * y,
+                rect.w * glow.radius_x, rect.h * glow.radius_y,
+                color.with_alpha(glow.opacity * mix), color.with_alpha(0.0),
+            );
+        }
     }
 
     // ========================================================================
@@ -11108,6 +11239,13 @@ impl D2DRenderer {
             }
         }
         true
+    }
+
+    /// Composites the ReCover background without changing the caller's UI geometry.
+    pub fn draw_recover_artwork(
+        &self, key: &str, rect: RectF, _fade_start_x: f32, opacity: f32, base: Color,
+    ) -> bool {
+        self.draw_recover_background(key, rect, opacity, base)
     }
 
     pub fn invalidate_motion_texture(&mut self, key: &str) {
@@ -12686,6 +12824,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recover_partial_frames_preserve_full_lyrics_pixels_at_fractional_dpi() {
+        use crate::lyrics::{parse_ttml_lyrics, NonEmphasisLyricsEffect};
+        use crate::lyrics_view::LyricsViewState;
+        use crate::smtc::SmtcState;
+        let (hwnd, mut renderer) = artwork_working_set_test_renderer();
+        renderer.resize(1600, 1000, 1.25);
+        let art = "https://example.invalid/partial-lyrics.bmp";
+        assert!(renderer.insert_artwork_bytes(art.into(), &make_test_bmp(128, 128, 173, 51, 89), true));
+        let lyrics = parse_ttml_lyrics(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+            <p begin="0s" end="3s"><span begin="0s" end="1s">First </span><span begin="1s" end="3s">song</span></p>
+            <p begin="3s" end="6s"><span begin="3s" end="4s">Second </span><span begin="4s" end="6s">line</span></p>
+            <p begin="6s" end="9s"><span begin="6s" end="7s">Third </span><span begin="7s" end="9s">line</span></p>
+            <p begin="9s" end="12s"><span begin="9s" end="10s">Last </span><span begin="10s" end="12s">line</span></p>
+            </div></body></tt>"#, "partial frame test").unwrap();
+        let mut view = LyricsViewState::default();
+        view.set_player_layout(crate::player_layout::PlayerLayout::re_cover());
+        view.set_controls_pinned(true);
+        view.immersive_corner_alphas = [0.0; 4];
+        view.immersive_corner_targets = [0.0; 4];
+        let win = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let mut smtc = SmtcState {
+            title: "Short title".into(), artist: "Artist".into(), status: "Playing".into(),
+            duration_sec: 20.0, artwork_url: Some(art.into()), position_is_calibrated: true,
+            ..Default::default()
+        };
+        let draw = |renderer: &mut D2DRenderer, view: &mut LyricsViewState, smtc: &SmtcState, glass_off: bool| {
+            view.draw(renderer, win, smtc, Some(art), Some(&lyrics), "partial-test",
+                false, false, 0.0, 0.0, false, false, (-100.0, -100.0), false,
+                true, false, false, glass_off, true, NonEmphasisLyricsEffect::None,
+                false, false, true, 1.0, None);
+            renderer.end_window_draw_and_present(0.0, true, 0);
+        };
+        let mut partial_frames = 0;
+        for glass_off in [true, false] {
+          for pinned in [true, false] {
+            view.set_controls_pinned(pinned);
+            if !pinned {
+                view.step_immersive_corners(win, (-100.0, -100.0), 30.0, true, false, 1.0, true);
+            }
+          for theme in [Theme::dark(), Theme::light()] {
+            renderer.apply_theme(&theme);
+            for position in [1.2, 3.4, 6.8, 10.2] {
+                smtc.position_sec = position;
+                // Settle reveal/layout before testing cache equivalence. Each
+                // playhead exercises a different active word and scroll target.
+                for _ in 0..160 {
+                    view.step(Some(&lyrics), false, "partial-test", position, true,
+                        0.0, None, win.h, 1.0 / 60.0, false, true);
+                }
+                assert!(renderer.begin_draw_dirty(renderer.theme().bg_base, &DirtyFramePlan::full()));
+                draw(&mut renderer, &mut view, &smtc, glass_off);
+                // First draw may populate glyph caches. Use their warm output
+                // as the reference while retaining the identical visual state.
+                assert!(renderer.begin_draw_dirty(renderer.theme().bg_base, &DirtyFramePlan::full()));
+                draw(&mut renderer, &mut view, &smtc, glass_off);
+                let (_, _, expected) = renderer.readback_backbuffer_bgra().unwrap();
+                let regions = view.recover_dynamic_dirty_rects(win.w, win.h).expect("settled ReCover regions");
+                let plan = DirtyFramePlan { dirty_rects_dip: regions, force_full: false };
+                for frame in 0..6 {
+                    assert!(renderer.begin_draw_lyrics_dirty(renderer.theme().bg_base, &plan));
+                    draw(&mut renderer, &mut view, &smtc, glass_off);
+                    let (_, _, actual) = renderer.readback_backbuffer_bgra().unwrap();
+                    let different = expected.as_chunks::<4>().0.iter().zip(actual.as_chunks::<4>().0.iter())
+                        .filter(|(a, b)| a != b).count();
+                    if different > 0 {
+                        let samples: Vec<_> = expected.as_chunks::<4>().0.iter().zip(actual.as_chunks::<4>().0.iter())
+                            .enumerate().filter(|(_, (a, b))| a != b).take(30)
+                            .map(|(i, (a,b))| (i % 1600, i / 1600, a.to_vec(), b.to_vec())).collect();
+                        eprintln!("dirty mismatches={samples:?}; plan={plan:?}");
+                    }
+                    assert_eq!(different, 0, "glass_off={glass_off} pinned={pinned} theme={} position={position} frame={frame}", theme.is_light);
+                }
+                partial_frames += renderer.frame_stats().present1_dirty_frames;
+            }
+          }
+          }
+        }
+        assert!(partial_frames > 0, "must exercise actual partial presents after swapchain rotation");
+        assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+        drop(renderer);
+        unsafe { let _ = DestroyWindow(hwnd); }
+    }
+
     fn artwork_working_set_test_renderer() -> (HWND, D2DRenderer) {
         unsafe extern "system" fn test_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             DefWindowProcW(h, m, w, l)
@@ -12720,6 +12943,73 @@ mod tests {
         };
         let renderer = D2DRenderer::new(hwnd, 320, 240, 1.0).expect("D2DRenderer::new");
         (hwnd, renderer)
+    }
+
+    #[test]
+    fn recover_composition_cache_preserves_exact_pixels_and_invalidates() {
+        let (hwnd, mut renderer) = artwork_working_set_test_renderer();
+        renderer.lyrics_adaptive_tier = crate::lyrics_adaptive::LyricsRenderTier::Full;
+        let key = "https://auralis.invalid/recover-cache-test.png";
+        for (width, height, dpi) in [(320, 240, 1.0), (320, 240, 1.25), (320, 240, 2.0),
+            (341, 239, 1.0), (341, 239, 1.25), (341, 239, 2.0)] {
+            renderer.resize(width, height, dpi);
+            for light in [false, true] {
+                renderer.apply_theme(&if light { Theme::light() } else { Theme::dark() });
+                for transparent in [false, true] {
+                    let size = 64u32;
+                    let mut pixels = vec![0u8; (size * size * 4) as usize];
+                    for y in 0..size { for x in 0..size {
+                        let index = ((y * size + x) * 4) as usize;
+                        let alpha = if transparent { ((x + y) * 2).min(255) as u8 } else { 255 };
+                        pixels[index..index + 4].copy_from_slice(&[
+                            ((x * 3) * alpha as u32 / 255) as u8,
+                            ((y * 3) * alpha as u32 / 255) as u8,
+                            (220 * alpha as u32 / 255) as u8, alpha]);
+                    }}
+                    assert!(renderer.insert_artwork_bytes(key.into(), &make_test_bmp(size, size, 220, 64, 96), true));
+                    let properties = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    };
+                    let bitmap = unsafe { renderer.dc.CreateBitmap(D2D_SIZE_U {width:size, height:size},
+                        Some(pixels.as_ptr().cast()), size * 4, &properties).unwrap() };
+                    renderer.hero_cache.get_mut(&crate::am_api::artwork_canonical_stem(key)).unwrap().bitmap = bitmap;
+                    let base = classic_light::recover_fade_target(Color::rgb(220,64,96), light);
+                    assert!(!renderer.has_recover_background_cache(key, base, 1.0));
+                    let rect = RectF::new(0.0, 0.0, renderer.logical_width(), renderer.logical_height());
+                    let mut frames = Vec::new();
+                    for _ in 0..2 {
+                        renderer.begin_draw(renderer.theme().bg_base);
+                        renderer.fill_rect(rect, base);
+                        assert!(renderer.draw_recover_background(key, rect, 1.0, base));
+                        renderer.end_draw_and_present(false);
+                        frames.push(renderer.readback_backbuffer_bgra().unwrap().2);
+                        assert!(renderer.has_recover_background_cache(key, base, 1.0));
+                    }
+                    assert_eq!(frames[0], frames[1], "ReCover copy changed pixels at dpi={dpi}, light={light}, transparent={transparent}");
+                    assert!(!renderer.has_recover_background_cache(key, base.with_alpha(0.5), 1.0));
+                    assert!(!renderer.has_recover_background_cache(key, base, 0.5));
+                    renderer.lyrics_adaptive_tier = crate::lyrics_adaptive::LyricsRenderTier::Balanced;
+                    assert!(!renderer.has_recover_background_cache(key, base, 1.0), "tier must invalidate composition");
+                    renderer.begin_draw(renderer.theme().bg_base);
+                    renderer.fill_rect(rect, base);
+                    assert!(renderer.draw_recover_background(key, rect, 1.0, base));
+                    renderer.end_draw_and_present(false);
+                    assert!(renderer.has_recover_background_cache(key, base, 1.0));
+                    renderer.lyrics_adaptive_tier = crate::lyrics_adaptive::LyricsRenderTier::Reduced;
+                    assert!(!renderer.has_recover_background_cache(key, base, 1.0));
+                    renderer.begin_draw(renderer.theme().bg_base);
+                    renderer.fill_rect(rect, base);
+                    assert!(renderer.draw_recover_background(key, rect, 1.0, base));
+                    renderer.end_draw_and_present(false);
+                    assert!(renderer.has_recover_background_cache(key, base, 1.0));
+                    renderer.lyrics_adaptive_tier = crate::lyrics_adaptive::LyricsRenderTier::Full;
+                }
+            }
+        }
+        drop(renderer);
+        unsafe { let _ = DestroyWindow(hwnd); }
     }
 
     #[test]

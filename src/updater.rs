@@ -1208,6 +1208,12 @@ pub fn launch_installer_silent_now(
 pub fn embedded_changelog_summary(version: &str) -> String {
     let ver = normalize_version(version);
     match ver.as_str() {
+        "0.1.3" => format!(
+            "Auralis v{ver} 更新概要 / What's New:\n\
+             • 模糊封面背景\n\
+             • 控件自动隐藏与常驻开关\n\
+             • 性能自适应优化"
+        ),
         "0.1.2" => format!(
             "Auralis v{ver} 更新概要 / What's New:\n\
              • 抽象语义化 Theme，支持 深色 / 浅色 / 跟随系统 三档\n\
@@ -1376,21 +1382,22 @@ mod tests {
     }
 
     #[test]
-    fn release_v012_versions_resources_and_upgrade_are_consistent() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.2");
-        assert!(is_newer_version("0.1.1", "v0.1.2"));
-        assert!(!is_newer_version("0.1.2", "v0.1.2"));
-        let summary = embedded_changelog_summary("v0.1.2");
-        assert!(summary.contains("v0.1.2"));
-        assert!(summary.contains("浅色"));
-        assert!(summary.contains("200ms"));
+    fn release_v013_versions_resources_and_upgrade_are_consistent() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.3");
+        assert!(is_newer_version("0.1.2", "v0.1.3"));
+        assert!(!is_newer_version("0.1.3", "v0.1.3"));
+        let summary = embedded_changelog_summary("v0.1.3");
+        assert!(summary.contains("v0.1.3"));
+        assert!(summary.contains("模糊封面背景"));
+        assert!(summary.contains("控件自动隐藏与常驻开关"));
+        assert!(summary.contains("性能自适应优化"));
         for rc in [include_str!("../app.rc"), include_str!("../installer/installer.rc")] {
-            assert!(rc.contains("FILEVERSION 0,1,2,0"));
-            assert!(rc.contains("PRODUCTVERSION 0,1,2,0"));
+            assert!(rc.contains("FILEVERSION 0,1,3,0"));
+            assert!(rc.contains("PRODUCTVERSION 0,1,3,0"));
             assert!(!rc.contains("0.1.1.0"));
         }
         for manifest in [include_str!("../app.manifest"), include_str!("../installer/installer.manifest")] {
-            assert!(manifest.contains("version=\"0.1.2.0\""));
+            assert!(manifest.contains("version=\"0.1.3.0\""));
         }
     }
 

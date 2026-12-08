@@ -49,6 +49,7 @@ use crate::perf_policy::{
     CPU_AMPLE_CEILING_MIN_PCT, DROP_WINDOW_MAX_SEC, DROP_WINDOW_MIN_SEC,
     HW_LOAD_THRESHOLD_PRESETS, MEM_PRESSURE_THRESHOLD_MAX_PCT, MEM_PRESSURE_THRESHOLD_MIN_PCT,
 };
+use crate::player_layout::{LayoutPreset, PlayerLayout};
 use crate::qq_api;
 use crate::smtc::{self, SmtcState};
 use crate::spotify_api;
@@ -637,6 +638,8 @@ pub fn should_disable_lyrics_cover_compression(
 #[serde(default)]
 pub struct AppSettings {
     pub theme_mode: ThemeMode,
+    pub player_layout_preset: LayoutPreset,
+    pub fullscreen_controls_pinned: bool,
     pub storefront: String,
     pub storefront_customized: bool,
     pub user_token: String,
@@ -796,6 +799,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::System,
+            player_layout_preset: LayoutPreset::Classic,
+            fullscreen_controls_pinned: false,
             storefront: "cn".to_string(),
             storefront_customized: false,
             user_token: String::new(),
@@ -2191,9 +2196,11 @@ pub enum UiAction {
     ToggleAggressiveMemoryRelease,
     ToggleLyricsBlurMode,
     ToggleLyricsImmersiveMode,
+    ToggleFullscreenControlsPinned,
     ToggleReduceMotion,
     ToggleReduceTransparency,
     SetThemeMode(ThemeMode),
+    SetPlayerLayoutPreset(LayoutPreset),
     CloseNarrowSidebarOverlay,
     // Context menus (`•••`), Artist/Album quick nav, Play Next, Add to Playlist, Cross-Platform Transfer
     OpenTrackContextMenu {
@@ -2768,6 +2775,7 @@ pub struct AppUi {
     last_detail_hero_rect: Option<RectF>,
     last_home_scene_fp: u64,
     settled_home_baseline_valid: bool,
+    last_recover_partial_scene_fp: Option<u64>,
     last_dirty_plan: DirtyFramePlan,
     cadence_stats: CadenceStats,
     pub update_checking: bool,
@@ -3450,6 +3458,8 @@ impl AppUi {
         viz_state.style = settings.viz_default_style;
 
         let mut lyrics_view = LyricsViewState::default();
+        lyrics_view.set_player_layout(settings.player_layout_preset.layout());
+        lyrics_view.set_controls_pinned(settings.fullscreen_controls_pinned);
         lyrics_view.music_free_blur = settings.lyrics_free_blur;
         lyrics_view.immersive_mode = settings.lyrics_immersive_mode;
         lyrics_view.left_enlarged = settings.lyrics_left_enlarged;
@@ -3860,6 +3870,7 @@ impl AppUi {
             last_detail_hero_rect: None,
             last_home_scene_fp: 0,
             settled_home_baseline_valid: false,
+            last_recover_partial_scene_fp: None,
             last_dirty_plan: DirtyFramePlan::default(),
             cadence_stats: CadenceStats::default(),
             update_checking: false,
@@ -4728,6 +4739,10 @@ impl AppUi {
         Theme::from_mode(self.settings.theme_mode, self.system_is_light)
     }
 
+    pub fn current_player_layout(&self) -> &'static PlayerLayout {
+        self.settings.player_layout_preset.layout()
+    }
+
     /// Refresh the cached preference without changing the user's explicit mode or writing config.
     pub fn refresh_system_theme(&mut self) {
         self.system_is_light = crate::theme::system_uses_light_theme();
@@ -5430,6 +5445,7 @@ impl AppUi {
         self.search_focused.hash(&mut h);
         self.source_ui.revision.hash(&mut h);
         self.settings.theme_mode.hash(&mut h);
+        self.settings.player_layout_preset.hash(&mut h);
         self.effective_theme().is_light.hash(&mut h);
         self.theme_transition.current().light_mix.to_bits().hash(&mut h);
         self.search_query.hash(&mut h);
@@ -6830,15 +6846,20 @@ impl AppUi {
     /// monitor refresh rate, window focus state, and independent Visualizer/Lyrics settings.
     pub fn effective_frame_pacing(&self) -> (u32, u32, Option<u64>) {
         let mon = self.current_monitor_hz.clamp(30, 500);
-        if self.theme_transition.is_active() {
-            return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
-        }
         if self.show_lyrics_overlay || self.lyrics_open_spring.value > 0.004 {
-            let focused = resolve_cap_sync_and_hz(
+            let requested = resolve_cap_sync_and_hz(
                 self.settings.lyrics_fps_cap,
                 mon,
                 self.settings.lyrics_custom_fps,
             );
+            // Fullscreen lyrics has its own 60 fps ceiling, including theme/open transitions.
+            // Preserve lower user caps. A single software clock avoids 165 Hz VSync beating
+            // against a second 60 Hz sleep clock; animation still uses elapsed wall time.
+            let focused = if requested.1 >= 60 {
+                (0, 60, Some(1_000_000_000u64 / 60))
+            } else {
+                requested
+            };
             // I.2: When on Lyrics page & unfocused visible (`!focused && !minimized`), ALWAYS drive
             // Present with `sync_interval = 0` and pace solely via the single monotonic high-res
             // waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) to eliminate `Present(1, 0)` +
@@ -6856,6 +6877,9 @@ impl AppUi {
                 return (0, target_hz, Some(period_ns));
             }
             return focused;
+        }
+        if self.theme_transition.is_active() {
+            return resolve_cap_sync_and_hz(FpsCap::VSync, mon, 120);
         }
         if self.route == PageRoute::Visualizer {
             if !self.is_window_focused && self.settings.viz_fps_cap == FpsCap::VSync && mon > 72 {
@@ -20598,6 +20622,14 @@ impl AppUi {
                 self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
                 self.save_settings();
             }
+            UiAction::ToggleFullscreenControlsPinned => {
+                self.settings.fullscreen_controls_pinned = !self.settings.fullscreen_controls_pinned;
+                self.lyrics_view.set_controls_pinned(self.settings.fullscreen_controls_pinned);
+                // Unpinning restarts the existing idle interval; no separate timer.
+                self.last_mouse_move_at = Instant::now();
+                self.context_menu = None;
+                self.save_settings();
+            }
             UiAction::ToggleLyricsImmersiveMode => {
                 self.settings.lyrics_immersive_mode = !self.settings.lyrics_immersive_mode;
                 self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
@@ -22199,6 +22231,11 @@ impl AppUi {
             UiAction::SetThemeMode(mode) => {
                 self.settings.theme_mode = mode;
                 self.refresh_system_theme();
+                self.save_settings();
+            }
+            UiAction::SetPlayerLayoutPreset(preset) => {
+                self.settings.player_layout_preset = preset;
+                self.lyrics_view.set_player_layout(preset.layout());
                 self.save_settings();
             }
             UiAction::ToggleReduceTransparency => {
@@ -25340,6 +25377,8 @@ impl AppUi {
                 .and_then(|u| r.get_artwork_palette(u));
             self.lyrics_view
                 .sync_track_meta(&self.smtc.title, &self.smtc.artist);
+            self.lyrics_view.resolve_layout_for_width(win_w);
+            let lyric_viewport_h = self.lyrics_view.lyric_viewport_height(win_h);
             self.lyrics_view.step(
                 self.current_lyrics.as_ref(),
                 self.lyrics_loading,
@@ -25348,7 +25387,7 @@ impl AppUi {
                 is_playing_now,
                 self.latest_viz_snap.bass_energy,
                 pal,
-                win_h - 84.0,
+                lyric_viewport_h,
                 dt,
                 self.settings.reduce_motion,
                 self.settings.lyrics_latin_by_word,
@@ -25466,19 +25505,55 @@ impl AppUi {
             }
         }
 
+        if lyr_open_t < 0.996 {
+            self.last_recover_partial_scene_fp = None;
+        }
         // Fast path when Lyrics view is fully expanded (`lyr_open_t >= 0.996`)
         if lyr_open_t >= 0.996 {
             self.settled_home_baseline_valid = false;
+            r.trim_lyrics_bitmap_cache_budget();
             r.release_lyrics_transition_surfaces();
             self.hover_alphas.clear();
             self.hit_regions.clear();
             let art_key = self.smtc.artwork_url.clone();
-            // P0-1/P0-2: Unified full-frame Present on expanded Lyrics (zero PushAxisAlignedClip /
-            // offscreen SetTarget mismatch and zero 30 Hz control stall, while retaining 30 Hz aurora
-            // mesh cache + unsung depth-blur bitmap cache + 16 ms active glow cache).
-            let lyr_plan = DirtyFramePlan::full();
+            // Only the settled ReCover path may restore partial regions. Keep full
+            // frames for transitions, menus, resize, new artwork and other presets.
+            // The cached opaque background must already match every pixel; glyph
+            // bakes suspend/resume the renderer dirty clip when switching targets.
+            let recover_base = crate::d2d_renderer::classic_light::recover_fade_target(
+                self.lyrics_view.smooth_palette[0], r.theme().is_light,
+            );
+            let recover_ready = !has_overlay_popup
+                && !self.theme_transition.is_active()
+                && !live_resize_no_vsync
+                && self.win_max_trans >= 0.998
+                && !self.has_active_glass_motion
+                && !r.has_active_artwork_fade()
+                && art_key.as_deref().is_some_and(|key|
+                    r.has_recover_background_cache(key, recover_base, 1.0));
+            let recover_scene_fp = recover_ready.then(|| {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                self.compute_home_settled_scene_fp(r, sb_layout_w, tb_guard_a).hash(&mut hash);
+                self.lyrics_view.show_queue.hash(&mut hash);
+                self.lyrics_view.show_lyrics.hash(&mut hash);
+                self.lyrics_view.show_translation.hash(&mut hash);
+                self.settings.fullscreen_controls_pinned.hash(&mut hash);
+                self.current_lyrics_key.hash(&mut hash);
+                self.lyrics_loading.hash(&mut hash);
+                self.playback_loading.hash(&mut hash);
+                hash.finish()
+            });
+            let lyr_plan = if recover_scene_fp.is_some()
+                && recover_scene_fp == self.last_recover_partial_scene_fp
+            {
+                self.lyrics_view.recover_dynamic_dirty_rects(win_w, win_h)
+                    .map(|dirty_rects_dip| DirtyFramePlan { dirty_rects_dip, force_full: false })
+                    .unwrap_or_else(DirtyFramePlan::full)
+            } else { DirtyFramePlan::full() };
+            self.last_recover_partial_scene_fp = recover_scene_fp;
             self.last_dirty_plan = lyr_plan.clone();
-            if !r.begin_draw_dirty(r.theme().bg_base, &lyr_plan) {
+            if !r.begin_draw_lyrics_dirty(r.theme().bg_base, &lyr_plan) {
                 return;
             }
             let lyr_key = self.current_lyrics_key.clone();
@@ -39331,7 +39406,7 @@ impl AppUi {
         // Section 4: 外观与显示 (Liquid Glass, Transparency, Motion, Corner Radius, Close Action)
         // --------------------------------------------------------------------
         {
-            let card_h = 48.0 * 4.0 + 82.0 + 52.0;
+            let card_h = 48.0 * 4.0 + 82.0 + 52.0 + 64.0;
             let foot_h = 32.0f32;
             let sec_h = 27.0 + card_h + 6.0 + foot_h + 14.0;
             if y + sec_h >= -60.0 && y <= view_h + 60.0 {
@@ -39363,6 +39438,34 @@ impl AppUi {
                     false,
                 );
                 py += 48.0;
+                Self::draw_ipad_divider(r, cx, cw, py);
+
+                let layout_control_w = (cw - 190.0).clamp(208.0, 236.0);
+                let layout_label_w = (cw - layout_control_w - 54.0).max(80.0);
+                let selected_layout = self.settings.player_layout_preset.effective();
+                r.draw_text(
+                    "播放页布局",
+                    RectF::new(cx + 18.0, py + 8.0, layout_label_w, 24.0),
+                    14.5, 400, r.theme().text_primary, TextAlign::Left, true, false,
+                );
+                r.draw_text(
+                    &self.current_player_layout().description,
+                    RectF::new(cx + 18.0, py + 34.0, layout_label_w, 20.0),
+                    11.5, 400, r.theme().text_secondary, TextAlign::Left, true, false,
+                );
+                self.draw_ipad_segmented(
+                    r, RectF::new(cx + cw - layout_control_w - 18.0, py + 17.0, layout_control_w, 30.0),
+                    [
+                        ("Classic", selected_layout == LayoutPreset::Classic,
+                            UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic)),
+                        ("CompactRight", selected_layout == LayoutPreset::CompactRight,
+                            UiAction::SetPlayerLayoutPreset(LayoutPreset::CompactRight)),
+                        ("ReCover", selected_layout == LayoutPreset::ReCover,
+                            UiAction::SetPlayerLayoutPreset(LayoutPreset::ReCover)),
+                    ],
+                    12.0, false,
+                );
+                py += 64.0;
                 Self::draw_ipad_divider(r, cx, cw, py);
 
                 self.draw_ipad_toggle_row(
@@ -42099,6 +42202,14 @@ impl AppUi {
                 // Inline Lyrics Offset Stepper (`歌词偏移  [-]  0.0s  [+]`)
                 items.push(CtxMenuItem::LyricsOffsetStepper);
                 // Persisted Lyrics Layout Switches
+                if cm.from_lyrics {
+                    items.push(CtxMenuItem::Action {
+                        label: "常驻显示控件".to_string(),
+                        action: UiAction::ToggleFullscreenControlsPinned,
+                        accent: false,
+                        toggle_state: Some(self.settings.fullscreen_controls_pinned),
+                    });
+                }
                 items.push(CtxMenuItem::Action {
                     label: "左侧放大显示".to_string(),
                     action: UiAction::ToggleLyricsLeftEnlarged,
@@ -47706,6 +47817,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fullscreen_controls_pin_defaults_off_and_persists() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.fullscreen_controls_pinned);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("auralis_pin_{}_{unique}", std::process::id()));
+        let paths = vec![dir.join("settings_v2.json")];
+        for pinned in [true, false] {
+            let settings = AppSettings { fullscreen_controls_pinned: pinned, ..Default::default() };
+            settings.save_to_paths(&paths);
+            assert_eq!(AppSettings::load_from_paths(&paths).unwrap().fullscreen_controls_pinned, pinned);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fullscreen_controls_unpin_restarts_existing_idle_clock() {
+        let _runtime_guard = crate::test_support::lock_runtime();
+        let mut ui = AppUi::new(0);
+        for pinned in [true, false] {
+            ui.last_mouse_move_at = Instant::now() - std::time::Duration::from_secs(30);
+            let before = Instant::now();
+            ui.execute_action(UiAction::ToggleFullscreenControlsPinned);
+            assert_eq!(ui.settings.fullscreen_controls_pinned, pinned);
+            assert!(ui.last_mouse_move_at >= before);
+            assert!(ui.context_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn player_layout_settings_persist_and_migrate_legacy_configs() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "auralis_player_layout_test_{}_{unique}", std::process::id()
+        ));
+        let paths = vec![dir.join("settings_v2.json")];
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.player_layout_preset, LayoutPreset::Classic);
+        for (preset, serialized) in [
+            (LayoutPreset::Classic, "classic"),
+            (LayoutPreset::CompactRight, "compact_right"),
+            (LayoutPreset::ReCover, "re_cover"),
+        ] {
+            let settings = AppSettings {
+                player_layout_preset: preset,
+                ..Default::default()
+            };
+            settings.save_to_paths(&paths);
+            let saved = std::fs::read_to_string(&paths[0]).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["player_layout_preset"], serialized);
+            let restored = AppSettings::load_from_paths(&paths).expect("reload playback layout config");
+            assert_eq!(restored.player_layout_preset, preset);
+            assert_eq!(restored.player_layout_preset.layout(), preset.layout());
+        }
+        let future: AppSettings = serde_json::from_str(
+            r#"{"player_layout_preset":"unknown_future_preset"}"#
+        ).unwrap();
+        assert_eq!(future.player_layout_preset, LayoutPreset::Classic);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn player_layout_setting_selects_all_presets() {
+        let _runtime_guard = crate::test_support::lock_runtime();
+        let mut ui = AppUi::new(0);
+        for preset in [LayoutPreset::Classic, LayoutPreset::CompactRight, LayoutPreset::ReCover] {
+            ui.execute_action(UiAction::SetPlayerLayoutPreset(preset));
+            assert_eq!(ui.settings.player_layout_preset, preset);
+            assert_eq!(ui.current_player_layout(), preset.layout());
+        }
+        assert_eq!(LayoutPreset::ReCover.layout(), PlayerLayout::re_cover());
+        ui.execute_action(UiAction::SetPlayerLayoutPreset(LayoutPreset::CompactRight));
+        assert_ne!(ui.current_player_layout(), PlayerLayout::classic());
+        assert_eq!(ui.settings.player_layout_preset, LayoutPreset::CompactRight);
+        ui.execute_action(UiAction::SetPlayerLayoutPreset(LayoutPreset::Classic));
+        assert_eq!(LayoutPreset::available(), &[LayoutPreset::Classic, LayoutPreset::CompactRight, LayoutPreset::ReCover]);
+    }
+
+    #[test]
     fn theme_settings_persist_all_modes_and_migrate_missing_field() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -47758,6 +47949,35 @@ mod tests {
         ui.is_window_minimized = true;
         ui.theme_transition.advance(Theme::dark(), 0.0);
         assert!(!ui.needs_continuous_animation());
+    }
+
+    #[test]
+    fn fullscreen_lyrics_caps_at_sixty_without_changing_other_pages_or_lower_caps() {
+        let _runtime_guard = crate::test_support::lock_runtime();
+        let mut ui = AppUi::new(0);
+        ui.current_monitor_hz = 165;
+        ui.is_window_focused = true;
+        ui.show_lyrics_overlay = true;
+        ui.settings.lyrics_fps_cap = FpsCap::VSync;
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)));
+        ui.theme_transition.advance(Theme::dark(), 0.0);
+        ui.theme_transition.advance(Theme::light(), 0.0);
+        assert!(ui.theme_transition.is_active());
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)));
+        ui.settings.lyrics_fps_cap = FpsCap::Custom;
+        ui.settings.lyrics_custom_fps = 30;
+        assert_eq!(ui.effective_frame_pacing(), resolve_cap_sync_and_hz(FpsCap::Custom, 165, 30));
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.value = 0.0;
+        assert_eq!(ui.effective_frame_pacing(), resolve_cap_sync_and_hz(FpsCap::VSync, 165, 120));
+        ui.theme_transition.advance(Theme::light(), 0.2);
+        ui.route = PageRoute::Visualizer;
+        ui.settings.viz_fps_cap = FpsCap::VSync;
+        assert_eq!(ui.effective_frame_pacing(), resolve_cap_sync_and_hz(FpsCap::VSync, 165, 120));
+        ui.show_lyrics_overlay = true;
+        ui.settings.lyrics_fps_cap = FpsCap::VSync;
+        ui.is_window_focused = false;
+        assert_eq!(ui.effective_frame_pacing(), (0, 60, Some(1_000_000_000 / 60)));
     }
 
     #[test]

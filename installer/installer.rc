@@ -2,8 +2,8 @@
 1 24 "installer.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,2,0
-PRODUCTVERSION 0,1,2,0
+FILEVERSION 0,1,3,0
+PRODUCTVERSION 0,1,3,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Auralis\0"
             VALUE "FileDescription", "Auralis Installer and Uninstaller\0"
-            VALUE "FileVersion", "0.1.2.0\0"
+            VALUE "FileVersion", "0.1.3.0\0"
             VALUE "InternalName", "Auralis-Setup\0"
             VALUE "OriginalFilename", "Auralis-Setup.exe\0"
             VALUE "ProductName", "Auralis\0"
-            VALUE "ProductVersion", "0.1.2.0\0"
+            VALUE "ProductVersion", "0.1.3.0\0"
         END
     END
     BLOCK "VarFileInfo"
