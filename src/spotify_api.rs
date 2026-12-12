@@ -106,6 +106,8 @@ pub struct SpotifyAccountInfo {
     pub logged_in: bool,
     pub user_id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub product: String,
     pub is_premium: bool,
     pub country: String,
@@ -1698,7 +1700,7 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
         *g = Some(SpotifyProfileExtra {
             user_id: user_id.clone(),
             display_name: display_name.clone(),
-            avatar_url,
+            avatar_url: avatar_url.clone(),
             email,
             is_premium,
             country: country.clone(),
@@ -1716,6 +1718,7 @@ pub async fn verify_account(cred: &str) -> Result<SpotifyAccountInfo, String> {
         logged_in: true,
         user_id,
         display_name,
+        avatar_url,
         product,
         is_premium,
         country,
@@ -3900,6 +3903,16 @@ pub async fn fetch_lyrics_by_id(track_id: &str) -> Option<ParsedLyrics> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_info_preserves_profile_avatar_and_accepts_legacy_data() {
+        let mut value = serde_json::to_value(super::SpotifyAccountInfo::default()).unwrap();
+        value["avatar_url"] = serde_json::json!("https://i.scdn.co/image/avatar");
+        let info: super::SpotifyAccountInfo = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(info).unwrap()["avatar_url"], value["avatar_url"]);
+        value.as_object_mut().unwrap().remove("avatar_url");
+        let legacy: super::SpotifyAccountInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap()["avatar_url"], serde_json::Value::Null);
+    }
     use super::*;
 
     #[test]

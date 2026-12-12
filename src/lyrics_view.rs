@@ -16,6 +16,10 @@ use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
 use windows_numerics::Matrix3x2;
 
+// Local source-over protection for unnormalized Fluid layers. Even a white
+// cover becomes sRGB .40 under the row, while the rest of the cover stays bright.
+const FLUID_LAYERS_LYRIC_BACKING_ALPHA: f32 = 0.60;
+
 fn fluid_group_height(
     height: f32,
     layout: &crate::player_layout::PlayerLayout,
@@ -4108,6 +4112,8 @@ impl LyricsViewState {
         let fluid_layout = layout.layout_kind == crate::player_layout::LayoutKind::Fluid;
         let fluid_mesh_light = self.uses_fluid_mesh() && r.theme().is_light;
         let fluid_mesh_dark = self.uses_fluid_mesh() && !r.theme().is_light;
+        let fluid_layers_dark = fluid_mesh_dark
+            && layout.fluid_mesh.fluid_mode == crate::player_layout::FluidMode::Layers;
         let g = &layout.geometry;
         let col_clip_rect = lyrics_column_clip_rect(win_rect, right_col);
         let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
@@ -4541,6 +4547,12 @@ impl LyricsViewState {
                 vocal_max_w + g.lyric_hit_pad_x * 2.0,
                 cl.total_h + g.lyric_hit_pad_y * 2.0,
             );
+            if fluid_layers_dark && i == anchor_idx {
+                // Reuse the existing row bounds, including background vocals and
+                // translation. Never dim the full-window Fluid source texture.
+                r.fill_rounded_rect(hit_pill, 16.0, Color::rgba(0, 0, 0,
+                    FLUID_LAYERS_LYRIC_BACKING_ALPHA * col_alpha * pl.edge_fade * reveal_opacity_mul));
+            }
             // Reuse the EXACT clipped `hit_pill` & `edge_fade >= 0.25` predicate computed in Pass 1:
             // heavily edge-faded or out-of-clip rows never draw hover pills or register `SeekToSec`!
             let is_hov = pl.is_hov;
@@ -7131,6 +7143,23 @@ mod player_layout_state_tests {
         assert!(!view.left_enlarged);
         assert!(view.center_axis && view.show_queue);
         assert_eq!(view.center_layout_spring.value, 0.42);
+    }
+
+    #[test]
+    fn fluid_layers_local_backing_keeps_white_current_and_translation_readable() {
+        use crate::theme::Color;
+        let backing = Color::rgba(0, 0, 0, super::FLUID_LAYERS_LYRIC_BACKING_ALPHA);
+        for r in 0..=20 { for g in 0..=20 { for b in 0..=20 {
+            let source = Color { r: r as f32 / 20.0, g: g as f32 / 20.0, b: b as f32 / 20.0, a: 1.0 };
+            let protected = backing.over(source);
+            for secondary in [false, true] {
+                for distance in 0..5 {
+                    let alpha = crate::player_layout::fluid_dark_distance_alpha(distance, secondary);
+                    assert!(Color::rgb(255, 255, 255).with_alpha(alpha)
+                        .contrast_ratio_over(protected) >= 4.5);
+                }
+            }
+        }}}
     }
 
     #[test]

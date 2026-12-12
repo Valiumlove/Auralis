@@ -26,6 +26,7 @@ pub struct KugouAccountInfo {
     pub logged_in: bool,
     pub user_id: u64,
     pub nickname: String,
+    pub avatar_url: Option<String>,
     pub message: String,
     pub verified_cookie: Option<String>,
 }
@@ -41,6 +42,7 @@ pub struct KugouQrLoginSession {
     cookies: ScopedCookies,
     created: Instant,
     terminal: bool,
+    pending_avatar_url: Option<String>,
 }
 
 pub struct KugouQrPollResult {
@@ -69,7 +71,7 @@ pub async fn start_qr_login() -> Result<KugouQrLoginSession, String> {
     let mut session = KugouQrLoginSession {
         id: hex(&random_bytes::<16>()?), qr_width: 0, qr_modules: Vec::new(),
         client: client()?, qrcode: String::new(), mid: hex(&random_bytes::<16>()?),
-        cookies: ScopedCookies::default(), created: Instant::now(), terminal: false,
+        cookies: ScopedCookies::default(), created: Instant::now(), terminal: false, pending_avatar_url: None,
     };
     let mut params = qr_params(&session.mid)?;
     params.insert("type".into(), "1".into());
@@ -100,7 +102,10 @@ pub async fn poll_qr_login(session: &mut KugouQrLoginSession) -> Result<KugouQrP
     require_success(&reply.value)?;
     match integer(&reply.value["data"]["status"]) {
         Some(1) => Ok(KugouQrPollResult::status(66, "请使用酷狗音乐手机 App 扫码")),
-        Some(2) => Ok(KugouQrPollResult::status(67, "已扫码，请在酷狗音乐手机 App 上确认")),
+        Some(2) => {
+            session.pending_avatar_url = account_avatar_url(&reply.value["data"]);
+            Ok(KugouQrPollResult::status(67, "已扫码，请在酷狗音乐手机 App 上确认"))
+        }
         Some(0) => {
             session.terminal = true;
             Ok(KugouQrPollResult::status(65, "二维码已过期，请刷新"))
@@ -110,10 +115,15 @@ pub async fn poll_qr_login(session: &mut KugouQrLoginSession) -> Result<KugouQrP
             session.terminal = true;
             let user_id = positive_user_id(&reply.value["data"]["userid"])?;
             let token = bounded_string(&reply.value["data"], "token", 16 * 1024)?;
-            let account = exchange_token(&session.client, &mut session.cookies, &session.mid, "-", user_id, &token).await?;
+            let mut account = exchange_token(&session.client, &mut session.cookies, &session.mid, "-", user_id, &token).await?;
             let cookie = account.verified_cookie.clone().ok_or_else(|| "酷狗未返回可保存的登录凭据，请重新扫码".to_string())?;
             if !account.logged_in || account.user_id != user_id {
                 return Err("酷狗尚未确认账号身份，请重新扫码".to_string());
+            }
+            // Profile metadata is accepted only after the same QR identity was verified.
+            if account.avatar_url.is_none() {
+                account.avatar_url = account_avatar_url(&reply.value["data"])
+                    .or_else(|| session.pending_avatar_url.take());
             }
             Ok(KugouQrPollResult { code: 0, message: "酷狗音乐登录成功".to_string(), cookie: Some(cookie), account: Some(account) })
         }
@@ -216,6 +226,18 @@ fn require_success(value: &Value) -> Result<(), String> {
     }
 }
 
+fn account_avatar_url(data: &Value) -> Option<String> {
+    let raw = data.get("pic").and_then(Value::as_str)?.trim();
+    if raw.is_empty() || raw.len() > 8192 || raw.chars().any(char::is_control) { return None; }
+    let normalized = if raw.starts_with("//") { format!("https:{raw}") }
+        else if let Some(rest) = raw.strip_prefix("http://") { format!("https://{rest}") }
+        else { raw.to_owned() };
+    let url = Url::parse(&normalized).ok()?;
+    if url.scheme() != "https" || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some() { return None; }
+    Some(normalized)
+}
+
 async fn exchange_token(client: &Client, cookies: &mut ScopedCookies, mid: &str, dfid: &str,
     user_id: u64, token: &str) -> Result<KugouAccountInfo, String> {
     let ms = now_ms()?;
@@ -251,6 +273,7 @@ async fn exchange_token(client: &Client, cookies: &mut ScopedCookies, mid: &str,
         return Err("酷狗未返回可保存的完整登录凭据，请重新扫码".to_string());
     }
     Ok(KugouAccountInfo { logged_in: true, user_id, nickname,
+        avatar_url: account_avatar_url(&reply.value["data"]),
         message: "酷狗账号已通过服务器验证；个人云端歌单暂未接入".into(),
         verified_cookie: Some(verified_cookie) })
 }
@@ -477,6 +500,17 @@ fn encrypt_rsa(_plaintext: &[u8]) -> Result<String, String> { Err("当前平台�
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_avatar_reads_official_pic_and_rejects_non_web_urls() {
+        assert_eq!(account_avatar_url(&json!({"pic":"http://imge.kugou.com/avatar.jpg"})).as_deref(),
+            Some("https://imge.kugou.com/avatar.jpg"));
+        assert_eq!(account_avatar_url(&json!({"pic":" //imge.kugou.com/avatar.jpg "})).as_deref(),
+            Some("https://imge.kugou.com/avatar.jpg"));
+        for pic in ["", "file:///C:/avatar.jpg", "javascript:alert(1)", "https:///", "https://user:secret@example.com/avatar.jpg"] {
+            assert!(account_avatar_url(&json!({"pic":pic})).is_none());
+        }
+        assert!(account_avatar_url(&json!({"nickname":"test"})).is_none());
+    }
     #[test]
     fn cookie_input_rejects_header_injection_and_requires_credentials() {
         assert!(normalize_cookie("KuGoo=x\r\nHost: example.com").is_empty());

@@ -68,6 +68,8 @@ pub struct QQAccountInfo {
     pub logged_in: bool,
     pub uin: String,
     pub nickname: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub message: String,
 }
 
@@ -94,6 +96,7 @@ impl QQAccountProfile {
             logged_in: self.logged_in,
             uin: self.uin,
             nickname: self.nickname,
+            avatar_url: self.avatar_url,
             message: self.message,
         }
     }
@@ -6409,6 +6412,20 @@ mod tests {
         assert!(ok_prof.logged_in);
         assert!(ok_prof.is_vip);
         assert_eq!(ok_prof.nickname, "Alice");
+    }
+
+    #[test]
+    fn account_info_preserves_profile_avatar_and_accepts_legacy_data() {
+        let profile = QQAccountProfile {
+            logged_in: true,
+            avatar_url: Some("https://y.gtimg.cn/avatar.jpg".to_string()),
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(profile.into_account_info()).unwrap();
+        assert_eq!(value["avatar_url"], "https://y.gtimg.cn/avatar.jpg");
+        value.as_object_mut().unwrap().remove("avatar_url");
+        let legacy: QQAccountInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap()["avatar_url"], Value::Null);
     }
 
     #[test]

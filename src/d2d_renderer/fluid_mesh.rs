@@ -8,7 +8,8 @@ struct Sample {
     artwork: String, hash: [u8; 32], pixels: Vec<u8>, width: u32, height: u32, palette: [Color; 6],
 }
 struct Cover {
-    key: String, hash: [u8; 32], profile: [u32; 3], layers: Vec<ID2D1Bitmap1>, palette: [Color; 6],
+    key: String, hash: [u8; 32], profile: [u32; 6], layers: Vec<ID2D1Bitmap1>, palette: [Color; 6],
+    layer_brushes: Vec<ID2D1BitmapBrush1>,
     glows: Vec<ID2D1RadialGradientBrush>,
 }
 struct Surfaces { dc: ID2D1DeviceContext, targets: [ID2D1Bitmap1; 4], brush: ID2D1SolidColorBrush, size: (u32, u32) }
@@ -27,8 +28,8 @@ impl FluidMeshState {
     pub(super) fn capture(&mut self, artwork: &str, source: &DecodedArtworkCpu) {
         if source.width == 0 || source.height == 0 { return; }
         if self.samples.iter().any(|sample| sample.artwork == artwork) { return; }
-        let width = 96;
-        let height = (source.height as f32 * 96.0 / source.width as f32).round().clamp(1.0, 192.0) as u32;
+        let width = 512;
+        let height = (source.height as f32 * width as f32 / source.width as f32).round().clamp(1.0, 1024.0) as u32;
         let pixels = resample(&source.pixels, source.width, source.height, width, height);
         let small = resample(&source.pixels, source.width, source.height, 32, 32);
         let hash: [u8; 32] = Sha256::digest(&source.pixels).into();
@@ -195,34 +196,50 @@ fn surface(dc: &ID2D1DeviceContext, width: u32, height: u32) -> Option<ID2D1Bitm
     unsafe { dc.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props).ok() }
 }
 
+fn bake_profile(config: &FluidMeshConfig) -> [u32; 6] {
+    [config.fluid_mode as u32, config.base_width, config.blur_sigma_ratio.to_bits(),
+        config.blur_radius.to_bits(), config.saturation_boost.to_bits(), config.brightness_variation.to_bits()]
+}
+
 fn prepare(dc: &ID2D1DeviceContext, sample: &Sample, key: String, config: &FluidMeshConfig) -> Option<Cover> {
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
         dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
         colorContext: std::mem::ManuallyDrop::new(None),
     };
+    let width = config.base_width;
+    let height = (sample.height as f32 * width as f32 / sample.width as f32).round().clamp(1.0, 1024.0) as u32;
+    let source_pixels = resample(&sample.pixels, sample.width, sample.height, width, height);
     let blur = unsafe { dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()? };
     let (mean, flat) = sample_lightness(sample);
     let mut layers = Vec::with_capacity(4);
     for index in 0..4 {
-        let mut pixels = sample.pixels.clone();
+        let mut pixels = source_pixels.clone();
         let gain = brightness_gain(index, config.brightness_variation);
         for (position, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let color = normalized_color(Color::rgb(pixel[2], pixel[1], pixel[0]), mean, config.saturation_boost);
+            let source = Color::rgb(pixel[2], pixel[1], pixel[0]);
+            if config.fluid_mode == FluidMode::Layers {
+                // Preserve cover structure without normalization or a global luminance cap.
+                let color = boosted(source, config.saturation_boost);
+                pixel[0] = (color.b * 255.0) as u8; pixel[1] = (color.g * 255.0) as u8; pixel[2] = (color.r * 255.0) as u8;
+                continue;
+            }
+            let color = normalized_color(source, mean, config.saturation_boost);
             let spatial = if flat {
-                let x = (position % sample.width as usize) as f32 / sample.width as f32;
-                let y = (position / sample.width as usize) as f32 / sample.height as f32;
+                let x = (position % width as usize) as f32 / width as f32;
+                let y = (position / width as usize) as f32 / height as f32;
                 1.0 + 0.20 * ((x * PI * 2.0).sin() + (y * PI * 2.0).cos())
             } else { 1.0 };
             let color = readable_color(color, gain * spatial, 1.0);
             pixel[0] = (color.b * 255.0) as u8; pixel[1] = (color.g * 255.0) as u8; pixel[2] = (color.r * 255.0) as u8;
         }
-        let source = unsafe { dc.CreateBitmap(D2D_SIZE_U { width: sample.width, height: sample.height },
-            Some(pixels.as_ptr().cast()), sample.width * 4, &props).ok()? };
-        let bitmap = surface(dc, sample.width, sample.height)?;
+        let source = unsafe { dc.CreateBitmap(D2D_SIZE_U { width, height },
+            Some(pixels.as_ptr().cast()), width * 4, &props).ok()? };
+        let bitmap = surface(dc, width, height)?;
         unsafe {
             blur.SetInput(0, &source, true);
-            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &config.blur_radius.to_le_bytes()).ok()?;
+            let sigma = if config.fluid_mode == FluidMode::Layers { width as f32 * config.blur_sigma_ratio } else { config.blur_radius };
+            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes()).ok()?;
             blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes()).ok()?;
             dc.SetTarget(&bitmap); dc.BeginDraw(); dc.Clear(None);
             dc.DrawImage(&blur.GetOutput().ok()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
@@ -230,6 +247,12 @@ fn prepare(dc: &ID2D1DeviceContext, sample: &Sample, key: String, config: &Fluid
             blur.SetInput(0, None::<&ID2D1Image>, true);
         }
         layers.push(bitmap);
+    }
+    let mut layer_brushes = Vec::with_capacity(layers.len());
+    for bitmap in &layers {
+        let properties = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR };
+        layer_brushes.push(unsafe { dc.CreateBitmapBrush(bitmap, Some(&properties), None).ok()? });
     }
     let palette = std::array::from_fn(|i| readable_color(normalized_color(sample.palette[i], mean, config.saturation_boost), brightness_gain(i, config.brightness_variation), 1.0));
     let mut glows = Vec::with_capacity(6);
@@ -241,7 +264,7 @@ fn prepare(dc: &ID2D1DeviceContext, sample: &Sample, key: String, config: &Fluid
         glows.push(unsafe { dc.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
             center: pt2(0.0, 0.0), gradientOriginOffset: pt2(0.0, 0.0), radiusX: 1.0, radiusY: 1.0 }, None, &stops).ok()? });
     }
-    Some(Cover { key, hash: sample.hash, profile: [config.blur_radius.to_bits(), config.saturation_boost.to_bits(), config.brightness_variation.to_bits()], layers, palette, glows })
+    Some(Cover { key, hash: sample.hash, profile: bake_profile(config), layers, layer_brushes, palette, glows })
 }
 
 fn render(surfaces: &Surfaces, target: usize, cover: &Cover, phase: f32, config: &FluidMeshConfig, light_mix: f32) -> Option<()> {
@@ -258,15 +281,19 @@ fn render(surfaces: &Surfaces, target: usize, cover: &Cover, phase: f32, config:
             FluidMode::Layers => {
                 let size = cover.layers[0].GetSize();
                 for i in 0..config.layer_count {
+                    let index = i as usize;
                     let i = i as f32;
-                    let angle = phase * config.drift_speed * (2.0 * PI / (24.0 + i * 5.0)) * if (i as u32).is_multiple_of(2) { 1.0 } else { -1.0 } + i * 1.7;
+                    let angle = phase * config.drift_speed * 2.0 * PI / config.layer_rotation_seconds[index] + i * 1.7;
                     let (sin, cos) = angle.sin_cos();
-                    let scale = (w / size.width).max(h / size.height) * (2.15 + i * 0.24);
+                    let scale = (w / size.width).max(h / size.height) * config.layer_scales[index];
                     let cx = w * (0.5 + 0.10 * config.drift_amplitude * angle.cos()); let cy = h * (0.5 + 0.12 * config.drift_amplitude * (angle + i).sin());
-                    dc.SetTransform(&Matrix3x2 { M11: cos * scale, M12: sin * scale, M21: -sin * scale, M22: cos * scale,
+                    let brush = &cover.layer_brushes[index];
+                    brush.SetTransform(&Matrix3x2 { M11: cos * scale, M12: sin * scale, M21: -sin * scale, M22: cos * scale,
                         M31: cx - (cos * size.width - sin * size.height) * scale * 0.5,
                         M32: cy - (sin * size.width + cos * size.height) * scale * 0.5 });
-                    dc.DrawBitmap(&cover.layers[i as usize], None, if i == 0.0 { 1.0 } else { 0.48 }, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    // Clamp source edges through rotation; exactly the configured layers, no extra underlay.
+                    brush.SetOpacity(config.layer_opacities[index]);
+                    dc.FillRectangle(&full, brush);
                 }
                 dc.SetTransform(&Matrix3x2::identity());
                 // Constant color treatment; no audio energy enters this renderer.
@@ -329,7 +356,7 @@ impl D2DRenderer {
         {
             if let Some(sample) = state.samples.iter().find(|sample| sample.artwork == artwork) {
                 let matches_key = |cover: &Cover| cache_key.map_or_else(|| cover.hash == sample.hash, |key| cover.key == key);
-                let profile = [config.blur_radius.to_bits(), config.saturation_boost.to_bits(), config.brightness_variation.to_bits()];
+                let profile = bake_profile(&config);
                 if !state.current.as_ref().is_some_and(|cover| matches_key(cover) && cover.profile == profile) {
                     let found = state.covers.iter().find(|cover| matches_key(cover) && cover.profile == profile).cloned();
                     let cover = found.or_else(|| {
@@ -391,6 +418,23 @@ impl D2DRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_preparation_preserves_cover_lightness_and_invalidates_changed_bakes() {
+        for value in [0u8, 24, 128, 240, 255] {
+            let color = boosted(Color::rgb(value, value, value), 1.4);
+            assert!((color.r - value as f32 / 255.0).abs() < 0.00001);
+            assert!((color.g - color.r).abs() < 0.00001);
+            assert!((color.b - color.r).abs() < 0.00001);
+        }
+        let config = FluidMeshConfig::default();
+        for changed in [FluidMeshConfig { base_width: 256, ..config },
+            FluidMeshConfig { blur_sigma_ratio: 0.05, ..config },
+            FluidMeshConfig { fluid_mode: FluidMode::Blobs, ..config }] {
+            assert_ne!(bake_profile(&config), bake_profile(&changed));
+        }
+        assert_eq!(config.base_width as f32 * config.blur_sigma_ratio, 5.12);
+    }
 
     #[test]
     fn fixed_cloud_brightness_preserves_hue_and_bounds_dark_luminance() {
@@ -459,7 +503,7 @@ mod tests {
         let mut state = FluidMeshState::default();
         state.capture("track-one", &artwork); state.capture("track-two", &artwork);
         assert_eq!(state.samples[0].hash, state.samples[1].hash);
-        assert_eq!(state.samples[0].width, 96);
+        assert_eq!(state.samples[0].width, 512);
         assert_eq!(state.samples[0].palette, state.samples[1].palette);
         state.capture("track-one", &artwork); assert_eq!(state.samples.len(), 2);
     }
@@ -498,7 +542,8 @@ mod tests {
             let second = draw(&mut renderer, "red", 1.0, &config);
             assert_eq!(first, second, "paused frame must be identical");
             draw(&mut renderer, "red-alias", 1.0, &config);
-            assert_eq!(renderer.fluid_mesh.borrow().covers.iter().filter(|cover| cover.hash == renderer.fluid_mesh.borrow().samples[0].hash).count(), 1);
+            assert_eq!(renderer.fluid_mesh.borrow().covers.iter().filter(|cover| cover.hash == renderer.fluid_mesh.borrow().samples[0].hash
+                && cover.profile == bake_profile(&config)).count(), 1);
             draw(&mut renderer, "blue", 1.0, &config);
             assert_eq!(renderer.fluid_mesh.borrow().transition, 0.0);
             for tick in 1..=7 { draw(&mut renderer, "blue", 1.0 + tick as f32 * 0.1, &config); }

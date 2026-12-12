@@ -745,6 +745,13 @@ fn post_update_summary_path() -> Option<PathBuf> {
 }
 
 fn embedded_changelog_summary(version: &str) -> String {
+    if version.trim_start_matches('v') == "0.1.5" {
+        return format!(
+            "Auralis v{version} 更新概要 / What's New:\n\
+             • 修复现有平台登录后不显示头像的问题\n\
+             • 优化 Fluid 播放页布局与流体背景"
+        );
+    }
     if version.trim_start_matches('v') == "0.1.4" {
         return format!(
             "Auralis v{version} 更新概要 / What's New:\n\

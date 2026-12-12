@@ -90,6 +90,12 @@ fn fluid_fixture() {
     let output = std::path::PathBuf::from(std::env::args_os().nth(2).expect("fixture output directory"));
     let selection = std::env::args().nth(3).unwrap_or_else(|| "matrix".into());
     let audio = selection.ends_with("-audio");
+    let real_covers: Option<Vec<serde_json::Value>> = if selection.contains("real") {
+        let path = std::env::var_os("AURALIS_FLUID_FIXTURE_COVERS").expect("real cover manifest");
+        Some(serde_json::from_slice(&std::fs::read(path).unwrap()).expect("real cover manifest JSON"))
+    } else { None };
+    let covers: Vec<&str> = real_covers.as_ref().map_or_else(|| vec!["red", "blue", "bw"],
+        |rows| rows.iter().map(|row| row["cover"].as_str().expect("cover identifier")).collect());
     std::fs::create_dir_all(&output).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _runtime = rt.enter();
@@ -109,14 +115,18 @@ fn fluid_fixture() {
         for mode in modes {
             for light in [false, true] {
                 if selection == "contrast-only" && !light { continue; }
-                for cover in ["red", "blue", "bw"] {
+                if selection.contains("-dark-") && light || selection.contains("-light-") && !light { continue; }
+                for &cover in &covers {
                     let scenarios: &[&str] = if selection == "presets-only" { &["plain", "translated", "queue", "no-lyrics"] } else { &["plain"] };
                     for &scenario in scenarios {
                     if (selection.contains("-playing") || selection.contains("-paused"))
-                        && (light || cover != "red") { continue; }
+                        && ((light && !selection.contains("-light-")) || cover != covers[0]) { continue; }
                     let mut renderer = D2DRenderer::new(hwnd, 1400, 920, 1.0).unwrap();
                     let key = format!("fixture:fluid:{cover}");
-                    assert!(renderer.insert_artwork_bytes(key.clone(), &cover_bmp(cover), true));
+                    let real_cover = real_covers.as_ref().and_then(|rows| rows.iter().find(|row| row["cover"] == cover));
+                    let bytes = real_cover.map_or_else(|| cover_bmp(cover), |row|
+                        std::fs::read(row["image_path"].as_str().expect("local cover path")).expect("local cover bytes"));
+                    assert!(renderer.insert_artwork_bytes(key.clone(), &bytes, true));
                     let mut ui = AppUi::new(0);
                     ui.settings.theme_mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
                     ui.settings.playback_backend = PlaybackBackend::NetEase;
@@ -132,7 +142,7 @@ fn fluid_fixture() {
                     ui.show_lyrics_overlay = true;
                     ui.is_window_minimized = false;
                     ui.is_window_focused = true;
-                    let mut state = SmtcState { active: true, title: "Fluid".into(), artist: "Album colour study".into(), album: format!("fixture-{cover}"), status: if selection.contains("-paused") || selection == "presets-only" { "Paused" } else { "Playing" }.into(), position_sec: 12.0, duration_sec: 180.0, artwork_url: Some(key), ..Default::default() };
+                    let mut state = SmtcState { active: true, title: real_cover.and_then(|row| row["name"].as_str()).unwrap_or("Fluid").into(), artist: real_cover.and_then(|row| row["artist"].as_str()).unwrap_or("Album colour study").into(), album: format!("fixture-{cover}"), status: if selection.contains("-paused") || selection == "presets-only" { "Paused" } else { "Playing" }.into(), position_sec: 12.0, duration_sec: 180.0, artwork_url: Some(key), ..Default::default() };
                     if audio {
                         let path = output.join("local-playback-48k-stereo.wav");
                         audio_wav(&path);
@@ -143,7 +153,7 @@ fn fluid_fixture() {
                     }
                     ui.on_playback_state_changed(state);
                     ui.current_lyrics_key = format!("fixture:fluid:lyrics:{scenario}");
-                    ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics(if scenario == "no-lyrics" { "" } else { "[00:00.00]The colours move slowly\n[00:08.00]Across the quiet room\n[00:12.00]Let the music flow\n[00:22.00]And carry us away\n[00:32.00]Into the evening light\n[00:42.00]Until we meet again" }, if selection.starts_with("contrast-") || scenario == "translated" { Some("[00:00.00]Colours drifting\n[00:08.00]A quiet room\n[00:12.00]Music keeps flowing\n[00:22.00]Carry us away\n[00:32.00]Evening light\n[00:42.00]Meet again") } else { None }, "Fluid acceptance");
+                    ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics(if scenario == "no-lyrics" { "" } else { "[00:00.00]The colours move slowly\n[00:08.00]Across the quiet room\n[00:12.00]Let the music flow\n[00:22.00]And carry us away\n[00:32.00]Into the evening light\n[00:42.00]Until we meet again" }, if selection.starts_with("contrast-") || real_covers.is_some() || scenario == "translated" { Some("[00:00.00]Colours drifting\n[00:08.00]A quiet room\n[00:12.00]Music keeps flowing\n[00:22.00]Carry us away\n[00:32.00]Evening light\n[00:42.00]Meet again") } else { None }, "Fluid acceptance");
                     ui.lyrics_loading = false;
                     ui.lyrics_view.show_lyrics = true;
                     ui.lyrics_view.show_queue = scenario == "queue";
@@ -153,8 +163,9 @@ fn fluid_fixture() {
                     let name = if selection == "presets-only" { format!("{:?}-{}-{cover}-{scenario}", preset, if light { "light" } else { "dark" }) } else { format!("{:?}-{:?}-{}-{cover}", preset, mode, if light { "light" } else { "dark" }) }.to_lowercase();
                     renderer.pending_capture_path = Some(output.join(format!("{name}.png")));
                     step(&mut ui, &mut renderer);
-                    if selection.starts_with("contrast-") {
-                        for second in 0..=40 {
+                    if selection.starts_with("contrast-") || selection == "layers-real" {
+                        let duration = if real_covers.is_some() { 60 } else { 40 };
+                        for second in 0..=duration {
                             renderer.begin_draw(renderer.theme().bg_base);
                             assert!(renderer.draw_fluid_mesh_bg(am_light_lib::theme::RectF { x: 0.0, y: 0.0, w: 1400.0, h: 920.0 }, Some(&format!("fixture:fluid:{cover}")), None, second as f32, false, &layout.fluid_mesh));
                             renderer.pending_capture_path = Some(output.join(format!("{name}-background-{second:02}.png")));

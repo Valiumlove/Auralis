@@ -3797,6 +3797,8 @@ pub struct OfficialClientAccountInfo {
     pub subscription_active: bool,
     pub display_name: Option<String>,
     pub library_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3852,6 +3854,29 @@ fn normalize_cjk_profile_name(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn official_profile_avatar_url(profile: &Value) -> Option<String> {
+    let own_profile = profile.pointer("/resources/personal-social-profiles/me")?;
+    ["/attributes/artwork/url", "/relationships/social-profile/data/0/attributes/artwork/url"]
+        .iter().filter_map(|path| own_profile.pointer(path).and_then(Value::as_str))
+        .find_map(|raw| {
+            let raw = raw.trim();
+            if raw.len() > 8192 || raw.chars().any(char::is_control) { return None; }
+            let formatted = format_artist_artwork_template(raw, 128);
+            let mut url = reqwest::Url::parse(&formatted).ok()?;
+            if url.scheme() == "http" { url.set_scheme("https").ok()?; }
+            if url.scheme() != "https" || url.host_str().is_none()
+                || !url.username().is_empty() || url.password().is_some() { return None; }
+            Some(url.to_string())
+        })
+}
+
+fn official_profile_identity(profile: &Value) -> Option<(Option<String>, Option<String>)> {
+    let own_profile = profile.pointer("/resources/personal-social-profiles/me")?.as_object()?;
+    let name = own_profile.get("attributes").and_then(|attributes| attributes.get("name"))
+        .and_then(Value::as_str).map(normalize_cjk_profile_name).filter(|name| !name.is_empty());
+    Some((name, official_profile_avatar_url(profile)))
 }
 
 /// Reads the signed-in Apple Music desktop client (`AppleInc.AppleMusicWin_nzyj5cx40ttqa`)
@@ -3961,18 +3986,12 @@ pub fn detect_official_am_account() -> OfficialClientAccountInfo {
             for (_, p) in profile_files {
                 if let Ok(txt) = std::fs::read_to_string(&p) {
                     if let Ok(json) = serde_json::from_str::<Value>(&txt) {
-                        if info.display_name.is_none() {
-                            if let Some(name) = json
-                                .pointer("/resources/personal-social-profiles/me/attributes/name")
-                                .and_then(Value::as_str)
-                            {
-                                let clean = normalize_cjk_profile_name(name);
-                                if !clean.is_empty() {
-                                    info.display_name = Some(clean);
-                                    info.signed_in = true;
-                                }
-                            }
-                        }
+                        let Some((name, avatar_url)) = official_profile_identity(&json) else { continue; };
+                        // Keep name and optional avatar from one newest own-profile snapshot.
+                        // A missing avatar must not be filled from another account's older cache.
+                        info.signed_in |= name.is_some();
+                        info.display_name = name;
+                        info.avatar_url = avatar_url;
                         if info.storefront.is_none() {
                             if let Some(href) = json
                                 .pointer("/resources/personal-social-profiles/me/relationships/social-profile/data/0/href")
@@ -3991,6 +4010,7 @@ pub fn detect_official_am_account() -> OfficialClientAccountInfo {
                                 }
                             }
                         }
+                        break;
                     }
                 }
             }
@@ -5742,6 +5762,35 @@ pub async fn fetch_track_motion_video_url(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn newest_own_profile_without_avatar_does_not_inherit_older_account_avatar() {
+        let newest = serde_json::json!({"resources":{"personal-social-profiles":{"me":{
+            "attributes":{"name":"New account"}
+        }}}});
+        let older = serde_json::json!({"resources":{"personal-social-profiles":{"me":{
+            "attributes":{"name":"Old account", "artwork":{"url":"https://example.com/old.jpg"}}
+        }}}});
+        let invalid = serde_json::json!({"data":[]});
+        let identity = [&invalid, &newest, &older].into_iter().find_map(super::official_profile_identity).unwrap();
+        assert_eq!(identity.0.as_deref(), Some("New account"));
+        assert_eq!(identity.1, None);
+    }
+    #[test]
+    fn official_account_avatar_uses_only_own_profile_artwork() {
+        let profile = serde_json::json!({"resources":{"personal-social-profiles":{"me":{
+            "attributes":{"artwork":{"url":"https://is1-ssl.mzstatic.com/image/{w}x{h}{c}.{f}"}}
+        }}}});
+        assert_eq!(super::official_profile_avatar_url(&profile).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/128x128cc.jpg"));
+        let unrelated = serde_json::json!({"data":[{"attributes":{"artwork":{"url":"https://example.com/artist.jpg"}}}]});
+        assert!(super::official_profile_avatar_url(&unrelated).is_none());
+        for raw in ["file:///C:/avatar.jpg", "javascript:alert(1)", "https://user:secret@example.com/a.jpg"] {
+            let value = serde_json::json!({"resources":{"personal-social-profiles":{"me":{
+                "attributes":{"artwork":{"url":raw}}
+            }}}});
+            assert!(super::official_profile_avatar_url(&value).is_none());
+        }
+    }
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};

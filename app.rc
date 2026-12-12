@@ -2,8 +2,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
- FILEVERSION 0,1,4,0
- PRODUCTVERSION 0,1,4,0
+ FILEVERSION 0,1,5,0
+ PRODUCTVERSION 0,1,5,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "Auralis\0"
-            VALUE "FileVersion", "0.1.4.0\0"
+            VALUE "FileVersion", "0.1.5.0\0"
             VALUE "InternalName", "Auralis\0"
             VALUE "LegalCopyright", "Copyright (c) N20xDuli. MIT License.\0"
             VALUE "OriginalFilename", "Auralis.exe\0"
             VALUE "ProductName", "Auralis\0"
-            VALUE "ProductVersion", "0.1.4.0\0"
+            VALUE "ProductVersion", "0.1.5.0\0"
         END
     END
     BLOCK "VarFileInfo"

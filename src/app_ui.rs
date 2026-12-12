@@ -658,6 +658,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub netease_nickname: String,
     #[serde(default)]
+    pub netease_avatar_url: Option<String>,
+    #[serde(default)]
     pub netease_vip_label: String,
     #[serde(default)]
     pub netease_vip_level: i64,
@@ -674,6 +676,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub qq_nickname: String,
     #[serde(default)]
+    pub qq_avatar_url: Option<String>,
+    #[serde(default)]
     pub qq_quality: QQQuality,
     #[serde(default)]
     pub kugou_cookie: String,
@@ -682,11 +686,15 @@ pub struct AppSettings {
     #[serde(default)]
     pub kugou_nickname: String,
     #[serde(default)]
+    pub kugou_avatar_url: Option<String>,
+    #[serde(default)]
     pub local_sources: Vec<LocalNasSource>,
     #[serde(default)]
     pub bili_cookie: String,
     #[serde(default)]
     pub bili_nickname: String,
+    #[serde(default)]
+    pub bili_avatar_url: Option<String>,
     #[serde(default)]
     pub bili_uid: u64,
     #[serde(default)]
@@ -703,6 +711,8 @@ pub struct AppSettings {
     pub spotify_user_id: String,
     #[serde(default)]
     pub spotify_display_name: String,
+    #[serde(default)]
+    pub spotify_avatar_url: Option<String>,
     #[serde(default)]
     pub spotify_is_premium: bool,
     #[serde(default)]
@@ -812,6 +822,7 @@ impl Default for AppSettings {
             netease_cookie: String::new(),
             netease_uid: 0,
             netease_nickname: String::new(),
+            netease_avatar_url: None,
             netease_vip_label: String::new(),
             netease_vip_level: 0,
             netease_is_vip: false,
@@ -820,13 +831,16 @@ impl Default for AppSettings {
             qq_cookie: String::new(),
             qq_uin: String::new(),
             qq_nickname: String::new(),
+            qq_avatar_url: None,
             qq_quality: QQQuality::Mp3_320,
             kugou_cookie: String::new(),
             kugou_user_id: 0,
             kugou_nickname: String::new(),
+            kugou_avatar_url: None,
             local_sources: Vec::new(),
             bili_cookie: String::new(),
             bili_nickname: String::new(),
+            bili_avatar_url: None,
             bili_uid: 0,
             bili_quality: BilibiliQuality::High192k,
             bili_cdn_pref: BilibiliCdnPref::Auto,
@@ -835,6 +849,7 @@ impl Default for AppSettings {
             spotify_token: String::new(),
             spotify_user_id: String::new(),
             spotify_display_name: String::new(),
+            spotify_avatar_url: None,
             spotify_is_premium: false,
             spotify_quality: SpotifyQuality::High256,
             viz_fps_cap: FpsCap::VSync,
@@ -985,6 +1000,9 @@ impl AppSettings {
                 if primary.netease_nickname.is_empty() {
                     primary.netease_nickname = other.netease_nickname;
                 }
+                if primary.netease_avatar_url.is_none() && primary.netease_uid == other.netease_uid {
+                    primary.netease_avatar_url = other.netease_avatar_url;
+                }
                 if primary.netease_vip_label.is_empty() {
                     primary.netease_vip_label = other.netease_vip_label;
                     primary.netease_vip_level = other.netease_vip_level;
@@ -994,10 +1012,13 @@ impl AppSettings {
             if primary.qq_cookie.is_empty() && !other.qq_cookie.is_empty() {
                 primary.qq_cookie = other.qq_cookie;
                 if primary.qq_uin.is_empty() {
-                    primary.qq_uin = other.qq_uin;
+                    primary.qq_uin = other.qq_uin.clone();
                 }
                 if primary.qq_nickname.is_empty() {
                     primary.qq_nickname = other.qq_nickname;
+                }
+                if primary.qq_avatar_url.is_none() && primary.qq_uin == other.qq_uin {
+                    primary.qq_avatar_url = other.qq_avatar_url;
                 }
             }
         }
@@ -1675,7 +1696,7 @@ pub enum AsyncMsg {
         shelves: Vec<EditorialShelf>,
         cards: Vec<MediaCardItem>,
     },
-    NetEaseAccountVerified(netease_api::NetEaseAccountInfo),
+    NetEaseAccountVerified { cookie: String, info: netease_api::NetEaseAccountInfo },
     NetEaseQrStarted(NetEaseQrState),
     NetEaseQrPolled {
         unikey: String,
@@ -1728,7 +1749,7 @@ pub enum AsyncMsg {
         is_hang: bool,
     },
     ClearPlaybackLoading,
-    BiliAccountVerified(bilibili_api::BiliAccountInfo),
+    BiliAccountVerified { cookie: String, info: bilibili_api::BiliAccountInfo },
     BiliQrStarted(NetEaseQrState),
     BiliQrPolled {
         unikey: String,
@@ -1747,7 +1768,7 @@ pub enum AsyncMsg {
     },
     WebAmStatusUpdated(WebAmStatus),
     SpotifyStatusUpdated(spotify_player::SpotifyWebStatus),
-    SpotifyAccountVerified(spotify_api::SpotifyAccountInfo),
+    SpotifyAccountVerified { generation: u64, info: spotify_api::SpotifyAccountInfo },
     SpotifyDirectDetailOpened {
         seq: u64,
         backend: PlaybackBackend,
@@ -2468,6 +2489,7 @@ fn apply_qq_account_verification(
     if info.logged_in {
         settings.qq_uin = info.uin.clone();
         settings.qq_nickname = info.nickname.clone();
+        settings.qq_avatar_url = info.avatar_url.clone();
     }
     *account = info;
     true
@@ -2672,6 +2694,7 @@ pub struct AppUi {
     pub web_am_status: WebAmStatus,
     pub spotify_status: spotify_player::SpotifyWebStatus,
     pub spotify_account: Option<spotify_api::SpotifyAccountInfo>,
+    spotify_account_generation: std::sync::atomic::AtomicU64,
     pub spotify_token_box_focused: bool,
     pub token_box_focused: bool,
     pub token_box_rect: RectF,
@@ -3496,6 +3519,7 @@ impl AppUi {
             logged_in: has_ne_cookie,
             uid: settings.netease_uid,
             nickname: settings.netease_nickname.clone(),
+            avatar_url: settings.netease_avatar_url.clone(),
             vip_type: if settings.netease_is_vip { 11 } else { 0 },
             vip_level: settings.netease_vip_level,
             vip_label: settings.netease_vip_label.clone(),
@@ -3519,6 +3543,7 @@ impl AppUi {
             logged_in: !settings.qq_uin.is_empty() && !settings.qq_cookie.is_empty(),
             uin: settings.qq_uin.clone(),
             nickname: settings.qq_nickname.clone(),
+            avatar_url: settings.qq_avatar_url.clone(),
             message: if !settings.qq_uin.is_empty() && !settings.qq_cookie.is_empty() {
                 format!("已保存连接：{} (QQ {})", settings.qq_nickname, settings.qq_uin)
             } else {
@@ -3529,6 +3554,7 @@ impl AppUi {
             logged_in: false,
             user_id: settings.kugou_user_id,
             nickname: settings.kugou_nickname.clone(),
+            avatar_url: settings.kugou_avatar_url.clone(),
             message: if settings.kugou_cookie.is_empty() {
                 "未登录酷狗音乐，可浏览推荐与榜单".to_string()
             } else {
@@ -3542,7 +3568,7 @@ impl AppUi {
             nickname: settings.bili_nickname.clone(),
             is_vip: false,
             vip_label: String::new(),
-            avatar_url: None,
+            avatar_url: settings.bili_avatar_url.clone(),
             message: if settings.bili_uid > 0 && !settings.bili_cookie.is_empty() {
                 format!("已保存 B 站账号：{} (UID {})", settings.bili_nickname, settings.bili_uid)
             } else {
@@ -3555,6 +3581,7 @@ impl AppUi {
                     logged_in: !settings.spotify_display_name.trim().is_empty(),
                     user_id: settings.spotify_user_id.clone(),
                     display_name: settings.spotify_display_name.clone(),
+                    avatar_url: settings.spotify_avatar_url.clone(),
                     product: if settings.spotify_is_premium {
                         "premium".to_string()
                     } else {
@@ -3783,6 +3810,7 @@ impl AppUi {
             web_am_status: web_am_player::get_status(),
             spotify_status: spotify_player::SpotifyWebStatus::default(),
             spotify_account: init_spotify_account,
+            spotify_account_generation: std::sync::atomic::AtomicU64::new(0),
             spotify_token_box_focused: false,
             token_box_focused: false,
             token_box_rect: RectF::default(),
@@ -5414,6 +5442,18 @@ impl AppUi {
 
     /// Fast O(1) pre-draw fingerprint of Home UI state excluding motion video frame sequences,
     /// MiniPlayer playback progress position, and EQ bar amplitudes.
+    fn sidebar_account_avatar_url(&self) -> Option<&str> {
+        match self.settings.playback_backend {
+            PlaybackBackend::NetEase if self.netease_account.logged_in => self.netease_account.avatar_url.as_deref(),
+            PlaybackBackend::QQMusic if self.qq_account.logged_in => self.qq_account.avatar_url.as_deref(),
+            PlaybackBackend::KuGou if self.kugou_account.logged_in => self.kugou_account.avatar_url.as_deref(),
+            PlaybackBackend::Bilibili if self.bili_account.logged_in => self.bili_account.avatar_url.as_deref(),
+            PlaybackBackend::Spotify => self.spotify_account.as_ref().filter(|a| a.logged_in).and_then(|a| a.avatar_url.as_deref()),
+            PlaybackBackend::AppleMusicNative if self.official_account.signed_in => self.official_account.avatar_url.as_deref(),
+            _ => None,
+        }.filter(|url| !url.trim().is_empty())
+    }
+
     fn compute_home_settled_scene_fp(
         &self,
         r: &D2DRenderer,
@@ -5474,6 +5514,10 @@ impl AppUi {
         self.settings.language.hash(&mut h);
         backend_to_u8(self.settings.playback_backend).hash(&mut h);
         backend_to_u8(self.effective_playing_backend()).hash(&mut h);
+        self.sidebar_account_avatar_url().hash(&mut h);
+        self.netease_account.logged_in.hash(&mut h);
+        self.netease_account.avatar_url.hash(&mut h);
+        self.settings.netease_nickname.hash(&mut h);
         self.am_auto_add_pending_count.hash(&mut h);
         self.local_am_upload_running.hash(&mut h);
         self.pending_am_sync_count().hash(&mut h);
@@ -7735,12 +7779,14 @@ impl AppUi {
                         }
                     }
                 },
-                AsyncMsg::NetEaseAccountVerified(info) => {
+                AsyncMsg::NetEaseAccountVerified { cookie, info } => {
+                    if cookie.is_empty() || self.settings.netease_cookie != cookie { continue; }
                     if info.logged_in {
                         let vip_changed = self.settings.netease_uid != info.uid
                             || self.settings.netease_is_vip != info.is_vip;
                         self.settings.netease_uid = info.uid;
                         self.settings.netease_nickname = info.nickname.clone();
+                        self.settings.netease_avatar_url = info.avatar_url.clone();
                         self.settings.netease_vip_label = info.vip_label.clone();
                         self.settings.netease_vip_level = info.vip_level;
                         self.settings.netease_is_vip = info.is_vip;
@@ -7781,6 +7827,10 @@ impl AppUi {
                         if let Some(ck) = cookie {
                             let norm = netease_api::normalize_netease_cookie(&ck);
                             if netease_api::has_music_u_cookie(&norm) {
+                                if self.settings.netease_cookie != norm {
+                                    self.settings.netease_avatar_url = None;
+                                    self.netease_account.avatar_url = None;
+                                }
                                 self.settings.netease_cookie = norm.clone();
                                 self.netease_account.logged_in = true;
                                 self.netease_account.message =
@@ -7827,6 +7877,7 @@ impl AppUi {
                         self.settings.qq_cookie = cookie.clone();
                         self.settings.qq_uin = uin.clone();
                         self.settings.qq_nickname.clear();
+                        self.settings.qq_avatar_url = None;
                         self.qq_account = qq_api::QQAccountInfo {
                             logged_in: true,
                             uin,
@@ -7862,6 +7913,7 @@ impl AppUi {
                             }
                             self.settings.kugou_user_id = info.user_id;
                             self.settings.kugou_nickname = info.nickname.clone();
+                            self.settings.kugou_avatar_url = info.avatar_url.clone();
                             self.save_settings();
                             if self.settings.playback_backend == PlaybackBackend::KuGou {
                                 self.fetch_sidebar_playlists();
@@ -7888,6 +7940,7 @@ impl AppUi {
                         self.settings.kugou_cookie = cookie;
                         self.settings.kugou_user_id = info.user_id;
                         self.settings.kugou_nickname = info.nickname.clone();
+                        self.settings.kugou_avatar_url = info.avatar_url.clone();
                         self.kugou_account = info;
                         self.save_settings();
                         self.set_banner("酷狗音乐登录成功，已保存登录状态".to_string(), false);
@@ -8105,10 +8158,12 @@ impl AppUi {
                     self.playback_loading_track_id = None;
                     self.playback_loading_container_id = None;
                 }
-                AsyncMsg::BiliAccountVerified(info) => {
+                AsyncMsg::BiliAccountVerified { cookie, info } => {
+                    if cookie.is_empty() || self.settings.bili_cookie != cookie { continue; }
                     if info.logged_in {
                         self.settings.bili_uid = info.uid;
                         self.settings.bili_nickname = info.nickname.clone();
+                        self.settings.bili_avatar_url = info.avatar_url.clone();
                         self.save_settings();
                         if self.settings.playback_backend == PlaybackBackend::Bilibili {
                             self.fetch_sidebar_playlists();
@@ -8136,6 +8191,9 @@ impl AppUi {
                         self.bili_qr = None;
                         if let Some(ck) = cookie.filter(|s| !s.trim().is_empty()) {
                             self.settings.bili_cookie = ck.clone();
+                            self.settings.bili_avatar_url = None;
+                            self.bili_account.avatar_url = None;
+                            self.bili_account.logged_in = false;
                             sync_backend_runtime_globals(&self.settings);
                             self.bili_account.logged_in = true;
                             self.bili_account.message =
@@ -8232,7 +8290,8 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::SpotifyAccountVerified(info) => {
+                AsyncMsg::SpotifyAccountVerified { generation, info } => {
+                    if self.spotify_account_generation.load(std::sync::atomic::Ordering::Relaxed) != generation { continue; }
                     if info.logged_in {
                         let resolved_uid = if !info.user_id.trim().is_empty() {
                             info.user_id.clone()
@@ -8241,6 +8300,7 @@ impl AppUi {
                         };
                         self.settings.spotify_user_id = resolved_uid;
                         self.settings.spotify_display_name = info.display_name.clone();
+                        self.settings.spotify_avatar_url = info.avatar_url.clone();
                         self.settings.spotify_is_premium = info.is_premium;
                         // Once sealed in Windows DPAPI vault, avoid retaining plaintext `sp_dc` cookies (incl. bare `AQ...`) in settings.json
                         if spotify_api::has_saved_session()
@@ -11668,7 +11728,7 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             if let Ok(info) = netease_api::verify_account(&cookie).await {
-                let _ = tx.send(AsyncMsg::NetEaseAccountVerified(info));
+                let _ = tx.send(AsyncMsg::NetEaseAccountVerified { cookie, info });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -11706,6 +11766,7 @@ impl AppUi {
         self.settings.kugou_cookie = cookie.clone();
         self.settings.kugou_user_id = 0;
         self.settings.kugou_nickname.clear();
+        self.settings.kugou_avatar_url = None;
         self.kugou_account = kugou_api::KugouAccountInfo {
             message: "正在验证酷狗账号...".to_string(), ..Default::default()
         };
@@ -11719,8 +11780,12 @@ impl AppUi {
         if !netease_api::has_music_u_cookie(&norm) {
             return false;
         }
+        if self.settings.netease_cookie != norm {
+            self.settings.netease_avatar_url = None;
+            self.netease_account.avatar_url = None;
+            self.netease_account.logged_in = false;
+        }
         self.settings.netease_cookie = norm.clone();
-        self.netease_account.logged_in = true;
         self.netease_account.message = "已保存网易云 Cookie，正在验证账号并同步歌单...".to_string();
         self.save_settings();
         self.netease_qr = None;
@@ -11737,6 +11802,11 @@ impl AppUi {
         let (uin, _) = qq_api::parse_qq_cookie_fields(trimmed);
         if uin.is_empty() && !trimmed.contains("qm_keyst") && !trimmed.contains("qqmusic_key") {
             return false;
+        }
+        if self.settings.qq_cookie != trimmed {
+            self.settings.qq_avatar_url = None;
+            self.qq_account.avatar_url = None;
+            self.qq_account.logged_in = false;
         }
         self.qq_qr.cancel();
         self.settings.qq_cookie = trimmed.to_string();
@@ -11897,7 +11967,7 @@ impl AppUi {
         self.rt.spawn(async move {
             match bilibili_api::verify_account(&cookie).await {
                 Ok(info) => {
-                    let _ = tx.send(AsyncMsg::BiliAccountVerified(info));
+                    let _ = tx.send(AsyncMsg::BiliAccountVerified { cookie, info });
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
@@ -11914,6 +11984,11 @@ impl AppUi {
             || (!trimmed.contains("SESSDATA=") && !trimmed.contains("DedeUserID="))
         {
             return false;
+        }
+        if self.settings.bili_cookie != trimmed {
+            self.settings.bili_avatar_url = None;
+            self.bili_account.avatar_url = None;
+            self.bili_account.logged_in = false;
         }
         self.settings.bili_cookie = trimmed.to_string();
         sync_backend_runtime_globals(&self.settings);
@@ -11944,6 +12019,7 @@ impl AppUi {
     }
 
     pub fn verify_spotify_account_async(&self, token: String) {
+        let generation = self.spotify_account_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let parsed = spotify_api::parse_spotify_credential(&token);
         let has_dpapi = spotify_api::has_saved_session();
         let tx = self.tx.clone();
@@ -11963,17 +12039,17 @@ impl AppUi {
             };
             match res {
                 Ok(info) => {
-                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified(info));
+                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified { generation, info });
                     Self::post_ui_wake(hwnd);
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified(
-                        spotify_api::SpotifyAccountInfo {
+                    let _ = tx.send(AsyncMsg::SpotifyAccountVerified {
+                        generation, info: spotify_api::SpotifyAccountInfo {
                             logged_in: false,
                             message: e.clone(),
                             ..Default::default()
                         },
-                    ));
+                    });
                     let _ = tx.send(AsyncMsg::BannerError(e));
                     Self::post_ui_wake(hwnd);
                 }
@@ -12032,6 +12108,7 @@ impl AppUi {
         } else if Self::is_spotify_cookie_secret(&self.settings.spotify_token) {
             self.settings.spotify_token.clear();
         }
+        self.settings.spotify_avatar_url = None;
         self.spotify_token_box_focused = false;
         let msg = if is_sp_dc {
             "已保存 Spotify sp_dc 凭据，正在验证账号并同步曲库..."
@@ -12072,6 +12149,13 @@ impl AppUi {
                 }
             }
         };
+        if is_cookie || self.settings.spotify_token != clean {
+            self.settings.spotify_avatar_url = None;
+            if let Some(account) = self.spotify_account.as_mut() {
+                account.avatar_url = None;
+                account.logged_in = false;
+            }
+        }
         if is_cookie {
             // Never persist plaintext `sp_dc` cookies (including multi-cookie CDP captures or bare `AQ...`)
             // into `settings.spotify_token` / `settings_v2.json`.
@@ -18996,9 +19080,11 @@ impl AppUi {
                 self.settings.spotify_token.clear();
                 self.settings.spotify_user_id.clear();
                 self.settings.spotify_display_name.clear();
+                self.settings.spotify_avatar_url = None;
                 self.settings.spotify_is_premium = false;
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
+                self.spotify_account_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.spotify_account = None;
                 self.spotify_status.running = false;
                 self.spotify_status.logged_in = false;
@@ -19085,6 +19171,7 @@ impl AppUi {
                 self.settings.netease_cookie.clear();
                 self.settings.netease_uid = 0;
                 self.settings.netease_nickname.clear();
+                self.settings.netease_avatar_url = None;
                 self.settings.netease_vip_label.clear();
                 self.settings.netease_vip_level = 0;
                 self.settings.netease_is_vip = false;
@@ -19146,6 +19233,7 @@ impl AppUi {
                 self.settings.kugou_cookie.clear();
                 self.settings.kugou_user_id = 0;
                 self.settings.kugou_nickname.clear();
+                self.settings.kugou_avatar_url = None;
                 self.kugou_account = kugou_api::KugouAccountInfo {
                     message: "已退出酷狗账号，可继续浏览推荐与榜单".to_string(),
                     ..Default::default()
@@ -19177,6 +19265,7 @@ impl AppUi {
                 self.settings.qq_cookie.clear();
                 self.settings.qq_uin.clear();
                 self.settings.qq_nickname.clear();
+                self.settings.qq_avatar_url = None;
                 self.save_settings();
                 self.qq_account = qq_api::QQAccountInfo {
                     logged_in: false,
@@ -19401,6 +19490,7 @@ impl AppUi {
             UiAction::ClearBiliAuth => {
                 self.settings.bili_cookie.clear();
                 self.settings.bili_nickname.clear();
+                self.settings.bili_avatar_url = None;
                 self.settings.bili_uid = 0;
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
@@ -26933,16 +27023,26 @@ impl AppUi {
                 }
             }
         };
-        r.draw_text(
-            &av_glyph,
-            RectF::new(av_cx - 14.0, av_cy - 14.0, 28.0, 28.0),
-            12.5,
-            700,
-            ui_text_color(r.theme(), r.theme().text_primary),
-            TextAlign::Center,
-            true,
-            false,
-        );
+        let avatar_url = self.sidebar_account_avatar_url().map(str::to_owned);
+        let avatar_rect = RectF::new(av_cx - 14.0, av_cy - 14.0, 28.0, 28.0);
+        let avatar_drawn = if let Some(url) = avatar_url.as_deref().filter(|url| !url.trim().is_empty()) {
+            self.request_artwork_sized(r, url, false, 128);
+            r.draw_rounded_artwork(url, false, avatar_rect, 14.0, 1.0)
+        } else {
+            false
+        };
+        if !avatar_drawn {
+            r.draw_text(
+                &av_glyph,
+                avatar_rect,
+                12.5,
+                700,
+                ui_text_color(r.theme(), r.theme().text_primary),
+                TextAlign::Center,
+                true,
+                false,
+            );
+        }
         if has_playback_err {
             let badge_cx = av_cx + 10.0;
             let badge_cy = av_cy - 10.0;
@@ -48323,6 +48423,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sidebar_paints_each_platform_logged_in_avatar_instead_of_provider_glyph() {
+        let _runtime_guard = crate::test_support::lock_runtime();
+        use windows::core::w;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP};
+        let hwnd = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("Sidebar avatar regression"),
+                WS_POPUP, -32000, -32000, 1400, 920, None, None, None, None).unwrap()
+        };
+        let mut renderer = D2DRenderer::new(hwnd, 1400, 920, 1.0).unwrap();
+        let url = "https://p1.music.126.net/sidebar-avatar-regression.jpg";
+        let mut bmp = vec![0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        bmp[54..58].copy_from_slice(&[30, 220, 20, 255]);
+        assert!(renderer.insert_artwork_bytes(url.to_string(), &bmp, false));
+        // Evaluate settled pixels after the renderer's existing 180ms artwork fade.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut ui = AppUi::new(0);
+        ui.tx.send(AsyncMsg::NetEaseAccountVerified {
+            cookie: "old session".to_string(),
+            info: netease_api::NetEaseAccountInfo { logged_in: true, avatar_url: Some(url.to_string()), ..Default::default() },
+        }).unwrap();
+        ui.tx.send(AsyncMsg::BiliAccountVerified {
+            cookie: "old session".to_string(),
+            info: bilibili_api::BiliAccountInfo { logged_in: true, avatar_url: Some(url.to_string()), ..Default::default() },
+        }).unwrap();
+        ui.tx.send(AsyncMsg::SpotifyAccountVerified {
+            generation: u64::MAX,
+            info: spotify_api::SpotifyAccountInfo { logged_in: true, avatar_url: Some(url.to_string()), ..Default::default() },
+        }).unwrap();
+        ui.drain_messages(&mut renderer);
+        assert!(!ui.netease_account.logged_in && !ui.bili_account.logged_in && ui.spotify_account.is_none(),
+            "late verification must not restore a previous account after logout");
+        for backend in [PlaybackBackend::NetEase, PlaybackBackend::QQMusic,
+            PlaybackBackend::KuGou, PlaybackBackend::Bilibili, PlaybackBackend::Spotify,
+            PlaybackBackend::AppleMusicNative] {
+            ui.settings.playback_backend = backend;
+            let before_login = ui.compute_home_settled_scene_fp(&renderer, 264.0, 0.0);
+            macro_rules! login {
+                ($account:expr) => {{
+                    $account.logged_in = true;
+                    $account.avatar_url = Some(url.to_string());
+                }};
+            }
+            match backend {
+                PlaybackBackend::NetEase => login!(ui.netease_account),
+                PlaybackBackend::QQMusic => login!(ui.qq_account),
+                PlaybackBackend::KuGou => login!(ui.kugou_account),
+                PlaybackBackend::Bilibili => login!(ui.bili_account),
+                PlaybackBackend::Spotify => {
+                    ui.spotify_account = Some(spotify_api::SpotifyAccountInfo::default());
+                    login!(ui.spotify_account.as_mut().unwrap());
+                }
+                PlaybackBackend::AppleMusicNative => {
+                    ui.official_account.signed_in = true;
+                    ui.official_account.avatar_url = Some(url.to_string());
+                }
+                _ => unreachable!(),
+            }
+            assert_ne!(before_login, ui.compute_home_settled_scene_fp(&renderer, 264.0, 0.0),
+                "{backend:?} login must invalidate settled Home sidebar");
+            renderer.begin_draw(Color::rgb(255, 255, 255));
+            ui.draw_ipad_sidebar(&mut renderer, RectF::new(0.0, 0.0, 264.0, 920.0), false);
+            renderer.end_draw_and_present(false);
+            let (width, _, pixels) = renderer.readback_backbuffer_bgra().unwrap();
+            let at = ((890 * width + 35) * 4) as usize;
+            assert!(pixels[at + 1] > 200 && pixels[at + 2] < 50,
+                "{backend:?} must paint cached account avatar, got BGRA {:?}", &pixels[at..at + 4]);
+            match backend {
+                PlaybackBackend::NetEase => ui.netease_account.logged_in = false,
+                PlaybackBackend::QQMusic => ui.qq_account.logged_in = false,
+                PlaybackBackend::KuGou => ui.kugou_account.logged_in = false,
+                PlaybackBackend::Bilibili => ui.bili_account.logged_in = false,
+                PlaybackBackend::Spotify => ui.spotify_account.as_mut().unwrap().logged_in = false,
+                PlaybackBackend::AppleMusicNative => ui.official_account.signed_in = false,
+                _ => unreachable!(),
+            }
+            assert!(ui.sidebar_account_avatar_url().is_none(), "{backend:?} must hide avatar after logout");
+        }
+        let at = ((890 * 1400 + 35) * 4) as usize;
+        for (backend, logged_in, avatar) in [
+            (PlaybackBackend::NetEase, false, Some(url.to_string())),
+            (PlaybackBackend::NetEase, true, None),
+            (PlaybackBackend::Local, true, Some(url.to_string())),
+        ] {
+            ui.settings.playback_backend = backend;
+            ui.netease_account.logged_in = logged_in;
+            ui.netease_account.avatar_url = avatar;
+            renderer.begin_draw(Color::rgb(255, 255, 255));
+            ui.draw_ipad_sidebar(&mut renderer, RectF::new(0.0, 0.0, 264.0, 920.0), false);
+            renderer.end_draw_and_present(false);
+            let (_, _, pixels) = renderer.readback_backbuffer_bgra().unwrap();
+            assert!(!(pixels[at + 1] > 200 && pixels[at + 2] < 50),
+                "logged-out/missing-avatar/other backend must retain provider fallback");
+        }
+        unsafe { let _ = DestroyWindow(hwnd); }
+    }
+
+    #[test]
+    fn account_avatar_settings_round_trip_and_legacy_default() {
+        let mut settings = AppSettings::default();
+        let url = Some("https://example.com/avatar.jpg".to_string());
+        settings.netease_avatar_url = url.clone();
+        settings.qq_avatar_url = url.clone();
+        settings.kugou_avatar_url = url.clone();
+        settings.bili_avatar_url = url.clone();
+        settings.spotify_avatar_url = url;
+        let mut value = serde_json::to_value(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_value(value.clone()).unwrap();
+        for field in ["netease_avatar_url", "qq_avatar_url", "kugou_avatar_url", "bili_avatar_url", "spotify_avatar_url"] {
+            assert_eq!(serde_json::to_value(&restored).unwrap()[field], value[field]);
+            value.as_object_mut().unwrap().remove(field);
+        }
+        let legacy: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(legacy.netease_avatar_url.is_none() && legacy.qq_avatar_url.is_none()
+            && legacy.kugou_avatar_url.is_none() && legacy.bili_avatar_url.is_none()
+            && legacy.spotify_avatar_url.is_none());
     }
 
     #[test]

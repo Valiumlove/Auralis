@@ -51,6 +51,8 @@ pub struct NetEaseAccountInfo {
     pub logged_in: bool,
     pub uid: u64,
     pub nickname: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub vip_type: i64,
     #[serde(default)]
     pub vip_level: i64,
@@ -1071,6 +1073,19 @@ pub fn parse_vip_info_json(vip_json: &Value, fallback_vip_type: i64) -> (bool, i
     (is_vip, red_lvl, label)
 }
 
+fn account_avatar_url(profile: Option<&Value>) -> Option<String> {
+    let raw = profile?.get("avatarUrl")?.as_str()?.trim();
+    let https = if let Some(rest) = raw.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        raw.to_string()
+    };
+    let url = reqwest::Url::parse(&https).ok()?;
+    (url.scheme() == "https" && url.host_str().is_some()).then(|| url.to_string())
+}
+
 pub async fn verify_account(cookie: &str) -> Result<NetEaseAccountInfo, String> {
     let norm = normalize_netease_cookie(cookie);
     if !has_music_u_cookie(&norm) {
@@ -1146,6 +1161,7 @@ pub async fn verify_account(cookie: &str) -> Result<NetEaseAccountInfo, String> 
             logged_in: true,
             uid,
             nickname: nickname.clone(),
+            avatar_url: account_avatar_url(profile),
             vip_type,
             vip_level,
             vip_label: vip_label.clone(),
@@ -6677,6 +6693,34 @@ pub async fn fetch_lyrics_by_id(raw_song_id: &str, cookie: Option<&str>) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn account_info_preserves_avatar_url_for_sidebar() {
+        let account: NetEaseAccountInfo = serde_json::from_value(json!({
+            "logged_in": true, "uid": 123, "nickname": "Listener",
+            "vip_type": 0, "message": "logged in",
+            "avatar_url": "https://p1.music.126.net/example.jpg"
+        })).unwrap();
+        let serialized = serde_json::to_value(account).unwrap();
+        assert_eq!(serialized["avatar_url"], "https://p1.music.126.net/example.jpg");
+    }
+
+    #[test]
+    fn account_avatar_url_reads_profile_and_upgrades_https() {
+        for raw in ["http://p1.music.126.net/example.jpg", "//p1.music.126.net/example.jpg", " https://p1.music.126.net/example.jpg "] {
+            let profile = json!({"avatarUrl": raw});
+            assert_eq!(account_avatar_url(Some(&profile)).as_deref(), Some("https://p1.music.126.net/example.jpg"));
+        }
+        for profile in [json!({}), json!({"avatarUrl": null}), json!({"avatarUrl": " "}), json!({"avatarUrl": "file:///avatar.jpg"})] {
+            assert_eq!(account_avatar_url(Some(&profile)), None);
+        }
+        assert_eq!(account_avatar_url(None), None);
+        let old: NetEaseAccountInfo = serde_json::from_value(json!({
+            "logged_in": true, "uid": 123, "nickname": "Listener",
+            "vip_type": 0, "message": "saved login"
+        })).unwrap();
+        assert_eq!(old.avatar_url, None);
+    }
 
     #[test]
     fn liked_music_playlist_detection_matches_special_type_and_titles() {

@@ -37,7 +37,7 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 在 Auralis 里，网易云、QQ 音乐、酷狗、B 站、本地与 NAS、Spotify、Apple Music 共用同一套界面和播放队列，在设置里点一下就能换音源，歌单还能跨平台互相复制。它用 Rust 编写，界面由 Direct2D 直接绘制，没有网页套壳，所以启动快、占用低，高刷新率屏幕上拖动和滚动也跟手。
 
 > [!WARNING]
-> 当前版本为 v0.1.4，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
+> 当前版本为 v0.1.5，属于早期版本，功能和稳定性都还在打磨中，可能有 Bug。本项目由个人维护，不承诺更新节奏；使用前请知悉相关风险，账号凭据只保存在你本机。
 
 ---
 
@@ -135,9 +135,9 @@ Auralis 是一个 Windows 桌面音乐播放器。它想解决的问题很简单
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.4-x64.exe`），双击安装即可。
+前往 [GitHub Releases](https://github.com/Valiumlove/Auralis/releases) 下载最新安装包（如 `Auralis-Setup-v0.1.5-x64.exe`），双击安装即可。
 
-- 静默安装：`Auralis-Setup-v0.1.4-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
+- 静默安装：`Auralis-Setup-v0.1.5-x64.exe --silent [--dir="C:\Path\To\Auralis"]`
 - 卸载：Windows「已安装的应用」，或安装目录下的 `Uninstall-Auralis.exe`
 
 **环境要求**：Windows 10 / 11（64 位）；支持 Direct3D 11 的显卡（无硬件加速时自动软件回退）。

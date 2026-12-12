@@ -120,8 +120,8 @@ pub enum BackgroundMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FluidMode {
-    Layers,
     #[default]
+    Layers,
     Blobs,
 }
 
@@ -166,13 +166,22 @@ pub struct FluidMeshConfig {
     /// The disabled tier retains the current static mesh without animation.
     pub enabled: bool,
     pub layer_count: u8,
+    /// Width of the cached cover source before Gaussian blur.
+    pub base_width: u32,
+    /// Gaussian sigma as a fraction of base_width (128 * 0.04 = 5.12px).
+    pub blur_sigma_ratio: f32,
+    /// Relative to a cover image scaled to fill the viewport.
+    pub layer_scales: [f32; 4],
+    /// Positive periods rotate clockwise; negative periods counterclockwise.
+    pub layer_rotation_seconds: [f32; 4],
+    pub layer_opacities: [f32; 4],
     pub blob_count: u8,
     /// Multiplier: blobs complete an orbit in roughly 10-15 seconds at 1.0.
     pub drift_speed: f32,
-    /// Gaussian blur radius in pixels of the 96px cover source.
+    /// Soft-edge radius used by blobs; layers use blur_sigma_ratio.
     pub blur_radius: f32,
     pub saturation_boost: f32,
-    /// Fixed brightness differences between blobs/layers, never beat modulation.
+    /// Fixed brightness differences between blobs, never beat modulation.
     pub brightness_variation: f32,
     /// Multiplier for orbital translation, independent of drift speed.
     pub drift_amplitude: f32,
@@ -184,17 +193,22 @@ pub struct FluidMeshConfig {
 impl Default for FluidMeshConfig {
     fn default() -> Self {
         Self {
-            fluid_mode: FluidMode::Blobs,
+            fluid_mode: FluidMode::Layers,
             enabled: true,
             layer_count: 3,
+            base_width: 128,
+            blur_sigma_ratio: 0.04,
+            layer_scales: [0.95, 1.35, 1.7, 1.7],
+            layer_rotation_seconds: [60.0, -36.0, 44.0, -52.0],
+            layer_opacities: [1.0, 0.55, 0.45, 0.35],
             blob_count: 6,
             drift_speed: 1.0,
             blur_radius: 10.0,
-            saturation_boost: 1.55,
+            saturation_boost: 1.4,
             brightness_variation: 0.28,
             drift_amplitude: 1.3,
             brightness: 1.0,
-            dark_overlay: FluidOverlay::default(),
+            dark_overlay: FluidOverlay { opacity: 0.0, ..FluidOverlay::default() },
             light_overlay: FluidOverlay::light(),
         }
     }
@@ -214,14 +228,23 @@ impl FluidMeshConfig {
             value
         }
         self.layer_count = self.layer_count.clamp(3, 4);
+        self.base_width = self.base_width.clamp(32, 512);
+        self.blur_sigma_ratio = finite(self.blur_sigma_ratio, 0.04, 0.0, 0.25);
+        let defaults = Self::default();
+        for index in 0..4 {
+            self.layer_scales[index] = finite(self.layer_scales[index], defaults.layer_scales[index], 0.5, 4.0);
+            let period = finite(self.layer_rotation_seconds[index], defaults.layer_rotation_seconds[index], -600.0, 600.0);
+            self.layer_rotation_seconds[index] = if period.abs() < 10.0 { defaults.layer_rotation_seconds[index] } else { period };
+            self.layer_opacities[index] = finite(self.layer_opacities[index], defaults.layer_opacities[index], 0.0, 1.0);
+        }
         self.blob_count = self.blob_count.clamp(5, 6);
         self.drift_speed = finite(self.drift_speed, 1.0, 0.0, 4.0);
         self.blur_radius = finite(self.blur_radius, 10.0, 2.0, 48.0);
-        self.saturation_boost = finite(self.saturation_boost, 1.55, 0.0, 3.0);
+        self.saturation_boost = finite(self.saturation_boost, 1.4, 0.0, 3.0);
         self.brightness_variation = finite(self.brightness_variation, 0.28, 0.0, 0.6);
         self.drift_amplitude = finite(self.drift_amplitude, 1.3, 0.0, 2.0);
         self.brightness = finite(self.brightness, 1.0, 0.0, 2.0);
-        self.dark_overlay = overlay(self.dark_overlay, FluidOverlay::default());
+        self.dark_overlay = overlay(self.dark_overlay, defaults.dark_overlay);
         self.light_overlay = overlay(self.light_overlay, FluidOverlay::light());
         self
     }
@@ -490,7 +513,10 @@ impl PlayerLayout {
             let explicit = std::env::var_os("AURALIS_FLUID_CONFIG").map(std::path::PathBuf::from);
             let path = explicit.or_else(|| {
                 if crate::test_sandbox::is_active() { return None; }
-                std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("fluid-background.json")))
+                std::env::current_exe().ok().and_then(|p| p.parent().map(|p| {
+                    let preferred = p.join("fluid.json");
+                    if preferred.is_file() { preferred } else { p.join("fluid-background.json") }
+                }))
             });
             if let Some(path) = path {
                 if let Ok(bytes) = std::fs::read(&path) {
@@ -677,7 +703,7 @@ mod tests {
         assert!(!layout.fluid_mesh.enabled);
         assert_eq!(layout.fluid_mesh.layer_count, 3);
         assert_eq!(layout.fluid_mesh.blob_count, 6);
-        assert_eq!(layout.fluid_mesh.saturation_boost, 1.55);
+        assert_eq!(layout.fluid_mesh.saturation_boost, 1.4);
         assert_eq!(layout.fluid_mesh.light_overlay.mix, [1.0; 3]);
         assert_eq!(layout.fluid_mesh.light_overlay.opacity, 0.65);
         assert_eq!(layout.fluid_mesh.light_overlay.brightness, 1.0);
@@ -693,11 +719,20 @@ mod tests {
     fn fluid_mesh_bounds_resource_counts_and_nonfinite_animation_values() {
         let config = FluidMeshConfig {
             layer_count: 255, blob_count: 0, drift_speed: f32::INFINITY,
+            base_width: u32::MAX, blur_sigma_ratio: f32::NAN,
+            layer_scales: [f32::NAN, 0.0, 8.0, 1.0],
+            layer_rotation_seconds: [0.0, f32::NAN, 999.0, -999.0],
+            layer_opacities: [-1.0, 2.0, f32::NAN, 0.5],
             blur_radius: -1.0, brightness: f32::NAN,
             light_overlay: FluidOverlay { mix: [-1.0, f32::NAN, 9.0], opacity: 3.0, brightness: -2.0 },
             ..FluidMeshConfig::default()
         }.sanitized();
         assert_eq!(config.layer_count, 4);
+        assert_eq!(config.base_width, 512);
+        assert_eq!(config.blur_sigma_ratio, 0.04);
+        assert_eq!(config.layer_scales, [0.95, 0.5, 4.0, 1.0]);
+        assert_eq!(config.layer_rotation_seconds, [60.0, -36.0, 600.0, -600.0]);
+        assert_eq!(config.layer_opacities, [0.0, 1.0, 0.45, 0.5]);
         assert_eq!(config.blob_count, 5);
         assert_eq!(config.drift_speed, 1.0);
         assert_eq!(config.blur_radius, 2.0);
@@ -705,6 +740,28 @@ mod tests {
         assert_eq!(config.light_overlay.mix, [0.0, 1.0, 1.0]);
         assert_eq!(config.light_overlay.opacity, 1.0);
         assert_eq!(config.light_overlay.brightness, 0.0);
+    }
+
+    #[test]
+    fn fluid_layers_cover_defaults_are_configurable_without_layout_changes() {
+        let defaults = FluidMeshConfig::default();
+        assert_eq!(defaults.fluid_mode, FluidMode::Layers);
+        assert_eq!(defaults.base_width, 128);
+        assert!((defaults.base_width as f32 * defaults.blur_sigma_ratio - 5.12).abs() < 0.001);
+        assert_eq!(defaults.layer_scales[..3], [0.95, 1.35, 1.7]);
+        assert_eq!(defaults.layer_rotation_seconds[..3], [60.0, -36.0, 44.0]);
+        assert_eq!(defaults.layer_opacities[..3], [1.0, 0.55, 0.45]);
+        assert_eq!(defaults.dark_overlay.opacity, 0.0);
+        assert_eq!(defaults.light_overlay.opacity, 0.60);
+        let custom: FluidMeshConfig = serde_json::from_str(
+            r#"{"fluid_mode":"blobs","base_width":160,"blur_sigma_ratio":0.05,"layer_scales":[1.0,1.2,1.5,2.0],"layer_rotation_seconds":[70,-40,50,-60],"layer_opacities":[1,0.6,0.4,0.2]}"#,
+        ).unwrap();
+        assert_eq!(custom.fluid_mode, FluidMode::Blobs);
+        assert_eq!(custom.base_width, 160);
+        assert_eq!(custom.blur_sigma_ratio, 0.05);
+        assert_eq!(custom.layer_scales, [1.0, 1.2, 1.5, 2.0]);
+        assert_eq!(custom.layer_rotation_seconds, [70.0, -40.0, 50.0, -60.0]);
+        assert_eq!(custom.layer_opacities, [1.0, 0.6, 0.4, 0.2]);
     }
 
 }

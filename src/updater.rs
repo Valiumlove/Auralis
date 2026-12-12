@@ -1208,6 +1208,11 @@ pub fn launch_installer_silent_now(
 pub fn embedded_changelog_summary(version: &str) -> String {
     let ver = normalize_version(version);
     match ver.as_str() {
+        "0.1.5" => format!(
+            "Auralis v{ver} 更新概要 / What's New:\n\
+             • 修复现有平台登录后不显示头像的问题\n\
+             • 优化 Fluid 播放页布局与流体背景"
+        ),
         "0.1.4" => format!(
             "Auralis v{ver} 更新概要 / What's New:\n\
              • 新增「律动流体」背景（Fluid 布局）：背景由当前歌曲的专辑封面映射生成，色彩缓缓流动，每首歌都有自己的背景；深色、黑白、单色封面也做了适配，不会塌成一片黑或一片灰\n\
@@ -1388,8 +1393,8 @@ mod tests {
     }
 
     #[test]
-    fn release_v014_versions_resources_and_upgrade_are_consistent() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.4");
+    fn release_v015_versions_resources_and_upgrade_are_consistent() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.5");
         assert!(is_newer_version("0.1.3", "v0.1.4"));
         assert!(!is_newer_version("0.1.4", "v0.1.4"));
         let summary = embedded_changelog_summary("v0.1.4");
@@ -1399,12 +1404,12 @@ mod tests {
         assert!(summary.contains("暂停时背景自动冻结"));
         assert!(embedded_changelog_summary("v0.1.3").contains("模糊封面背景"));
         for rc in [include_str!("../app.rc"), include_str!("../installer/installer.rc")] {
-            assert!(rc.contains("FILEVERSION 0,1,4,0"));
-            assert!(rc.contains("PRODUCTVERSION 0,1,4,0"));
+            assert!(rc.contains("FILEVERSION 0,1,5,0"));
+            assert!(rc.contains("PRODUCTVERSION 0,1,5,0"));
             assert!(!rc.contains("0.1.1.0"));
         }
         for manifest in [include_str!("../app.manifest"), include_str!("../installer/installer.manifest")] {
-            assert!(manifest.contains("version=\"0.1.4.0\""));
+            assert!(manifest.contains("version=\"0.1.5.0\""));
         }
     }
 
