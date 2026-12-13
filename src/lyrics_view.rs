@@ -16,10 +16,6 @@ use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
 use windows_numerics::Matrix3x2;
 
-// Local source-over protection for unnormalized Fluid layers. Even a white
-// cover becomes sRGB .40 under the row, while the rest of the cover stays bright.
-const FLUID_LAYERS_LYRIC_BACKING_ALPHA: f32 = 0.60;
-
 fn fluid_group_height(
     height: f32,
     layout: &crate::player_layout::PlayerLayout,
@@ -1092,6 +1088,11 @@ pub struct LyricsViewState {
     pub cover_vel: f32,
     /// Nonlinear spring (`0.0` = split left-column layout, `1.0` = centered instrumental/no-lyrics stage)
     pub center_layout_spring: Spring1D,
+    /// Fluid-only horizontal centering progress for confirmed no-lyrics tracks.
+    fluid_no_lyrics_center_progress: f32,
+    fluid_no_lyrics_center_from: f32,
+    fluid_no_lyrics_center_target: f32,
+    fluid_no_lyrics_center_elapsed: f32,
     pub loading_hold_sec: f32,
     pub hit_zones: Vec<LyricsHitZone>,
     pub lyrics_column_rect: RectF,
@@ -1212,6 +1213,10 @@ impl Default for LyricsViewState {
             cover_scale: 0.86,
             cover_vel: 0.0,
             center_layout_spring: Spring1D::new(0.0, 1.0, 92.0, 19.8),
+            fluid_no_lyrics_center_progress: 0.0,
+            fluid_no_lyrics_center_from: 0.0,
+            fluid_no_lyrics_center_target: 0.0,
+            fluid_no_lyrics_center_elapsed: 0.0,
             loading_hold_sec: 0.0,
             hit_zones: Vec::with_capacity(64),
             lyrics_column_rect: RectF::default(),
@@ -1332,6 +1337,31 @@ impl LyricsViewState {
     pub fn set_player_layout(&mut self, layout: &'static crate::player_layout::PlayerLayout) {
         self.requested_player_layout = layout;
         self.apply_effective_player_layout(layout);
+    }
+
+    fn step_fluid_no_lyrics_center(&mut self, target: f32, dt: f32, duration_ms: u16, reduce_motion: bool) {
+        let target = target.clamp(0.0, 1.0);
+        if (target - self.fluid_no_lyrics_center_target).abs() > f32::EPSILON {
+            self.fluid_no_lyrics_center_from = self.fluid_no_lyrics_center_progress;
+            self.fluid_no_lyrics_center_target = target;
+            self.fluid_no_lyrics_center_elapsed = 0.0;
+        }
+        let duration = duration_ms as f32 / 1000.0;
+        if reduce_motion || duration <= 0.0 {
+            self.fluid_no_lyrics_center_progress = target;
+            self.fluid_no_lyrics_center_elapsed = duration;
+            return;
+        }
+        if (self.fluid_no_lyrics_center_progress - target).abs() <= f32::EPSILON {
+            self.fluid_no_lyrics_center_progress = target;
+            return;
+        }
+        self.fluid_no_lyrics_center_elapsed =
+            (self.fluid_no_lyrics_center_elapsed + dt.max(0.0)).min(duration);
+        let t = (self.fluid_no_lyrics_center_elapsed / duration).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.fluid_no_lyrics_center_progress = self.fluid_no_lyrics_center_from
+            + (target - self.fluid_no_lyrics_center_from) * eased;
     }
 
     pub fn effective_player_layout(&self) -> &'static crate::player_layout::PlayerLayout {
@@ -1843,6 +1873,8 @@ impl LyricsViewState {
             self.player_layout.controls_mode == crate::player_layout::ControlsMode::AutoHide
                 && self.recover_controls_alpha != self.recover_controls_target;
         !self.center_layout_spring.is_settled_norm()
+            || (self.player_layout.layout_kind == crate::player_layout::LayoutKind::Fluid
+                && (self.fluid_no_lyrics_center_progress - self.fluid_no_lyrics_center_target).abs() > 0.001)
             || self.cover_vel.abs() > 0.01
             || corner_settling
             || pill_settling
@@ -2235,7 +2267,31 @@ impl LyricsViewState {
         // - Otherwise -> hold split up to 6.0s while fetching, then center if instrumental/no lyrics
         let (_, is_no_lyrics) = self.lyrics_meta_cached(lyrics);
         let has_synced_lyrics = lyrics.is_some_and(|l| !l.lines.is_empty()) && !is_no_lyrics;
-        if self.show_queue {
+        let fluid_layout = self.player_layout.layout_kind == crate::player_layout::LayoutKind::Fluid;
+        if fluid_layout {
+            let config = self.player_layout.fluid_mesh;
+            let target = if !config.center_when_no_lyrics || self.show_queue {
+                Some(0.0)
+            } else if lyrics_loading {
+                None
+            } else {
+                Some(if is_no_lyrics { 1.0 } else { 0.0 })
+            };
+            if let Some(target) = target {
+                self.step_fluid_no_lyrics_center(
+                    target,
+                    dt,
+                    config.no_lyrics_center_duration_ms,
+                    reduce_motion,
+                );
+            }
+        }
+        if fluid_layout {
+            // The Fluid split column remains stable while lyrics are being fetched; the
+            // dedicated no-lyrics transition above moves only the transport group.
+            self.loading_hold_sec = 0.0;
+            self.center_layout_spring.target = if self.show_queue || self.show_lyrics { 0.0 } else { 1.0 };
+        } else if self.show_queue {
             self.loading_hold_sec = 0.0;
             self.center_layout_spring.target = 0.0;
         } else if !self.show_lyrics {
@@ -2534,6 +2590,7 @@ impl LyricsViewState {
         r.set_lyrics_bmp_track(&self.cached_bmp_track_tag);
         let layout = self.player_layout;
         let fluid_layout = layout.layout_kind == crate::player_layout::LayoutKind::Fluid;
+        let fluid_no_lyrics_confirmed = fluid_layout && !lyrics_loading && is_lyrics_instrumental;
         let fluid_mesh = self.uses_fluid_mesh();
         let recover_layout = layout.cover_mode == crate::player_layout::CoverMode::FullBleedLeft;
         let auto_hide_controls_layout =
@@ -2564,6 +2621,11 @@ impl LyricsViewState {
             fluid_cover_side,
             fluid_cover_side,
         );
+        if fluid_layout && layout.fluid_mesh.center_when_no_lyrics {
+            let centered_x = win_rect.center_x() - fluid_cover_side * 0.5;
+            fluid_cover_rect.x += (centered_x - fluid_cover_rect.x)
+                * self.fluid_no_lyrics_center_progress.clamp(0.0, 1.0);
+        }
         let recover_cover_drawn = if static_background {
             // The opaque composition cache already contains this base fill.
             // Keep the original fill for misses, alpha/geometry transitions and fallback.
@@ -3032,7 +3094,10 @@ impl LyricsViewState {
             self.lyrics_column_rect = RectF::default();
         } else {
             self.queue_column_rect = RectF::default();
-            self.lyrics_column_rect = if center_t > 0.85 || !self.show_lyrics {
+            self.lyrics_column_rect = if fluid_no_lyrics_confirmed
+                || (!fluid_layout && center_t > 0.85)
+                || !self.show_lyrics
+            {
                 RectF::default()
             } else {
                 right_col
@@ -3142,7 +3207,9 @@ impl LyricsViewState {
         };
         self.last_draw_cover_rect = cov_rect;
         self.last_draw_had_motion_cover = drew_motion;
-        self.last_draw_right_col_rect = if self.show_queue || (self.show_lyrics && center_t <= 0.85) {
+        self.last_draw_right_col_rect = if self.show_queue
+            || (self.show_lyrics && !fluid_no_lyrics_confirmed && (fluid_layout || center_t <= 0.85))
+        {
             right_col
         } else {
             RectF::default()
@@ -3644,7 +3711,7 @@ impl LyricsViewState {
             self.was_showing_queue = true;
         } else {
             self.was_showing_queue = false;
-            if self.show_lyrics && right_col_alpha > 0.01 {
+            if self.show_lyrics && !fluid_no_lyrics_confirmed && right_col_alpha > 0.01 {
                 let shifted_right = RectF::new(
                     right_col.x + (1.0 - right_col_alpha) * g.right_column_slide,
                     right_col.y,
@@ -4112,8 +4179,6 @@ impl LyricsViewState {
         let fluid_layout = layout.layout_kind == crate::player_layout::LayoutKind::Fluid;
         let fluid_mesh_light = self.uses_fluid_mesh() && r.theme().is_light;
         let fluid_mesh_dark = self.uses_fluid_mesh() && !r.theme().is_light;
-        let fluid_layers_dark = fluid_mesh_dark
-            && layout.fluid_mesh.fluid_mode == crate::player_layout::FluidMode::Layers;
         let g = &layout.geometry;
         let col_clip_rect = lyrics_column_clip_rect(win_rect, right_col);
         let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
@@ -4547,25 +4612,22 @@ impl LyricsViewState {
                 vocal_max_w + g.lyric_hit_pad_x * 2.0,
                 cl.total_h + g.lyric_hit_pad_y * 2.0,
             );
-            if fluid_layers_dark && i == anchor_idx {
-                // Reuse the existing row bounds, including background vocals and
-                // translation. Never dim the full-window Fluid source texture.
-                r.fill_rounded_rect(hit_pill, 16.0, Color::rgba(0, 0, 0,
-                    FLUID_LAYERS_LYRIC_BACKING_ALPHA * col_alpha * pl.edge_fade * reveal_opacity_mul));
-            }
             // Reuse the EXACT clipped `hit_pill` & `edge_fade >= 0.25` predicate computed in Pass 1:
             // heavily edge-faded or out-of-clip rows never draw hover pills or register `SeekToSec`!
             let is_hov = pl.is_hov;
             if let Some(clipped_hit) = pl.clipped_hit_pill {
                 if is_hov && !recover_layout {
                     hovered_line_now = Some(i);
-                    // `Specs.highlightViewBackgroundColor = UIColor(white: 1.0, alpha: 0.08)`, `cornerRadius = 16.0`
-                    r.fill_rounded_rect(
-                        hit_pill,
-                        16.0,
-                        if fluid_mesh_dark { Color::rgba(0, 0, 0, 0.08 * col_alpha * reveal_opacity_mul) }
-                        else { self.content_ink(r.theme(), 0.08 * col_alpha * reveal_opacity_mul) },
-                    );
+                    // Preserve hover feedback for other rows while keeping the active
+                    // dark Fluid lyric free of a second hard-edged backing.
+                    if !(fluid_mesh_dark && i == anchor_idx) {
+                        r.fill_rounded_rect(
+                            hit_pill,
+                            16.0,
+                            if fluid_mesh_dark { Color::rgba(0, 0, 0, 0.08 * col_alpha * reveal_opacity_mul) }
+                            else { self.content_ink(r.theme(), 0.08 * col_alpha * reveal_opacity_mul) },
+                        );
+                    }
                 }
                 let seek_target = (line.start_sec - self.sync_offset_sec).max(0.0);
                 self.hit_zones.push(LyricsHitZone {
@@ -4633,6 +4695,16 @@ impl LyricsViewState {
             } else { None };
             if !pl.use_vector_layer {
                 let sigma = pl.render_sigma;
+                if fluid_mesh_dark && i == anchor_idx {
+                    let shadow = layout.fluid_mesh.dark_lyrics;
+                    let alpha = shadow.shadow_opacity * line_vis_alpha * pl.active_w;
+                    r.draw_fluid_lyric_shadow(0, &cl.main_layout, pl.origin_x, pl.screen_y,
+                        cl.main_font_sz * shadow.shadow_radius_ratio, alpha);
+                    if let Some(translation) = &cl.trans_layout {
+                        r.draw_fluid_lyric_shadow(1, translation, pl.origin_x, pl.screen_y + cl.tr_dy,
+                            trans_font_sz * shadow.shadow_radius_ratio, alpha);
+                    }
+                }
                 let draw_a = if fluid_layout && r.theme().is_light {
                     inactive_base_alpha + (1.0 - inactive_base_alpha) * pl.active_w
                 } else if recover_layout || fluid_layout {
@@ -4725,6 +4797,16 @@ impl LyricsViewState {
                     r.set_transform(&line_xform);
                 }
 
+                if fluid_mesh_dark && i == anchor_idx {
+                    let shadow = layout.fluid_mesh.dark_lyrics;
+                    let alpha = shadow.shadow_opacity * line_vis_alpha * pl.active_w;
+                    r.draw_fluid_lyric_shadow(0, &cl.main_layout, pl.origin_x, pl.screen_y,
+                        cl.main_font_sz * shadow.shadow_radius_ratio, alpha);
+                    if let Some(translation) = &cl.trans_layout {
+                        r.draw_fluid_lyric_shadow(1, translation, pl.origin_x, pl.screen_y + cl.tr_dy,
+                            trans_font_sz * shadow.shadow_radius_ratio, alpha);
+                    }
+                }
                 let active_target_alpha = if self.uses_fluid_mesh() || (fluid_layout && r.theme().is_light) { 1.0 } else { 0.99 };
                 let sung_a = (inactive_base_alpha
                     + (active_target_alpha - inactive_base_alpha) * pl.active_w)
@@ -7143,23 +7225,6 @@ mod player_layout_state_tests {
         assert!(!view.left_enlarged);
         assert!(view.center_axis && view.show_queue);
         assert_eq!(view.center_layout_spring.value, 0.42);
-    }
-
-    #[test]
-    fn fluid_layers_local_backing_keeps_white_current_and_translation_readable() {
-        use crate::theme::Color;
-        let backing = Color::rgba(0, 0, 0, super::FLUID_LAYERS_LYRIC_BACKING_ALPHA);
-        for r in 0..=20 { for g in 0..=20 { for b in 0..=20 {
-            let source = Color { r: r as f32 / 20.0, g: g as f32 / 20.0, b: b as f32 / 20.0, a: 1.0 };
-            let protected = backing.over(source);
-            for secondary in [false, true] {
-                for distance in 0..5 {
-                    let alpha = crate::player_layout::fluid_dark_distance_alpha(distance, secondary);
-                    assert!(Color::rgb(255, 255, 255).with_alpha(alpha)
-                        .contrast_ratio_over(protected) >= 4.5);
-                }
-            }
-        }}}
     }
 
     #[test]

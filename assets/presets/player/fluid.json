@@ -47,6 +47,12 @@
     "brightness_variation": 0.28,
     "drift_amplitude": 1.3,
     "brightness": 1.0,
+    "center_when_no_lyrics": true,
+    "no_lyrics_center_duration_ms": 400,
+    "dark_lyrics": {
+      "shadow_radius_ratio": 0.20,
+      "shadow_opacity": 0.30
+    },
     "dark_overlay": { "mix": [0.0, 0.0, 0.0], "opacity": 0.0, "brightness": 1.0 },
     "light_overlay": { "mix": [1.0, 1.0, 1.0], "opacity": 0.60, "brightness": 1.0 }
   },

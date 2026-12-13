@@ -1,4 +1,93 @@
 //! Fluid-only cover mesh. CPU samples are retained per cover; GPU objects are reused per frame.
+mod shadow {
+use super::*;
+use windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_ALIASED;
+
+#[derive(Default)]
+pub(super) struct TextShadow {
+    layout: Option<IDWriteTextLayout>,
+    radius: f32,
+    mask: Option<Mask>,
+}
+
+struct Mask {
+    bounds: RectF,
+    bitmap: ID2D1Bitmap1,
+}
+
+impl TextShadow {
+    pub(super) fn draw(
+        &mut self, dc: &ID2D1DeviceContext, offscreen: &ID2D1DeviceContext,
+        layout: &IDWriteTextLayout, origin: Vector2, radius: f32, opacity: f32,
+    ) {
+        if radius <= 0.0 || opacity <= 0.0 { return; }
+        if self.layout.as_ref() != Some(layout) || self.radius != radius {
+            // Retain the layout even on failure so an unsupported effect cannot retry every frame.
+            self.layout = Some(layout.clone());
+            self.radius = radius;
+            self.mask = Mask::bake(offscreen, layout, radius);
+        }
+        let Some(mask) = &self.mask else { return; };
+        let mut dest = mask.bounds;
+        dest.x += origin.X;
+        dest.y += origin.Y;
+        unsafe {
+            dc.DrawBitmap(&mask.bitmap, Some(&to_d2d_rect(dest)), opacity.clamp(0.0, 1.0),
+                D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+    }
+}
+
+impl Mask {
+    fn bake(dc: &ID2D1DeviceContext, layout: &IDWriteTextLayout, radius: f32) -> Option<Self> {
+        let sigma = radius.clamp(0.5, 64.0);
+        let pad = (3.0 * sigma).ceil() + 3.0;
+        unsafe {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).ok()?;
+            let left = metrics.left.floor() - pad;
+            let top = metrics.top.floor() - pad;
+            let width = ((metrics.left + metrics.width).ceil() + pad - left) as u32;
+            let height = ((metrics.top + metrics.height).ceil() + pad - top) as u32;
+            let ink = surface(dc, width, height)?;
+            let bitmap = surface(dc, width, height)?;
+            let black = dc.CreateSolidColorBrush(&to_d2d_color(Color::rgb(0, 0, 0)), None).ok()?;
+            let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
+            blur.SetInput(0, &ink, true);
+            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes()).ok()?;
+            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                D2D1_PROPERTY_TYPE_ENUM, &D2D1_BORDER_MODE_HARD.0.to_le_bytes()).ok()?;
+            let output = blur.GetOutput().ok()?;
+            let rect = RectF::new(0.0, 0.0, width as f32, height as f32);
+
+            // Finish and unbind each target even when Direct2D reports a deferred error.
+            let saved_aa = dc.GetTextAntialiasMode();
+            dc.SetTarget(&ink);
+            dc.BeginDraw();
+            dc.Clear(None);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
+            dc.DrawTextLayout(pt2(-left, -top), layout, &black, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+            dc.SetTextAntialiasMode(saved_aa);
+            let result = dc.EndDraw(None, None);
+            dc.SetTarget(None::<&ID2D1Image>);
+            result.ok()?;
+
+            dc.SetTarget(&bitmap);
+            dc.BeginDraw();
+            dc.Clear(None);
+            dc.DrawImage(&output, Some(&pt2(0.0, 0.0)), Some(&to_d2d_rect(rect)),
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            let result = dc.EndDraw(None, None);
+            dc.SetTarget(None::<&ID2D1Image>);
+            result.ok()?;
+            let bounds = RectF::new(left, top + 1.0, rect.w, rect.h);
+            Some(Self { bounds, bitmap })
+        }
+    }
+}
+}
+
 use super::*;
 use crate::player_layout::{FluidMeshConfig, FluidMode, FluidOverlay};
 use sha2::{Digest, Sha256};
@@ -12,18 +101,22 @@ struct Cover {
     layer_brushes: Vec<ID2D1BitmapBrush1>,
     glows: Vec<ID2D1RadialGradientBrush>,
 }
-struct Surfaces { dc: ID2D1DeviceContext, targets: [ID2D1Bitmap1; 4], brush: ID2D1SolidColorBrush, size: (u32, u32) }
+struct Surfaces {
+    dc: ID2D1DeviceContext, targets: [ID2D1Bitmap1; 4], brush: ID2D1SolidColorBrush,
+    size: (u32, u32),
+}
 #[derive(Default)]
 pub(super) struct FluidMeshState {
     samples: Vec<Sample>, covers: Vec<Rc<Cover>>, surfaces: Option<Surfaces>,
     current: Option<Rc<Cover>>, previous: Option<Rc<Cover>>,
     previous_snapshot: Option<usize>,
     transition: f32, last_phase: Option<f32>, last_frame: Option<(f32, f32, FluidMeshConfig)>,
+    shadows: [shadow::TextShadow; 2],
 }
 impl FluidMeshState {
     pub(super) fn release_gpu(&mut self) {
         self.surfaces = None; self.covers.clear(); self.current = None; self.previous = None; self.previous_snapshot = None;
-        self.last_frame = None; self.last_phase = None;
+        self.last_frame = None; self.last_phase = None; self.shadows = Default::default();
     }
     pub(super) fn capture(&mut self, artwork: &str, source: &DecodedArtworkCpu) {
         if source.width == 0 || source.height == 0 { return; }
@@ -322,6 +415,16 @@ fn render(surfaces: &Surfaces, target: usize, cover: &Cover, phase: f32, config:
 }
 
 impl D2DRenderer {
+    pub(crate) fn draw_fluid_lyric_shadow(
+        &self, slot: usize, layout: &IDWriteTextLayout, x: f32, y: f32, radius: f32, opacity: f32,
+    ) {
+        let mut state = self.fluid_mesh.borrow_mut();
+        let FluidMeshState { surfaces, shadows, .. } = &mut *state;
+        if let Some(surfaces) = surfaces {
+            shadows[slot.min(1)].draw(&self.dc, &surfaces.dc, layout, pt2(x, y), radius, opacity);
+        }
+    }
+
     /// Retained allocation identities for render-fixture checks, never production UI.
     #[doc(hidden)]
     pub fn fluid_mesh_surface_identities(&self) -> Option<[usize; 3]> {
@@ -344,6 +447,7 @@ impl D2DRenderer {
             let Some(d) = surface(&dc, size.0, size.1) else { return false; };
             let Some(brush) = (unsafe { dc.CreateSolidColorBrush(&to_d2d_color(Color::rgb(0, 0, 0)), None).ok() }) else { return false; };
             state.surfaces = Some(Surfaces { dc, targets: [a, b, c, d], brush, size }); state.last_frame = None;
+            state.shadows = Default::default();
             // Resizing recreates surfaces, so resume against the retained source cover.
             state.previous_snapshot = None;
         }

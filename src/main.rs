@@ -117,10 +117,11 @@ fn fluid_fixture() {
                 if selection == "contrast-only" && !light { continue; }
                 if selection.contains("-dark-") && light || selection.contains("-light-") && !light { continue; }
                 for &cover in &covers {
-                    let scenarios: &[&str] = if selection == "presets-only" { &["plain", "translated", "queue", "no-lyrics"] } else { &["plain"] };
+                    let scenarios: &[&str] = if selection.contains("centering") { &["plain", "no-lyrics"] } else if selection == "presets-only" { &["plain", "translated", "queue", "no-lyrics"] } else { &["plain"] };
                     for &scenario in scenarios {
+                    if selection.contains("centering") && cover != covers[0] { continue; }
                     if (selection.contains("-playing") || selection.contains("-paused"))
-                        && ((light && !selection.contains("-light-")) || cover != covers[0]) { continue; }
+                        && ((light && !selection.contains("-light-")) || (cover != covers[0] && !selection.contains("centering"))) { continue; }
                     let mut renderer = D2DRenderer::new(hwnd, 1400, 920, 1.0).unwrap();
                     let key = format!("fixture:fluid:{cover}");
                     let real_cover = real_covers.as_ref().and_then(|rows| rows.iter().find(|row| row["cover"] == cover));
@@ -160,9 +161,27 @@ fn fluid_fixture() {
                     for _ in 0..120 { step(&mut ui, &mut renderer); }
                     let retained_surfaces = renderer.fluid_mesh_surface_identities();
                     if preset == LayoutPreset::Fluid { assert!(retained_surfaces.is_some()); }
-                    let name = if selection == "presets-only" { format!("{:?}-{}-{cover}-{scenario}", preset, if light { "light" } else { "dark" }) } else { format!("{:?}-{:?}-{}-{cover}", preset, mode, if light { "light" } else { "dark" }) }.to_lowercase();
+                    let name = if selection.contains("centering") { format!("{:?}-{:?}-{}-{cover}-{scenario}", preset, mode, if light { "light" } else { "dark" }) } else if selection == "presets-only" { format!("{:?}-{}-{cover}-{scenario}", preset, if light { "light" } else { "dark" }) } else { format!("{:?}-{:?}-{}-{cover}", preset, mode, if light { "light" } else { "dark" }) }.to_lowercase();
                     renderer.pending_capture_path = Some(output.join(format!("{name}.png")));
                     step(&mut ui, &mut renderer);
+                    if selection.contains("centering") && preset == LayoutPreset::Fluid {
+                        ui.lyrics_loading = true;
+                        ui.current_lyrics_key = format!("{name}:transition");
+                        step(&mut ui, &mut renderer);
+                        if scenario == "plain" {
+                            ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics("", None, "Fluid no-lyrics transition");
+                            ui.lyrics_loading = false;
+                            for _ in 0..11 { step(&mut ui, &mut renderer); }
+                            renderer.pending_capture_path = Some(output.join(format!("{name}-to-no-lyrics-mid.png")));
+                            step(&mut ui, &mut renderer);
+                        } else {
+                            ui.current_lyrics = am_light_lib::lyrics::parse_lrc_lyrics("[00:00.00]The colours move slowly\n[00:08.00]Across the quiet room\n[00:12.00]Let the music flow\n[00:22.00]And carry us away", None, "Fluid lyric transition");
+                            ui.lyrics_loading = false;
+                            for _ in 0..11 { step(&mut ui, &mut renderer); }
+                            renderer.pending_capture_path = Some(output.join(format!("{name}-to-lyrics-mid.png")));
+                            step(&mut ui, &mut renderer);
+                        }
+                    }
                     if selection.starts_with("contrast-") || selection == "layers-real" {
                         let duration = if real_covers.is_some() { 60 } else { 40 };
                         for second in 0..=duration {
@@ -179,7 +198,7 @@ fn fluid_fixture() {
                             step(&mut ui, &mut renderer);
                         }
                     }
-                    if selection.contains("-playing") || selection.contains("-paused") {
+                    if !selection.contains("centering") && (selection.contains("-playing") || selection.contains("-paused")) {
                         let start = std::time::Instant::now();
                         println!("Fluid fixture ready: pid={} mode={selection}", std::process::id());
                         std::fs::write(output.join("ready.txt"), std::process::id().to_string()).unwrap();
@@ -5050,7 +5069,8 @@ lo48.m3u8\n";
             ui.settings.netease_cookie,
             "MUSIC_U=valid_cookie_9876543210; __csrf=aa11"
         );
-        assert!(ui.netease_account.logged_in);
+        // Pasted cookies remain unverified until the async account response is applied.
+        assert!(!ui.netease_account.logged_in);
         assert!(!ui.apply_pasted_netease_cookie("random clipboard text without cookie"));
         assert_eq!(
             ui.settings.netease_cookie,
@@ -16489,7 +16509,7 @@ avc_1080.m3u8
         use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
         use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-        assert_eq!(APP_VERSION, "0.1.4");
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(is_newer_version("0.0.9", "v0.1.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
 

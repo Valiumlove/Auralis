@@ -159,6 +159,23 @@ fn deserialize_light_overlay<'de, D: Deserializer<'de>>(d: D) -> Result<FluidOve
     })
 }
 
+/// Local treatment of the active lyric and translation in dark Fluid only.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FluidDarkLyrics {
+    /// Fraction of the corresponding line's font size.
+    pub shadow_radius_ratio: f32,
+    pub shadow_opacity: f32,
+}
+impl Default for FluidDarkLyrics {
+    fn default() -> Self {
+        Self {
+            shadow_radius_ratio: 0.20,
+            shadow_opacity: 0.30,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FluidMeshConfig {
@@ -186,9 +203,14 @@ pub struct FluidMeshConfig {
     /// Multiplier for orbital translation, independent of drift speed.
     pub drift_amplitude: f32,
     pub brightness: f32,
+    /// Center the Fluid transport group horizontally once a no-lyrics result is confirmed.
+    pub center_when_no_lyrics: bool,
+    /// Ease-out duration for switching between split and centered Fluid positions.
+    pub no_lyrics_center_duration_ms: u16,
     pub dark_overlay: FluidOverlay,
     #[serde(default = "FluidOverlay::light", deserialize_with = "deserialize_light_overlay")]
     pub light_overlay: FluidOverlay,
+    pub dark_lyrics: FluidDarkLyrics,
 }
 impl Default for FluidMeshConfig {
     fn default() -> Self {
@@ -208,8 +230,11 @@ impl Default for FluidMeshConfig {
             brightness_variation: 0.28,
             drift_amplitude: 1.3,
             brightness: 1.0,
+            center_when_no_lyrics: true,
+            no_lyrics_center_duration_ms: 400,
             dark_overlay: FluidOverlay { opacity: 0.0, ..FluidOverlay::default() },
             light_overlay: FluidOverlay::light(),
+            dark_lyrics: FluidDarkLyrics::default(),
         }
     }
 }
@@ -244,8 +269,13 @@ impl FluidMeshConfig {
         self.brightness_variation = finite(self.brightness_variation, 0.28, 0.0, 0.6);
         self.drift_amplitude = finite(self.drift_amplitude, 1.3, 0.0, 2.0);
         self.brightness = finite(self.brightness, 1.0, 0.0, 2.0);
+        self.no_lyrics_center_duration_ms = self.no_lyrics_center_duration_ms.min(5000);
         self.dark_overlay = overlay(self.dark_overlay, defaults.dark_overlay);
         self.light_overlay = overlay(self.light_overlay, FluidOverlay::light());
+        let lyrics = &mut self.dark_lyrics;
+        let baseline = defaults.dark_lyrics;
+        lyrics.shadow_radius_ratio = finite(lyrics.shadow_radius_ratio, baseline.shadow_radius_ratio, 0.0, 0.5);
+        lyrics.shadow_opacity = finite(lyrics.shadow_opacity, baseline.shadow_opacity, 0.0, 1.0);
         self
     }
 }
@@ -713,6 +743,17 @@ mod tests {
         let fluid = PlayerLayout::fluid();
         assert_eq!(fluid.fluid_mesh, FluidMeshConfig::default());
         assert_eq!(serde_json::from_str::<PlayerLayout>(&serde_json::to_string(fluid).unwrap()).unwrap(), *fluid);
+    }
+
+    #[test]
+    fn fluid_dark_lyrics_partial_overrides_preserve_mesh_and_theme_defaults() {
+        let config: FluidMeshConfig = serde_json::from_str(
+            r#"{"dark_lyrics":{"shadow_opacity":0.29}}"#,
+        ).unwrap();
+        assert_eq!(config.sanitized(), FluidMeshConfig {
+            dark_lyrics: FluidDarkLyrics { shadow_opacity: 0.29, ..FluidDarkLyrics::default() },
+            ..FluidMeshConfig::default()
+        });
     }
 
     #[test]

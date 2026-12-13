@@ -745,6 +745,11 @@ fn post_update_summary_path() -> Option<PathBuf> {
 }
 
 fn embedded_changelog_summary(version: &str) -> String {
+    if version.trim_start_matches('v') == "0.1.6" {
+        return format!(
+            "Auralis v{version} 更新概要 / What's New:\n• 新增 Fluid 播放页布局：左侧封面与播放控制、右侧歌词\n• 新增流体专辑背景，支持深色和浅色模式，暂停冻结、切歌平滑过渡\n• 无歌词时播放区自动居中，并在有无歌词之间平滑过渡\n• 去掉 Fluid 深色当前歌词的黑色硬边底衬\n• 修复版本号元数据测试和网易云 Cookie 测试断言与实际流程不一致的问题"
+        );
+    }
     if version.trim_start_matches('v') == "0.1.5" {
         return format!(
             "Auralis v{version} 更新概要 / What's New:\n\
