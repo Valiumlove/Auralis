@@ -2101,6 +2101,46 @@ fn parse_audio_file_metadata(path: &Path, ext: &str, file_size: u64) -> ParsedAu
     }
 }
 
+/// Estimates duration from a bounded leading media prefix and the complete object size.
+/// This is intended for Range-based source validation: FLAC STREAMINFO and MP3
+/// Xing/VBRI or bitrate headers are available near the beginning of the file.
+pub(crate) fn audio_duration_from_prefix(
+    prefix: &[u8],
+    total_size: u64,
+    extension: &str,
+) -> Option<f64> {
+    const MAX_PREFIX_BYTES: usize = 256 * 1024;
+    if prefix.is_empty() || total_size == 0 || total_size > 256 * 1024 * 1024 {
+        return None;
+    }
+    let prefix = &prefix[..prefix.len().min(MAX_PREFIX_BYTES)];
+    let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+    let mut meta = ParsedAudioMeta::default();
+    if ext == "flac" || prefix.starts_with(b"fLaC") {
+        let mut cursor = std::io::Cursor::new(prefix);
+        meta = parse_flac_reader(&mut cursor, total_size);
+    } else if matches!(ext.as_str(), "mp3" | "aac")
+        || prefix.starts_with(b"ID3")
+        || prefix.starts_with(&[0xFF])
+    {
+        let mut audio_start = 0usize;
+        if prefix.len() >= 10 && &prefix[..3] == b"ID3" {
+            let tag_size = decode_synchsafe_u32([prefix[6], prefix[7], prefix[8], prefix[9]]) as usize;
+            audio_start = 10usize.saturating_add(tag_size);
+            if audio_start > prefix.len() {
+                return None;
+            }
+            // The existing tag parser also catches malformed frame data before duration scanning.
+            let _ = parse_id3v2_bytes(&prefix[..audio_start], &mut meta);
+        }
+        let audio_bytes = total_size.saturating_sub(audio_start as u64);
+        inspect_mp3_audio_stream(&prefix[audio_start..], audio_bytes, &mut meta);
+    } else {
+        return None;
+    }
+    (meta.duration_sec.is_finite() && meta.duration_sec > 0.0).then_some(meta.duration_sec)
+}
+
 /// Extracts real embedded tags (ID3v2/ID3v1, FLAC Vorbis/STREAMINFO, MP4/M4A `ilst`/`mvhd`,
 /// WAV `fmt `/`data`/`LIST/INFO`/`ID3`, AIFF `COMM`/`ID3`, Ogg/Opus), duration, artwork URL,
 /// and audio traits from a local audio file, falling back cleanly to filename parsing.
@@ -4834,6 +4874,28 @@ mod tests {
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn duration_prefix_reads_flac_streaminfo_and_mp3_vbr_headers() {
+        let mut flac = b"fLaC".to_vec();
+        let sample_rate = 96_000u64;
+        let total_samples = sample_rate * 180;
+        let packed = (sample_rate << 44) | (1u64 << 41) | (23u64 << 36) | total_samples;
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+        flac.extend_from_slice(&[0x80, 0, 0, 34]);
+        flac.extend_from_slice(&streaminfo);
+        assert_eq!(audio_duration_from_prefix(&flac, 1_000_000, "flac"), Some(180.0));
+
+        let mut mp3 = vec![0u8; 417];
+        mp3[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        mp3[36..40].copy_from_slice(b"Xing");
+        mp3[40..44].copy_from_slice(&1u32.to_be_bytes());
+        mp3[44..48].copy_from_slice(&1000u32.to_be_bytes());
+        let duration = audio_duration_from_prefix(&mp3, 1_000_000, "mp3").unwrap();
+        assert!((duration - 26.1224).abs() < 0.05);
+        assert_eq!(audio_duration_from_prefix(&mp3, 0, "mp3"), None);
     }
 
     fn fake_png_bytes() -> Vec<u8> {

@@ -6,6 +6,7 @@ use crate::backends::{
     PlayHistoryEntry, ResolvedAudioStream, ShelfMoreTarget,
 };
 use crate::listen_together::md5_hex;
+use crate::sources::auto_fallback::{NativePlaybackResolution, NativePlaybackStatus};
 use once_cell::sync::Lazy;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
@@ -5997,6 +5998,38 @@ pub async fn resolve_audio_stream_with_opts(
     cookie: Option<&str>,
     opts: BiliStreamResolveOpts,
 ) -> Result<ResolvedAudioStream, String> {
+    let resolution = resolve_audio_stream_with_opts_classified(track_id, cookie, opts).await;
+    match (resolution.status, resolution.stream) {
+        (NativePlaybackStatus::Complete, Some(stream)) => Ok(stream),
+        (NativePlaybackStatus::Uncertain(reason) | NativePlaybackStatus::Restricted(reason)
+        | NativePlaybackStatus::OtherError(reason), _) => Err(reason),
+        (NativePlaybackStatus::Complete, None) => Err("B 站未返回可播放音频".to_string()),
+    }
+}
+
+pub async fn resolve_audio_stream_with_opts_classified(
+    track_id: &str,
+    cookie: Option<&str>,
+    opts: BiliStreamResolveOpts,
+) -> NativePlaybackResolution {
+    classify_bili_audio_result(resolve_audio_stream_with_opts_inner(track_id, cookie, opts).await)
+}
+
+fn classify_bili_audio_result(
+    result: Result<ResolvedAudioStream, String>,
+) -> NativePlaybackResolution {
+    match result {
+        Ok(stream) => NativePlaybackResolution::complete(stream),
+        Err(reason) if reason.contains("(-403)") => NativePlaybackResolution::uncertain(reason),
+        Err(reason) => NativePlaybackResolution::other_error(reason),
+    }
+}
+
+async fn resolve_audio_stream_with_opts_inner(
+    track_id: &str,
+    cookie: Option<&str>,
+    opts: BiliStreamResolveOpts,
+) -> Result<ResolvedAudioStream, String> {
     let (raw_vid, cid_opt) = parse_track_id_bvid_cid(track_id)?;
     let (bvid, cid) = resolve_bvid_and_cid(&raw_vid, cid_opt, cookie).await?;
     let qlt = opts.quality.preferred_dash_id().to_string();
@@ -6013,18 +6046,24 @@ pub async fn resolve_audio_stream_with_opts(
         ("try_look", "1".to_string()),
     ];
 
-    let mut playurl_json = bili_get_wbi_json(
+    let (mut playurl_json, wbi_error) = match bili_get_wbi_json(
         "https://api.bilibili.com/x/player/wbi/playurl",
         &params,
         cookie,
     )
-    .await
-    .ok();
+    .await {
+        Ok(value) => (Some(value), None),
+        Err(reason) => (None, Some(reason)),
+    };
 
     let mut candidates = playurl_json
         .as_ref()
         .map(extract_dash_audio_candidates)
         .unwrap_or_default();
+    let wbi_restricted_uncertain = playurl_json
+        .as_ref()
+        .and_then(|json| json.get("code").and_then(Value::as_i64))
+        == Some(-403) || wbi_error.as_deref().is_some_and(|reason| reason.contains("(-403)"));
 
     // Fallback to unsigned playurl endpoint if WBI endpoint returned empty DASH audio
     if candidates.is_empty() {
@@ -6032,7 +6071,13 @@ pub async fn resolve_audio_stream_with_opts(
             "https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&fnval=4048&fnver=0&fourk=1&qn=80&qlt={qlt}&voice_balance=1&try_look=1",
             utf8_percent_encode(&bvid, RFC3986_ENCODE_SET)
         );
-        let fb_json = bili_get_json(&fallback_url, cookie).await?;
+        let fb_json = match bili_get_json(&fallback_url, cookie).await {
+            Ok(json) => json,
+            Err(reason) if wbi_restricted_uncertain => {
+                return Err(format!("获取 B 站音频流失败 (-403): {reason}"));
+            }
+            Err(reason) => return Err(reason),
+        };
         let fb_code = fb_json.get("code").and_then(Value::as_i64).unwrap_or(0);
         if fb_code != 0 {
             let msg = fb_json
@@ -6052,7 +6097,11 @@ pub async fn resolve_audio_stream_with_opts(
             .as_ref()
             .and_then(|j| j.get("message").and_then(Value::as_str))
             .unwrap_or("无可用纯音频 DASH 流");
-        return Err(format!("稿件 {bvid} 未返回纯音频流（{api_msg}）"));
+        return if wbi_restricted_uncertain {
+            Err(format!("获取 B 站音频流失败 (-403): 稿件 {bvid} 未返回纯音频流（{api_msg}）"))
+        } else {
+            Err(format!("稿件 {bvid} 未返回纯音频流（{api_msg}）"))
+        };
     };
 
     let (loudness_lufs, gain_db) = playurl_json
@@ -6373,6 +6422,22 @@ pub async fn fetch_subtitle_lrc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bili_403_is_uncertain_and_other_errors_are_not_restrictions() {
+        assert!(matches!(
+            classify_bili_audio_result(Err("获取 B 站音频流失败 (-403): 访问受限".to_string())).status,
+            NativePlaybackStatus::Uncertain(_)
+        ));
+        assert!(matches!(
+            classify_bili_audio_result(Err("获取 B 站音频流失败 (-101): 登录失效".to_string())).status,
+            NativePlaybackStatus::OtherError(_)
+        ));
+        assert!(matches!(
+            classify_bili_audio_result(Ok(ResolvedAudioStream::default())).status,
+            NativePlaybackStatus::Complete
+        ));
+    }
     use serde_json::json;
 
     #[test]

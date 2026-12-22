@@ -169,7 +169,22 @@ globalThis.__auralis = (() => {
     if(!nativeSource) throw new Error('Native source must call auralis.register');
     for(const action of nativeActions) if(typeof nativeSource[action]==='function') capabilities.add(action);
     if(!capabilities.size) throw new Error('Native source exports no supported capabilities');
-    return {...header,id:nativeSource.id||'',name:String(nativeSource.name||header.name),version:String(nativeSource.version||header.version),description:String(nativeSource.description||header.description||''),kind,platforms:{native:{name:String(nativeSource.name||header.name),actions:[...capabilities],qualitys:[]}},capabilities:[...capabilities],domains:Array.isArray(nativeSource.domains)?nativeSource.domains:[]};
+    if(nativeSource.platforms===undefined) {
+      platforms.native={name:String(nativeSource.name||header.name),actions:[...capabilities],qualitys:[]};
+    } else {
+      const declared=nativeSource.platforms;
+      if(!declared || typeof declared!=='object' || Array.isArray(declared)) throw new Error('Native platforms must be an object');
+      const entries=Object.entries(declared);
+      if(!entries.length || entries.length>24) throw new Error('Native platform declaration exceeds limits');
+      for(const [key,item] of entries) {
+        if(!/^[A-Za-z0-9_-]{1,32}$/.test(key) || !item || typeof item!=='object' || Array.isArray(item)) throw new Error('Invalid native platform declaration');
+        if(!Array.isArray(item.actions) || item.actions.length>32 || item.actions.some(action=>typeof action!=='string'||action.length>64||!capabilities.has(action))) throw new Error('Native platform actions must name exported capabilities');
+        const qualitys=item.qualitys===undefined?[]:item.qualitys;
+        if(!Array.isArray(qualitys) || qualitys.length>32 || qualitys.some(quality=>typeof quality!=='string'||quality.length>64)) throw new Error('Invalid native platform quality declaration');
+        Object.defineProperty(platforms,key,{value:{name:String(item.name||key),actions:[...new Set(item.actions)],qualitys:[...qualitys]},enumerable:true});
+      }
+    }
+    return {...header,id:nativeSource.id||'',name:String(nativeSource.name||header.name),version:String(nativeSource.version||header.version),description:String(nativeSource.description||header.description||''),kind,platforms,capabilities:[...capabilities],domains:Array.isArray(nativeSource.domains)?nativeSource.domains:[]};
   };
   let pendingOperation, pendingParams;
   const launch = () => {

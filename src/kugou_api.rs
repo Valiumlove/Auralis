@@ -6,6 +6,7 @@
 use crate::am_agent::AgentTrackInput;
 use crate::backends::{HomePageData, HomeSection, HomeSectionLayout, PlatformCard, PlatformDetail, ResolvedAudioStream, ShelfMoreTarget};
 use crate::lyrics::{self, ParsedLyrics};
+use crate::sources::auto_fallback::{NativePlaybackResolution, NativePlaybackStatus};
 use once_cell::sync::Lazy;
 use reqwest::{header, Client};
 use serde_json::Value;
@@ -100,6 +101,15 @@ fn html_text(raw: &str) -> String {
     raw.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 
+fn explicit_catalogue_flag(value: &Value, fields: &[&str]) -> bool {
+    fields.iter().any(|field| match value.get(*field) {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_i64() == Some(1),
+        Some(Value::String(flag)) => matches!(flag.trim(), "1" | "true"),
+        _ => false,
+    })
+}
+
 fn parse_song(value: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInput> {
     let hash = normalized_hash(&text(value, &["hash", "Hash", "HASH", "hash_128"])).ok()?;
     let file = text(value, &["filename", "FileName", "fileName"]);
@@ -121,9 +131,14 @@ fn parse_song(value: &Value, fallback_art: Option<&str>) -> Option<AgentTrackInp
         if cache.len() >= 4096 { cache.clear(); }
         cache.insert(hash.clone(), SongMetadata { duration_sec, album_id: text(value, &["album_id", "albumid", "albumId"]) });
     }
+    // Preserve only unambiguous catalogue flags. Numeric privilege/pay_type
+    // values are not mapped without verified response samples.
+    let mut audio_traits = Vec::new();
+    if explicit_catalogue_flag(value, &["is_vip", "isVip", "is_pay"]) { audio_traits.push("vip".to_string()); }
+    if explicit_catalogue_flag(value, &["is_trial", "isTrial"]) { audio_traits.push("kg:trial".to_string()); }
     Some(AgentTrackInput { id: format!("kg:{hash}"), catalog_id: None, kind: Some("kg-song".to_string()),
         name: html_text(&name), artist_name: html_text(&artist), album_name: html_text(&text(value, &["album_name", "albumName"])),
-        duration_sec, artwork_url: cover, audio_traits: Vec::new() })
+        duration_sec, artwork_url: cover, audio_traits })
 }
 
 fn song_card(track: &AgentTrackInput) -> PlatformCard {
@@ -279,12 +294,17 @@ pub async fn fetch_container_detail(kind: &str, id: &str, cookie: Option<&str>) 
 }
 
 async fn song_info(hash: &str, cookie: Option<&str>) -> Result<Value, String> {
+    let value = song_info_raw(hash, cookie).await?;
+    validate_song_info(&value, hash)?;
+    Ok(value)
+}
+
+async fn song_info_raw(hash: &str, cookie: Option<&str>) -> Result<Value, String> {
     let mut url = endpoint("https://m.kugou.com/app/i/getSongInfo.php")?;
     url.query_pairs_mut().append_pair("cmd", "playInfo").append_pair("hash", hash);
     let album_id = SONG_METADATA.read().ok().and_then(|c| c.get(hash).map(|m| m.album_id.clone())).unwrap_or_default();
     if !album_id.is_empty() && album_id.bytes().all(|b| b.is_ascii_digit()) { url.query_pairs_mut().append_pair("album_id", &album_id); }
     let value = get_json(url, cookie).await?;
-    validate_song_info(&value, hash)?;
     Ok(value)
 }
 
@@ -298,10 +318,76 @@ fn validate_song_info(value: &Value, hash: &str) -> Result<(), String> {
 }
 
 pub async fn resolve_song_stream(id: &str, cookie: Option<&str>) -> Result<ResolvedAudioStream, String> {
-    let hash = normalized_hash(id)?;
-    let value = song_info(&hash, cookie).await?;
+    let resolution = resolve_song_stream_classified(id, cookie).await;
+    match (resolution.status, resolution.stream) {
+        (NativePlaybackStatus::Complete, Some(stream))
+        | (NativePlaybackStatus::Restricted(_), Some(stream)) => Ok(stream),
+        (NativePlaybackStatus::Restricted(reason) | NativePlaybackStatus::Uncertain(reason)
+        | NativePlaybackStatus::OtherError(reason), _) => Err(reason),
+        (NativePlaybackStatus::Complete, None) => Err("酷狗未返回可播放音频".to_string()),
+    }
+}
+
+pub async fn resolve_song_stream_classified(
+    id: &str,
+    cookie: Option<&str>,
+) -> NativePlaybackResolution {
+    let hash = match normalized_hash(id) {
+        Ok(hash) => hash,
+        Err(reason) => return NativePlaybackResolution::other_error(reason),
+    };
     let expected = SONG_METADATA.read().ok().and_then(|c| c.get(&hash).map(|m| m.duration_sec)).unwrap_or(0.0);
-    parse_stream_response(&value, expected)
+    resolve_song_stream_classified_with_duration(id, cookie, expected).await
+}
+
+pub async fn resolve_song_stream_classified_with_duration(
+    id: &str,
+    cookie: Option<&str>,
+    expected_duration_sec: f64,
+) -> NativePlaybackResolution {
+    let hash = match normalized_hash(id) {
+        Ok(hash) => hash,
+        Err(reason) => return NativePlaybackResolution::other_error(reason),
+    };
+    let value = match song_info_raw(&hash, cookie).await {
+        Ok(value) => value,
+        Err(reason) => return NativePlaybackResolution::other_error(reason),
+    };
+    classify_kugou_song_info(&value, &hash, expected_duration_sec.max(0.0))
+}
+
+fn classify_kugou_song_info(value: &Value, hash: &str, expected: f64) -> NativePlaybackResolution {
+    let Some(status) = value["status"].as_i64() else {
+        return NativePlaybackResolution::other_error("酷狗播放响应缺少有效状态码，未判定为受限");
+    };
+    if status != 1 {
+        return NativePlaybackResolution::uncertain(
+            "酷狗播放状态未确认 (status != 1)，默认不触发自动换源",
+        );
+    }
+    if let Err(reason) = validate_song_info(value, hash) {
+        return NativePlaybackResolution::other_error(reason);
+    }
+    classify_kugou_response(value, expected)
+}
+
+fn classify_kugou_response(value: &Value, expected: f64) -> NativePlaybackResolution {
+    let duration_restriction = {
+        let actual = number(value, &["timeLength"]).unwrap_or(0.0);
+        let expected = expected.max(number(&value["extra"], &["128timelength"]).unwrap_or(0.0) / 1000.0);
+        expected > 0.0 && actual > 0.0 && actual + 2.0 < expected
+    };
+    let explicit_trial = value["is_trial"].as_bool().unwrap_or(false);
+    let restricted = explicit_trial || duration_restriction;
+    match parse_stream_response(value, expected) {
+        Ok(stream) if stream.is_trial => NativePlaybackResolution::restricted(
+            "酷狗仅返回试听或不完整音频",
+            Some(stream),
+        ),
+        Ok(stream) => NativePlaybackResolution::complete(stream),
+        Err(reason) if restricted => NativePlaybackResolution::restricted(reason, None),
+        Err(reason) => NativePlaybackResolution::other_error(reason),
+    }
 }
 
 fn parse_stream_response(value: &Value, expected: f64) -> Result<ResolvedAudioStream, String> {
@@ -312,10 +398,7 @@ fn parse_stream_response(value: &Value, expected: f64) -> Result<ResolvedAudioSt
         || !url.username().is_empty() || url.password().is_some() { return Err("酷狗返回了不支持的播放地址".to_string()); }
     let actual = number(&value, &["timeLength"]).unwrap_or(0.0);
     let expected = expected.max(number(&value["extra"], &["128timelength"]).unwrap_or(0.0) / 1000.0);
-    let full_size = number(&value["extra"], &["128filesize"]).unwrap_or(0.0);
-    let size = number(&value, &["fileSize"]).unwrap_or(0.0);
-    let is_trial = value["is_trial"].as_bool().unwrap_or(false) || (expected > 0.0 && actual > 0.0 && actual + 2.0 < expected)
-        || (full_size > 0.0 && size > 0.0 && size < full_size * 0.8);
+    let is_trial = value["is_trial"].as_bool().unwrap_or(false) || (expected > 0.0 && actual > 0.0 && actual + 2.0 < expected);
     let bitrate = number(&value, &["bitRate"]).unwrap_or(128.0).max(0.0) as u32;
     let file_ext = match text(&value, &["extName"]).to_ascii_lowercase().as_str() { "flac" => "flac", "aac" | "m4a" => "m4a", _ => "mp3" }.to_string();
     Ok(ResolvedAudioStream { url: url.to_string(), referer: REFERER.to_owned(), cookie: None,
@@ -349,6 +432,24 @@ mod tests {
         assert_eq!(desktop.duration_sec,191.0);
         assert!(parse_song(&json!({"hash":"invalid","filename":"bad"}),None).is_none());
         assert!(normalized_hash("kg:../../secret").is_err()); assert!(numeric_id("1?token=x").is_err());
+    }
+
+    #[test]
+    fn kugou_catalogue_preserves_only_explicit_vip_and_trial_flags() {
+        let free = json!({"hash":"0123456789abcdef0123456789abcdef","filename":"Artist - Song","duration":191});
+        assert!(parse_song(&free, None).unwrap().audio_traits.is_empty());
+        for (field, flag) in [("is_vip",json!(true)),("isVip",json!(1)),("is_pay",json!("1"))] {
+            let mut vip = free.clone(); vip[field] = flag;
+            assert_eq!(parse_song(&vip, None).unwrap().audio_traits, vec!["vip"]);
+        }
+        for field in ["is_trial", "isTrial"] {
+            let mut trial = free.clone(); trial[field] = json!(true);
+            assert_eq!(parse_song(&trial, None).unwrap().audio_traits, vec!["kg:trial"]);
+        }
+        let mut unknown = free;
+        unknown["privilege"] = json!(8); unknown["pay_type"] = json!(1);
+        unknown["is_vip"] = json!(false); unknown["is_pay"] = json!(2);
+        assert!(parse_song(&unknown, None).unwrap().audio_traits.is_empty());
     }
 
     #[test]
@@ -405,6 +506,59 @@ mod tests {
         assert!(validate_song_info(&response,hash).is_err());
         response["hash"]=json!(hash); response["status"]=json!(0);
         assert!(validate_song_info(&response,hash).is_err());
+    }
+
+    #[test]
+    fn kugou_auto_fallback_classifies_only_known_restrictions() {
+        let hash="0123456789ABCDEF0123456789ABCDEF";
+        let valid=json!({"status":1,"hash":hash,"ctype":1009,"url":"https://sharefs.kugou.com/song.mp3",
+            "timeLength":191,"fileSize":3062589,"bitRate":128,"extName":"mp3",
+            "extra":{"128filesize":3062589,"128timelength":191000}});
+        assert!(matches!(classify_kugou_song_info(&valid,hash,191.0).status,NativePlaybackStatus::Complete));
+
+        let mut trial=valid.clone(); trial["is_trial"]=json!(true);
+        let restricted=classify_kugou_song_info(&trial,hash,191.0);
+        assert!(matches!(restricted.status,NativePlaybackStatus::Restricted(_)));
+        assert!(restricted.stream.is_some_and(|stream|stream.is_trial));
+
+        let mut short=valid.clone(); short["timeLength"]=json!(188);
+        assert!(matches!(classify_kugou_song_info(&short,hash,191.0).status,NativePlaybackStatus::Restricted(_)));
+
+        let mut unknown=valid.clone(); unknown["status"]=json!(0);
+        assert!(matches!(classify_kugou_song_info(&unknown,hash,191.0).status,NativePlaybackStatus::Uncertain(_)));
+        assert!(matches!(classify_kugou_song_info(&json!({}),hash,191.0).status,NativePlaybackStatus::OtherError(_)));
+        assert!(matches!(classify_kugou_song_info(&json!({"status":"invalid"}),hash,191.0).status,NativePlaybackStatus::OtherError(_)));
+
+        let mut trial_without_url=valid.clone();
+        trial_without_url["is_trial"]=json!(true);
+        trial_without_url["url"]=json!("");
+        let missing_stream=classify_kugou_song_info(&trial_without_url,hash,191.0);
+        assert!(matches!(missing_stream.status,NativePlaybackStatus::Restricted(_)));
+        assert!(missing_stream.stream.is_none());
+    }
+
+    #[test]
+    fn kugou_trial_requires_explicit_flag_or_actual_duration_difference() {
+        let hash="0123456789ABCDEF0123456789ABCDEF";
+        let response=json!({"status":1,"hash":hash,"ctype":1009,"url":"https://sharefs.kugou.com/song.mp3",
+            "timeLength":191,"fileSize":1000000,"bitRate":128,"extName":"mp3",
+            "extra":{"128filesize":3062589,"128timelength":191000}});
+        assert!(!parse_stream_response(&response,191.0).unwrap().is_trial);
+        let classified=classify_kugou_song_info(&response,hash,191.0);
+        assert!(matches!(classified.status,NativePlaybackStatus::Complete));
+        assert!(!classified.stream.unwrap().is_trial);
+        let mut exact_two_seconds=response.clone();
+        exact_two_seconds["timeLength"]=json!(189);
+        assert!(!parse_stream_response(&exact_two_seconds,191.0).unwrap().is_trial);
+        assert!(matches!(classify_kugou_song_info(&exact_two_seconds,hash,191.0).status,NativePlaybackStatus::Complete));
+        let mut more_than_two_seconds=response.clone();
+        more_than_two_seconds["timeLength"]=json!(188.9);
+        assert!(parse_stream_response(&more_than_two_seconds,191.0).unwrap().is_trial);
+        assert!(matches!(classify_kugou_song_info(&more_than_two_seconds,hash,191.0).status,NativePlaybackStatus::Restricted(_)));
+        let mut explicit_trial=response;
+        explicit_trial["is_trial"]=json!(true);
+        assert!(parse_stream_response(&explicit_trial,191.0).unwrap().is_trial);
+        assert!(matches!(classify_kugou_song_info(&explicit_trial,hash,191.0).status,NativePlaybackStatus::Restricted(_)));
     }
 
     #[tokio::test]

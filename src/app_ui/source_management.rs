@@ -1,5 +1,6 @@
 //! Native source management; draw paths never run scripts or perform disk/network I/O.
 use super::*;
+use crate::sources::auto_fallback::AutoFallbackSettings;
 use crate::sources::{InstalledSource, SourceManager};
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -15,10 +16,11 @@ pub enum SourceUiAction {
     Test(String),
     Update(String),
     Delete(String),
+    SaveAutoFallback(AutoFallbackSettings),
 }
 
 struct SourceUiResult {
-    snapshot: Result<(Vec<InstalledSource>, Option<String>), String>,
+    snapshot: Result<(Vec<InstalledSource>, Option<String>, AutoFallbackSettings), String>,
     message: Result<String, String>,
 }
 
@@ -26,6 +28,7 @@ struct SourceUiResult {
 pub(super) struct SourceUiState {
     installed: Vec<InstalledSource>,
     active: Option<String>,
+    auto_fallback: AutoFallbackSettings,
     expanded: Option<String>,
     loaded: bool,
     busy: bool,
@@ -43,6 +46,9 @@ impl AppUi {
     /// Display the content source independently from the reused native audio engine.
     /// This reads the UI snapshot only; painting never opens the source repository.
     pub(super) fn plugin_playback_source_label(&self) -> Option<String> {
+        if let Some(label) = self.smtc.audio_quality.as_deref().filter(|value| value.starts_with("来源:")) {
+            return Some(label.split(" · ").next().unwrap_or(label).to_string());
+        }
         let id = self.smtc.adam_id.as_deref()?.strip_prefix("plugin:")?.split(':').next()?;
         let name = self.source_ui.installed.iter().find(|source| source.id == id)
             .map(|source| source.metadata.name.trim()).filter(|name| !name.is_empty());
@@ -108,7 +114,7 @@ impl AppUi {
                 self.source_ui.busy = false;
                 self.source_ui.loaded = true;
                 match result.snapshot {
-                    Ok((installed, active)) => {
+                    Ok((installed, active, auto_fallback)) => {
                         let changed_source = self.source_ui.active != active
                             || self.source_ui.installed.iter().map(|s| (&s.id, &s.revision, s.enabled))
                                 .ne(installed.iter().map(|s| (&s.id, &s.revision, s.enabled)));
@@ -118,6 +124,7 @@ impl AppUi {
                         }
                         self.source_ui.installed = installed;
                         self.source_ui.active = active;
+                        self.source_ui.auto_fallback = auto_fallback;
                         self.source_ui.error = result.message.is_err();
                         self.source_ui.status = result.message.unwrap_or_else(|e| e);
                     }
@@ -154,7 +161,8 @@ impl AppUi {
             let result = match SourceManager::global() {
                 Ok(manager) => {
                     let message = operation(manager.clone());
-                    let snapshot = manager.list().and_then(|list| manager.active().map(|active| (list, active)));
+                    let snapshot = manager.list().and_then(|list| manager.active().map(|active| (list, active)))
+                        .and_then(|(list, active)| manager.auto_fallback_settings().map(|settings| (list, active, settings)));
                     SourceUiResult { snapshot, message }
                 }
                 Err(error) => SourceUiResult { snapshot: Err(error.clone()), message: Err(error) },
@@ -225,6 +233,10 @@ impl AppUi {
                     Ok("音源已删除，收藏和播放列表保持不变".to_string())
                 });
             }
+            SourceUiAction::SaveAutoFallback(settings) => self.start_source_task(move |manager| {
+                manager.set_auto_fallback_settings(settings)?;
+                Ok("自动换源设置已保存".to_string())
+            }),
         }
     }
 
@@ -248,7 +260,8 @@ impl AppUi {
                     },
                     _ => Ok("已取消安装或更新".to_string()),
                 };
-                let snapshot = manager.list().and_then(|list| manager.active().map(|active| (list, active)));
+                let snapshot = manager.list().and_then(|list| manager.active().map(|active| (list, active)))
+                    .and_then(|(list, active)| manager.auto_fallback_settings().map(|settings| (list, active, settings)));
                 Ok::<_, String>(SourceUiResult { snapshot, message })
             })();
             let event = result.unwrap_or_else(|error| SourceUiResult { snapshot: Err(error.clone()), message: Err(error) });
@@ -264,6 +277,8 @@ impl AppUi {
         let header_h = 64.0 + header_height;
         let url_h = if w < 360.0 { 104.0 } else { 70.0 };
         let mut card_h = header_h + if self.source_ui.url_open { url_h } else { 0.0 };
+        let fallback_h = auto_fallback_settings_height(&self.source_ui.auto_fallback, &rows);
+        card_h += fallback_h;
         for source in &rows {
             let row_h = 68.0 + controls_height + source_quality_layout(source, w).1;
             card_h += row_h + if self.source_ui.expanded.as_ref() == Some(&source.id) { source_detail_layout(source, w).1 } else { 0.0 };
@@ -298,6 +313,8 @@ impl AppUi {
             self.draw_ipad_pill_btn(r, RectF::new(x+w-98.0, install_y, 80.0, 30.0), "安装", Some(r.theme().mix_color(Color::rgb(10,132,255), Theme::light().accent)), false, install);
             row_y += url_h;
         }
+        self.draw_auto_fallback_settings(r, x, row_y, w, &rows);
+        row_y += fallback_h;
         for source in &rows {
             Self::draw_ipad_divider(r, x, w, row_y);
             let (quality_summary, quality_h) = source_quality_layout(source, w);
@@ -328,6 +345,99 @@ impl AppUi {
         Self::draw_ipad_section_footer(r,x,cy+card_h,w,"第三方音源为不可信脚本。请仅安装可信来源；安装和更新前需要确认。",42.0);
         y + total
     }
+
+    fn draw_auto_fallback_settings(&mut self, r: &mut D2DRenderer, x: f32, y: f32, w: f32, sources: &[InstalledSource]) {
+        let settings = self.source_ui.auto_fallback.clone();
+        let row_h = 42.0;
+        Self::draw_ipad_divider(r, x, w, y);
+        r.draw_text("自动换源补全", RectF::new(x + 18.0, y + 4.0, w - 36.0, 28.0), 13.0, 600, r.theme().text_primary, TextAlign::Left, false, false);
+        let mut ry = y + 34.0;
+
+        let mut changed = settings.clone();
+        changed.enabled = !settings.enabled;
+        self.draw_ipad_toggle_row(r, RectF::new(x, ry, w, row_h), 910, "启用自动换源补全", "默认关闭；只在原平台结果受限时尝试", settings.enabled, UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(changed)));
+        ry += row_h;
+        Self::draw_ipad_divider(r, x, w, ry);
+
+        for (key, title, animation_id) in [("netease", "网易云音乐", 911_u64), ("qqmusic", "QQ 音乐", 912), ("kugou", "酷狗音乐", 913)] {
+            let mut changed = settings.clone();
+            let on = changed.enabled_backends.iter().any(|backend| backend == key);
+            if on { changed.enabled_backends.retain(|backend| backend != key); } else { changed.enabled_backends.push(key.to_string()); }
+            self.draw_ipad_toggle_row(r, RectF::new(x, ry, w, row_h), animation_id, title, "允许此平台在受限时使用已启用音源", on, UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(changed)));
+            ry += row_h;
+            Self::draw_ipad_divider(r, x, w, ry);
+        }
+
+        let mut changed = settings.clone();
+        changed.include_kugou_uncertain = !settings.include_kugou_uncertain;
+        self.draw_ipad_toggle_row(r, RectF::new(x, ry, w, row_h), 914, "包含酷狗不确定的限制结果", "只对酷狗生效；其他不确定结果不换源", settings.include_kugou_uncertain, UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(changed)));
+        ry += row_h;
+        Self::draw_ipad_divider(r, x, w, ry);
+
+        let quality = fallback_quality_label(&settings.preferred_quality);
+        let mut next = settings.clone();
+        next.preferred_quality = next_fallback_quality(&settings.preferred_quality).to_string();
+        r.draw_text(&format!("首选音质：{quality}"), RectF::new(x + 18.0, ry, (w - 128.0).max(80.0), row_h), 12.5, 400, r.theme().text_primary, TextAlign::Left, true, false);
+        let change = if self.source_ui.busy { None } else { Some(UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(next))) };
+        self.draw_ipad_pill_btn(r, RectF::new(x + w - 100.0, ry + 7.0, 82.0, 28.0), "切换", None, false, change);
+        ry += row_h;
+        Self::draw_ipad_divider(r, x, w, ry);
+
+        r.draw_text("音源优先级（仅启用的自定义音源）", RectF::new(x + 18.0, ry, w - 36.0, 26.0), 11.8, 500, r.theme().text_muted, TextAlign::Left, false, false);
+        ry += 27.0;
+        let priority = fallback_source_priority(&settings, sources);
+        if priority.is_empty() {
+            r.draw_text("没有已启用的自定义音源", RectF::new(x + 18.0, ry, w - 36.0, 30.0), 11.8, 400, r.theme().text_muted, TextAlign::Left, false, false);
+            ry += 30.0;
+        } else {
+            for (index, id) in priority.iter().enumerate() {
+                let name = sources.iter().find(|source| source.id == *id).map(|source| source.metadata.name.as_str()).unwrap_or(id);
+                r.draw_text(&format!("{}. {name}", index + 1), RectF::new(x + 18.0, ry, (w - 124.0).max(50.0), 34.0), 11.8, 400, r.theme().text_primary, TextAlign::Left, true, false);
+                let up = (index > 0).then(|| {
+                    let mut changed = settings.clone();
+                    changed.source_priority = priority.clone();
+                    changed.source_priority.swap(index, index - 1);
+                    UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(changed))
+                });
+                let down = (index + 1 < priority.len()).then(|| {
+                    let mut changed = settings.clone();
+                    changed.source_priority = priority.clone();
+                    changed.source_priority.swap(index, index + 1);
+                    UiAction::SourceManagement(SourceUiAction::SaveAutoFallback(changed))
+                });
+                let up_w = 36.0;
+                let down_w = 36.0;
+                self.draw_ipad_pill_btn(r, RectF::new(x + w - 18.0 - up_w - down_w - 7.0, ry + 3.0, up_w, 27.0), "↑", None, false, if self.source_ui.busy { None } else { up });
+                self.draw_ipad_pill_btn(r, RectF::new(x + w - 18.0 - down_w, ry + 3.0, down_w, 27.0), "↓", None, false, if self.source_ui.busy { None } else { down });
+                ry += 36.0;
+            }
+        }
+        r.draw_text("软件不提供音源，使用者自行承担责任。", RectF::new(x + 18.0, ry + 2.0, w - 36.0, 30.0), 10.8, 400, r.theme().text_muted, TextAlign::Left, false, true);
+    }
+}
+
+fn auto_fallback_settings_height(settings: &AutoFallbackSettings, sources: &[InstalledSource]) -> f32 {
+    let source_count = fallback_source_priority(settings, sources).len();
+    34.0 + 42.0 * 6.0 + 27.0 + if source_count == 0 { 30.0 } else { source_count as f32 * 36.0 } + 34.0
+}
+
+fn fallback_source_priority(settings: &AutoFallbackSettings, sources: &[InstalledSource]) -> Vec<String> {
+    let mut ordered = Vec::new();
+    for id in &settings.source_priority {
+        if sources.iter().any(|source| source.enabled && source.id == *id) && !ordered.contains(id) { ordered.push(id.clone()); }
+    }
+    for source in sources.iter().filter(|source| source.enabled) {
+        if !ordered.contains(&source.id) { ordered.push(source.id.clone()); }
+    }
+    ordered
+}
+
+fn fallback_quality_label(quality: &str) -> &'static str {
+    match quality { "128k" => "标准 128k", "flac" => "无损", "flac24bit" => "Hi-Res 无损", _ => "高品质 320k" }
+}
+
+fn next_fallback_quality(quality: &str) -> &'static str {
+    match quality { "128k" => "320k", "320k" => "flac", "flac" => "flac24bit", _ => "128k" }
 }
 
 fn source_quality_layout(source: &InstalledSource, width: f32) -> (String, f32) {
@@ -456,6 +566,17 @@ mod tests {
     }
 
     #[test]
+    fn fallback_source_label_keeps_native_track_identity() {
+        let mut ui = editor();
+        ui.smtc.adam_id = Some("ne:42".into());
+        ui.smtc.audio_quality = Some("来源:测试音源 · 320k".into());
+        assert_eq!(ui.plugin_playback_source_label().as_deref(), Some("来源:测试音源"));
+        assert_eq!(ui.smtc.adam_id.as_deref(), Some("ne:42"));
+        ui.smtc.audio_quality = Some("320k".into());
+        assert_eq!(ui.plugin_playback_source_label(), None);
+    }
+
+    #[test]
     fn source_url_paste_precedes_account_cookie_detection() {
         let mut ui = editor();
         let old_backend = ui.settings.playback_backend;
@@ -521,7 +642,7 @@ mod tests {
         ui.source_ui.receiver = Some(receiver);
         ui.execute_source_action(SourceUiAction::Refresh);
         sender.send(SourceUiResult {
-            snapshot: Ok((vec![], None)),
+            snapshot: Ok((vec![], None, AutoFallbackSettings::default())),
             message: Ok("existing worker completed".to_string()),
         }).unwrap();
         assert!(ui.poll_source_ui());
@@ -585,5 +706,36 @@ mod tests {
         let (text, height) = source_quality_layout(&source, 260.0);
         assert_eq!(text, "未声明可播放平台音质");
         assert_eq!(height, 22.0);
+    }
+
+    #[test]
+    fn automatic_fallback_settings_default_to_opt_in_off() {
+        let settings = AutoFallbackSettings::default();
+        assert!(!settings.enabled);
+        assert!(settings.enabled_backends.is_empty());
+        assert!(!settings.include_kugou_uncertain);
+        assert!(settings.source_priority.is_empty());
+        assert_eq!(settings.preferred_quality, "320k");
+    }
+
+    #[test]
+    fn fallback_quality_picker_cycles_supported_tiers() {
+        assert_eq!(next_fallback_quality("128k"), "320k");
+        assert_eq!(next_fallback_quality("320k"), "flac");
+        assert_eq!(next_fallback_quality("flac"), "flac24bit");
+        assert_eq!(next_fallback_quality("flac24bit"), "128k");
+    }
+
+    #[test]
+    fn fallback_priority_preserves_user_order_and_skips_disabled_sources() {
+        let source = |id: &str, enabled: bool| serde_json::from_value(serde_json::json!({
+            "id": id,
+            "metadata": {"name": id, "version": "1", "kind": "lx"},
+            "enabled": enabled, "origin": null, "last_error": null,
+            "revision": "fixture", "installed_at": 0, "updated_at": 0
+        })).unwrap();
+        let sources = vec![source("first", true), source("disabled", false), source("last", true)];
+        let settings = AutoFallbackSettings { source_priority: vec!["last".into()], ..Default::default() };
+        assert_eq!(fallback_source_priority(&settings, &sources), vec!["last", "first"]);
     }
 }

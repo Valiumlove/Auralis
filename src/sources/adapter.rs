@@ -201,6 +201,42 @@ impl SourceAdapter {
         Ok(path)
     }
 
+    pub fn cache_fallback_stream_with_manager(manager:&SourceManager,source_id:&str,platform:&str,song_id:&str,stream:&ResolvedAudioStream,quality:&str)->Result<std::path::PathBuf,String>{
+        Self::cache_fallback_stream_with_manager_and_cancel(manager,source_id,platform,song_id,stream,quality,std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    pub fn cache_fallback_stream_with_manager_and_cancel(manager:&SourceManager,source_id:&str,platform:&str,song_id:&str,stream:&ResolvedAudioStream,quality:&str,cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>)->Result<std::path::PathBuf,String>{
+        let before=manager.get(source_id)?;
+        if !before.enabled{return Err("音源已禁用，不能播放".into());}
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+        let key=fallback_audio_cache_key(platform,song_id,source_id,&before.revision,quality);
+        let path=super::broker::download_media_with_cancel(stream,&key,cancelled.clone())?;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+        let after=manager.get(source_id)?;
+        if !after.enabled||after.revision!=before.revision{return Err("音源在媒体下载期间已禁用或更新，请重试".into());}
+        Ok(path)
+    }
+
+    pub fn probe_fallback_stream(manager:&SourceManager,source_id:&str,track:&super::auto_fallback::FallbackTrack,stream:&ResolvedAudioStream,_quality:&str,timeout:std::time::Duration,cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>)->Result<(),String>{
+        let deadline=std::time::Instant::now()+timeout;
+        let before=manager.get(source_id)?;
+        if !before.enabled{return Err("音源已禁用".into());}
+        let remaining=fallback_validation_remaining(deadline)?;
+        if let Some(actual_duration)=super::broker::probe_media(stream,remaining,cancelled.clone())? {
+            if track.duration_sec>0.0&&(actual_duration-track.duration_sec).abs()>3.0 {
+                return Err("实际音频时长不匹配，可能为试听片段".into());
+            }
+        }
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+        let after=manager.get(source_id)?;
+        if !after.enabled||after.revision!=before.revision{return Err("音源在媒体探测期间已禁用或更新".into());}
+        Ok(())
+    }
+
+    pub fn validate_cached_fallback_path(path:&std::path::Path,expected_duration_sec:f64,cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>)->Result<(),String>{
+        validate_cached_fallback_audio(path,expected_duration_sec,std::time::Instant::now()+std::time::Duration::from_secs(90),cancelled)
+    }
+
     pub fn fetch_cover_bytes(artwork_key: &str) -> Result<Vec<u8>, String> {
         let manager = SourceManager::global()?;
         Self::fetch_cover_bytes_with_manager(&manager, artwork_key)
@@ -324,6 +360,17 @@ impl SourceAdapter {
             extra_headers: headers, ..Default::default() })
     }
 
+    pub fn fallback_candidate_from_result(result:&Value) -> Result<super::auto_fallback::FallbackCandidate,String> {
+        let data=result.get("data").filter(|v|v.is_object()||v.is_string()).unwrap_or(result);
+        let mut stream=Self::stream_from_result(result)?;
+        let is_trial=[data,result,data.get("info").unwrap_or(&Value::Null)].into_iter().any(|value|
+            ["is_trial","isTrial","trial","freeTrial"].into_iter().any(|key|value.get(key).is_some_and(truthy_flag)));
+        stream.is_trial=is_trial;
+        let duration_sec=[data,data.get("info").unwrap_or(&Value::Null),data.get("song").unwrap_or(&Value::Null),result]
+            .into_iter().find_map(duration_from_object);
+        Ok(super::auto_fallback::FallbackCandidate {stream,duration_sec,is_trial})
+    }
+
     pub fn lyrics_for_track(track: &AgentTrackInput) -> Result<Option<ParsedLyrics>, String> {
         let (source_id, identity) = decode_identity(&track.id)?;
         let manager = SourceManager::global()?;
@@ -363,6 +410,41 @@ fn audio_cache_key(revision: &str, track_id: &str, quality: SourceQuality) -> St
     format!("{revision}:{track_id}:{}", quality.as_str())
 }
 
+fn fallback_audio_cache_key(platform:&str,song_id:&str,source_id:&str,revision:&str,quality:&str)->String{
+    format!("auto-fallback:{platform}:{song_id}:{source_id}:{revision}:{quality}")
+}
+
+fn fallback_validation_remaining(deadline:std::time::Instant)->Result<std::time::Duration,String>{
+    deadline.checked_duration_since(std::time::Instant::now()).filter(|remaining|!remaining.is_zero())
+        .ok_or_else(||"自动换源音频校验预算已用尽".into())
+}
+
+fn validate_cached_fallback_audio(path:&std::path::Path,expected_duration_sec:f64,deadline:std::time::Instant,cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>)->Result<(),String>{
+    use std::sync::atomic::Ordering;
+    if cancelled.load(Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+    fallback_validation_remaining(deadline)?;
+    let path=path.to_path_buf();
+    let (sender,receiver)=std::sync::mpsc::sync_channel(1);
+    // Reuse the existing parser on an independent worker so slow local I/O
+    // cannot extend the fallback deadline or delay track-change cancellation.
+    std::thread::Builder::new().name("fallback-audio-metadata".into()).spawn(move||{
+        let _=sender.send(crate::local_media::read_local_audio_metadata(&path).duration_sec);
+    }).map_err(|_|"无法启动换源音频时长校验")?;
+    let actual=loop{
+        if cancelled.load(Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+        let remaining=fallback_validation_remaining(deadline)?;
+        match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(20))){
+            Ok(duration)=>break duration,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return Err("无法读取实际音频时长".into()),
+        }
+    };
+    fallback_validation_remaining(deadline)?;
+    if !actual.is_finite()||actual<=0.0{return Err("无法读取实际音频时长".into());}
+    if expected_duration_sec>0.0&&(actual-expected_duration_sec).abs()>3.0{return Err("实际音频时长不匹配，可能为试听片段".into());}
+    Ok(())
+}
+
 fn string_field(value: &Value, names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| value.get(*name).and_then(|v| match v {
         Value::String(s) if s.len() <= 8192 && !s.trim().is_empty() => Some(s.clone()),
@@ -391,6 +473,25 @@ fn parse_duration(value: &str) -> Option<f64> {
         part.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
             .map(|value| total * 60.0 + value)
     })
+}
+
+fn truthy_flag(value:&Value)->bool{
+    value.as_bool()==Some(true)||value.as_i64().is_some_and(|n|n==1)
+        ||value.as_str().is_some_and(|s|matches!(s.trim().to_ascii_lowercase().as_str(),"true"|"1"|"yes"))
+}
+
+fn duration_from_object(value:&Value)->Option<f64>{
+    let object=value.as_object()?;
+    for key in ["duration_sec","durationSec","duration","interval","time","length","song_duration","songDuration","duration_ms","durationMs"] {
+        let Some(raw)=object.get(key) else {continue;};
+        let seconds=if matches!(key,"duration_ms"|"durationMs") {
+            raw.as_f64().or_else(||raw.as_str()?.parse::<f64>().ok()).map(|ms|ms/1000.0)
+        } else {
+            raw.as_f64().or_else(||raw.as_str().and_then(parse_duration))
+        };
+        if let Some(seconds)=seconds.filter(|seconds|seconds.is_finite()&&*seconds>0.0&&*seconds<=24.0*60.0*60.0){return Some(seconds);}
+    }
+    None
 }
 
 // Only stable track metadata is persisted in queue IDs. Never persist credentials,
@@ -508,6 +609,41 @@ fn validate_public_media_url(raw: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn fallback_validates_actual_cached_audio_duration_instead_of_source_claims(){
+        let root=std::path::PathBuf::from(crate::test_sandbox::data_env("LOCALAPPDATA").unwrap());
+        let path=root.join("fallback-actual-duration.wav");
+        let write_wav=|seconds:u32|{
+            let size=8000*seconds;let mut bytes=Vec::new();
+            bytes.extend_from_slice(b"RIFF");bytes.extend_from_slice(&(36+size).to_le_bytes());bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());bytes.extend_from_slice(&1u16.to_le_bytes());bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&8000u32.to_le_bytes());bytes.extend_from_slice(&8000u32.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());bytes.extend_from_slice(&8u16.to_le_bytes());
+            bytes.extend_from_slice(b"data");bytes.extend_from_slice(&size.to_le_bytes());bytes.resize(44+size as usize,128);
+            std::fs::write(&path,bytes).unwrap();
+        };
+        let validate=|expected|validate_cached_fallback_audio(&path,expected,std::time::Instant::now()+std::time::Duration::from_secs(2),std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        write_wav(180);assert!(validate(180.0).is_ok());assert!(validate(183.0).is_ok());
+        assert!(validate(183.1).unwrap_err().contains("实际音频时长不匹配"));
+        write_wav(30);assert!(validate(180.0).unwrap_err().contains("试听片段"));
+        std::fs::write(&path,b"not audio").unwrap();assert!(validate(180.0).unwrap_err().contains("无法读取实际音频时长"));
+        let _=std::fs::remove_file(path);
+    }
+    #[test]
+    fn fallback_actual_duration_validation_obeys_expired_budget_and_cancellation(){
+        let path=std::path::Path::new("nonexistent.wav");
+        let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(validate_cached_fallback_audio(path,180.0,std::time::Instant::now()+std::time::Duration::from_secs(1),cancelled).unwrap_err().contains("已取消"));
+        assert!(validate_cached_fallback_audio(path,180.0,std::time::Instant::now(),std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap_err().contains("预算已用尽"));
+    }
+    #[test]
+    fn fallback_cache_key_is_shared_by_validation_and_playback_and_scoped_to_source_identity(){
+        let key=fallback_audio_cache_key("netease","42","source","rev1","320k");
+        for other in [fallback_audio_cache_key("qqmusic","42","source","rev1","320k"),
+            fallback_audio_cache_key("netease","42","other-source","rev1","320k"),
+            fallback_audio_cache_key("netease","42","source","rev2","320k"),
+            fallback_audio_cache_key("netease","42","source","rev1","flac")] {assert_ne!(key,other);}
+    }
+    #[test]
     fn media_cache_separates_requested_tiers_for_the_same_song_and_source_revision() {
         let keys: std::collections::BTreeSet<_> = [SourceQuality::K128, SourceQuality::K320, SourceQuality::Flac, SourceQuality::Flac24bit]
             .into_iter().map(|q| audio_cache_key("same-revision", "same-song", q)).collect();
@@ -548,6 +684,17 @@ mod tests {
         }
         assert!(SourceAdapter::stream_from_result(&json!({"url": "https://cdn.example/a.mp3", "headers": {"X-Test": "x\r\ny"}})).is_err());
         assert_eq!(SourceAdapter::stream_from_result(&json!("https://cdn.example/a.flac?key=x")).unwrap().file_ext, "flac");
+    }
+    #[test]
+    fn fallback_result_preserves_duration_and_trial_markers_for_validation(){
+        let full=SourceAdapter::fallback_candidate_from_result(&json!({"data":{"url":"https://cdn.example/a.mp3","duration":"03:20","isTrial":false}})).unwrap();
+        assert_eq!(full.duration_sec,Some(200.0));
+        assert!(!full.is_trial&&!full.stream.is_trial);
+        let trial=SourceAdapter::fallback_candidate_from_result(&json!({"data":{"url":"https://cdn.example/preview.mp3","duration_ms":30000,"trial":1}})).unwrap();
+        assert_eq!(trial.duration_sec,Some(30.0));
+        assert!(trial.is_trial&&trial.stream.is_trial);
+        let missing=SourceAdapter::fallback_candidate_from_result(&json!({"url":"https://cdn.example/a.mp3"})).unwrap();
+        assert_eq!(missing.duration_sec,None);
     }
     #[test]
     fn lyrics_preserve_real_enhanced_lrc_word_timestamps() {

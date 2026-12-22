@@ -1,5 +1,6 @@
 //! Untrusted music sources. Script code runs only in a bounded child process.
 mod adapter;
+pub mod auto_fallback;
 mod broker;
 mod process;
 mod repository;
@@ -10,6 +11,7 @@ mod quality;
 pub mod diagnostics;
 
 pub use adapter::SourceAdapter;
+pub use auto_fallback::AutoFallbackSettings;
 pub use quality::SourceQuality;
 pub use process::worker_main;
 pub use repository::{SourceManager, SourceRegistry, SourceRepository};

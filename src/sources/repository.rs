@@ -4,15 +4,17 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceRegistry {
     pub schema: u32, pub active: Option<String>, pub sources: Vec<InstalledSource>,
     #[serde(default)] pub configs: BTreeMap<String,Value>,
+    #[serde(default)] pub auto_fallback_settings: super::auto_fallback::AutoFallbackSettings,
 }
 impl Default for SourceRegistry {
-    fn default() -> Self { Self { schema: 1, active: None, sources: vec![], configs:BTreeMap::new() } }
+    fn default() -> Self { Self { schema: 1, active: None, sources: vec![], configs:BTreeMap::new(),
+        auto_fallback_settings: super::auto_fallback::AutoFallbackSettings::default() } }
 }
 pub struct SourceRepository { root: PathBuf }
 impl SourceRepository {
@@ -106,6 +108,22 @@ impl SourceManager {
         self.get(id)?;
         Ok(self.state.lock().map_err(|_|"音源清单锁不可用")?.configs.get(id).cloned().unwrap_or(json!({})))
     }
+    pub fn auto_fallback_settings(&self) -> Result<super::auto_fallback::AutoFallbackSettings,String> {
+        Ok(self.state.lock().map_err(|_|"音源清单锁不可用")?.auto_fallback_settings.clone())
+    }
+    pub fn set_auto_fallback_settings(&self, settings: super::auto_fallback::AutoFallbackSettings) -> Result<(),String> {
+        if settings.enabled_backends.iter().any(|backend| !matches!(backend.as_str(),"netease"|"qqmusic"|"kugou"))
+            || settings.enabled_backends.len()>3
+            || settings.source_priority.len()>MAX_SOURCES
+            || settings.source_priority.iter().any(|id|SourceValidator::id(id).is_err())
+            || !matches!(settings.preferred_quality.as_str(),"128k"|"320k"|"flac"|"flac24bit") {
+            return Err("自动换源设置无效".into());
+        }
+        self.mutate(|registry| {
+            registry.auto_fallback_settings=settings;
+            Ok(())
+        })
+    }
     /// Only this source's explicitly provided configuration is passed to it.
     /// Platform account settings are never read or copied here.
     pub fn set_config(&self,id:&str,config:Value)->Result<(),String>{
@@ -194,10 +212,30 @@ impl SourceManager {
         }}
         Ok(())
     }
-    pub fn call(&self,id:&str,capability:SourceCapability,mut params:Value) -> Result<Value,String> {
+    pub fn call(&self,id:&str,capability:SourceCapability,params:Value) -> Result<Value,String> {
+        self.call_inner(id,capability,params,None,None)
+    }
+    pub fn call_with_timeout(&self,id:&str,capability:SourceCapability,params:Value,timeout:Duration) -> Result<Value,String> {
+        if timeout.is_zero(){return Err("音源操作超时".into());}
+        self.call_inner(id,capability,params,Some(timeout),None)
+    }
+    pub fn call_with_timeout_and_cancel(&self,id:&str,capability:SourceCapability,params:Value,timeout:Duration,cancelled:Arc<std::sync::atomic::AtomicBool>) -> Result<Value,String> {
+        if timeout.is_zero(){return Err("音源操作超时".into());}
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed){return Err("自动换源请求已取消".into());}
+        self.call_inner(id,capability,params,Some(timeout),Some(cancelled))
+    }
+    fn call_inner(&self,id:&str,capability:SourceCapability,mut params:Value,timeout:Option<Duration>,cancelled:Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<Value,String> {
         let record=self.get(id)?; if !record.enabled { return Err("音源已禁用".into()); }
         if !record.metadata.capabilities.contains(&capability) { return Err(format!("此音源未声明 {} 能力",capability.as_str())); }
         if !params.is_object(){return Err("音源调用参数必须是对象".into());}
+        if timeout.is_some() {
+            let platform=params.get("platform").and_then(Value::as_str).ok_or("换源调用需要平台标识")?;
+            let declaration=record.metadata.platforms.get(platform).ok_or("音源未声明当前平台，已跳过")?;
+            if record.metadata.kind==SourceKind::Auralis
+                && !declaration.actions.iter().any(|action| action==capability.as_str()) {
+                return Err(format!("平台 {platform} 未声明 {} 能力",capability.as_str()));
+            }
+        }
         if record.metadata.kind==SourceKind::LxMusic {
             let platform=params.get("platform").and_then(Value::as_str).ok_or("LX 调用需要平台标识")?;
             let declaration=record.metadata.platforms.get(platform).ok_or("LX 音源未声明该平台")?;
@@ -219,7 +257,14 @@ impl SourceManager {
         params["config"]=self.config(id)?;
         let script=self.repository.read_script(&record)?;
         let kind=match record.metadata.kind {SourceKind::Auralis=>"auralis",SourceKind::LxMusic=>"lx"};
-        let output=process::invoke(json!({"script":script,"kind":kind,"operation":capability.as_str(),"params":params}),&record.metadata.domains)?;
+        let request=json!({"script":script,"kind":kind,"operation":capability.as_str(),"params":params});
+        let output=match timeout {
+            Some(timeout)=>match cancelled {
+                Some(cancelled)=>process::invoke_with_timeout_and_cancel(request,&record.metadata.domains,timeout,cancelled)?,
+                None=>process::invoke_with_timeout(request,&record.metadata.domains,timeout)?,
+            },
+            None=>process::invoke(request,&record.metadata.domains)?,
+        };
         let current=self.get(id)?; if !current.enabled || current.revision!=record.revision { return Err("音源状态已改变，请重试".into()); }
         Ok(output)
     }

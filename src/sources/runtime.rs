@@ -148,6 +148,10 @@ fn script_header(script: &str) -> Value {
 }
 
 #[cfg(test)]
+#[path = "runtime_http_tests.rs"]
+mod http_callback_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -3,6 +3,16 @@
 use am_light_lib::sources::{SourceAdapter,SourceCapability,SourceManager,SourceQuality,SourceValidator};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::atomic::{AtomicBool,Ordering};
+use std::time::{Duration,Instant};
+
+// Worker concurrency is intentionally capped at three in production. Keep the
+// process-boundary suite independent of the test harness's thread count.
+fn worker_test_lock() -> MutexGuard<'static,()> {
+    static LOCK:Mutex<()>=Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error|error.into_inner())
+}
 
 struct Store(PathBuf);
 impl Drop for Store{fn drop(&mut self){
@@ -17,6 +27,7 @@ fn source(name:&str,version:&str)->String{format!(r#"auralis.register({{
 }});"#)}
 #[test]
 fn obfuscated_lx_metadata_reaches_worker_and_requires_real_initialization(){
+    let _worker_lock=worker_test_lock();
     let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let store=Store(std::env::temp_dir().join(format!("auralis-source-test-obfuscated-{}-{nonce}",std::process::id())));
     std::fs::create_dir_all(&store.0).unwrap();
@@ -43,6 +54,7 @@ host.send(String.fromCharCode(105,110,105,116,101,100),{sources:{tx:{actions:['m
 }
 #[test]
 fn process_registry_persistence_permissions_update_rollback_and_independence(){
+    let _worker_lock=worker_test_lock();
     let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let store=Store(std::env::temp_dir().join(format!("auralis-source-test-{}-{nonce}",std::process::id())));
     std::fs::create_dir_all(&store.0).unwrap();
@@ -110,6 +122,7 @@ lx.send(lx.EVENT_NAMES.inited, { sources: declared });
 
 #[test]
 fn lx_quality_declarations_persist_and_music_url_dispatch_uses_each_platform_highest_fallback() {
+    let _worker_lock=worker_test_lock();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let store = Store(std::env::temp_dir().join(format!("auralis-source-test-quality-{}-{nonce}", std::process::id())));
     std::fs::create_dir_all(&store.0).unwrap();
@@ -179,4 +192,79 @@ fn lx_quality_declarations_persist_and_music_url_dispatch_uses_each_platform_hig
     assert_eq!(manager.get(&id).unwrap().metadata.platforms["wy"].qualitys, vec!["128k", "320k"]);
     let stream = SourceAdapter::resolve_track_with_manager_and_quality(&manager, &track_for("wy"), SourceQuality::Flac24bit).unwrap();
     assert_eq!(stream.url, "https://example.com/wy/320k.mp3");
+}
+
+#[test]
+fn fallback_worker_contract_preserves_isolation_platform_gates_budgets_and_settings() {
+    use am_light_lib::sources::auto_fallback::{AutoFallbackSettings,FallbackTrack};
+    let _worker_lock=worker_test_lock();
+    let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let store=Store(std::env::temp_dir().join(format!("auralis-source-test-fallback-{}-{nonce}",std::process::id())));
+    std::fs::create_dir_all(&store.0).unwrap();
+    let manager=SourceManager::new(store.0.join("registry")).unwrap();
+    let defaults=manager.auto_fallback_settings().unwrap();
+    assert!(!defaults.enabled&&!defaults.include_kugou_uncertain);
+    assert!(defaults.enabled_backends.is_empty()&&defaults.source_priority.is_empty());
+
+    let declared_file=store.0.join("declared.js");
+    std::fs::write(&declared_file,r#"auralis.register({
+      id:'fallback-contract',name:'Fallback contract',version:'1',
+      platforms:{netease:{actions:['get_song_url'],qualitys:['128k','320k','flac','flac24bit']}},
+      get_song_url(p){
+        if(p.mode==='pending')return new Promise(()=>{});
+        return {url:'https://example.com/audio.mp3',duration_sec:180,params:p,os:typeof process,fs:typeof require};
+      }
+    });"#).unwrap();
+    let declared=manager.install_file(&declared_file,true).unwrap();
+    assert!(declared.metadata.platforms.contains_key("netease"));
+    manager.set_config(&declared.id,json!({"apiKey":"source-own-secret","cookie":"source-cookie","token":"source-token"})).unwrap();
+    let track=FallbackTrack{platform:"netease".into(),title:"Song".into(),artist:"Artist".into(),album:"Album".into(),duration_sec:180.5,song_id:"ne:42".into()};
+    for quality in ["128k","320k","flac","flac24bit"] {
+        let request=track.request_json(quality);
+        let result=manager.call_with_timeout(&declared.id,SourceCapability::GetSongUrl,request.clone(),Duration::from_secs(2)).unwrap();
+        let mut received=result["params"].clone();
+        let config=received.as_object_mut().unwrap().remove("config").unwrap();
+        // The real child receives exactly the metadata-only request plus this
+        // source's own config; no native account fields are added in transit.
+        assert_eq!(received,request);
+        assert_eq!(received["quality"],quality);
+        assert_eq!(config,json!({"apiKey":"source-own-secret","cookie":"source-cookie","token":"source-token"}));
+        for forbidden in ["cookie","token","authorization","user_token","netease_cookie","qq_cookie"] {
+            assert!(received.get(forbidden).is_none());
+            assert!(received["musicInfo"].get(forbidden).is_none());
+            assert!(received["song"].get(forbidden).is_none());
+        }
+        assert_eq!(result["os"],"undefined");
+        assert_eq!(result["fs"],"undefined");
+    }
+
+    let legacy_file=store.0.join("legacy.js");
+    std::fs::write(&legacy_file,source("Legacy source","1")).unwrap();
+    let legacy=manager.install_file(&legacy_file,true).unwrap();
+    assert_eq!(manager.call(&legacy.id,SourceCapability::GetSongUrl,json!({"platform":"netease","id":"42"})).unwrap()["url"],"https://example.com/audio.mp3");
+    assert!(manager.call_with_timeout(&legacy.id,SourceCapability::GetSongUrl,track.request_json("320k"),Duration::from_secs(2)).unwrap_err().contains("未声明当前平台"));
+    assert!(manager.call_with_timeout(&declared.id,SourceCapability::GetSongUrl,json!({"platform":"qqmusic"}),Duration::from_secs(2)).unwrap_err().contains("未声明当前平台"));
+
+    // A permanently pending Promise must be stopped by the parent budget,
+    // rather than the worker's ordinary twelve-second JS deadline.
+    let started=Instant::now();
+    let error=manager.call_with_timeout(&declared.id,SourceCapability::GetSongUrl,json!({"platform":"netease","mode":"pending"}),Duration::from_millis(180)).unwrap_err();
+    assert!(error.contains("超时"),"{error}");
+    assert!(started.elapsed()<Duration::from_secs(2));
+    let cancelled=Arc::new(AtomicBool::new(false));
+    let signal=Arc::clone(&cancelled);
+    let trigger=std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(150));signal.store(true,Ordering::Release);});
+    let started=Instant::now();
+    let error=manager.call_with_timeout_and_cancel(&declared.id,SourceCapability::GetSongUrl,json!({"platform":"netease","mode":"pending"}),Duration::from_secs(6),cancelled).unwrap_err();
+    trigger.join().unwrap();
+    assert!(error.contains("已取消"),"{error}");
+    assert!(started.elapsed()<Duration::from_secs(2));
+    assert!(manager.call_with_timeout(&declared.id,SourceCapability::GetSongUrl,track.request_json("320k"),Duration::from_secs(2)).is_ok());
+
+    let settings=AutoFallbackSettings{enabled:true,enabled_backends:vec!["netease".into(),"qqmusic".into(),"kugou".into()],include_kugou_uncertain:true,source_priority:vec![declared.id.clone(),legacy.id.clone()],preferred_quality:"flac24bit".into()};
+    manager.set_auto_fallback_settings(settings.clone()).unwrap();
+    drop(manager);
+    let reopened=SourceManager::new(store.0.join("registry")).unwrap();
+    assert_eq!(reopened.auto_fallback_settings().unwrap(),settings);
+    assert_eq!(reopened.config(&declared.id).unwrap()["apiKey"],"source-own-secret");
 }

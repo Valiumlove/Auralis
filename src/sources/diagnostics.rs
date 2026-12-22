@@ -72,6 +72,9 @@ fn result_summary(result: &Result<Value, String>, operation: &str) -> Value {
             let timeout = error=="Source execution exceeded 12 second limit"
                 || error.starts_with("LX 音源初始化超过 12 秒限制")
                 || error.starts_with("音源脚本顶层执行超过 12 秒限制")
+                || error.starts_with("音源网络请求超时")
+                || error.starts_with("音源解析超时")
+                || error.starts_with("音源解析预算超时")
                 || error.starts_with("音源进程超时或意外退出");
             json!({"outcome":if timeout {"timeout"} else {"error"},"detail":{"message":error}})
         },
@@ -162,5 +165,14 @@ mod tests {
         assert_eq!(result_summary(&error,"inspect")["outcome"],"error");
         let timeout=Err("Source execution exceeded 12 second limit".to_owned());
         assert_eq!(result_summary(&timeout,"get_song_url")["outcome"],"timeout");
+    }
+    #[test]
+    fn parent_budget_timeout_and_closed_stdout_keep_distinct_outcomes() {
+        for message in ["音源网络请求超时，请稍后重试","音源解析超时，请稍后重试"] {
+            let timeout=Err(message.to_owned());
+            assert_eq!(result_summary(&timeout,"get_song_url")["outcome"],"timeout");
+        }
+        let disconnected=Err("音源进程输出中断，未返回解析结果".to_owned());
+        assert_eq!(result_summary(&disconnected,"get_song_url")["outcome"],"error");
     }
 }

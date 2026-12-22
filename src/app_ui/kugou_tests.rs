@@ -125,6 +125,9 @@ fn kugou_native_settings_replaces_web_choice_and_keeps_qr_controls_separate() {
                     }
                 }
             }
+            ui.scroll_y = 0.0;
+            ui.scroll_target_y = 0.0;
+            ui.scroll_vel_y = 0.0;
             settle(&mut ui, &mut renderer);
 
             let choices = ui.hit_regions.iter().filter_map(|region| {
@@ -148,6 +151,18 @@ fn kugou_native_settings_replaces_web_choice_and_keeps_qr_controls_separate() {
                 UiAction::StartWebAmLogin | UiAction::ToggleWebAmWindow |
                 UiAction::SyncWebAmToken | UiAction::ShutdownWebAm
             )), "legacy Web engine card is still visible");
+
+            // Account cards follow a variable-height source management section.
+            // Keep the chooser checks above at the page top, then bring the
+            // login row into view before checking controls and actual QR pixels.
+            let login_y = ui.hit_regions.iter().find(|region|
+                matches!(region.action, UiAction::StartKugouQrLogin))
+                .expect("KuGou login anchor").rect.y;
+            ui.scroll_target_y = (login_y - renderer.logical_height() * 0.25)
+                .clamp(0.0, ui.max_scroll_y);
+            ui.scroll_y = ui.scroll_target_y;
+            ui.scroll_vel_y = 0.0;
+            settle(&mut ui, &mut renderer);
 
             let controls = ui.hit_regions.iter()
                 .filter(|region| is_login_control(&region.action)).collect::<Vec<_>>();

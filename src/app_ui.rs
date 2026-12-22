@@ -18481,16 +18481,26 @@ impl AppUi {
                 if !list.is_empty() {
                     let mut idx = index.min(list.len() - 1);
                     let clicked = list[idx].clone();
-                    // Check NetEase availability / VIP trial notice before starting playback
+                    // Let the async playback resolver try configured fallback for restricted
+                    // NetEase tracks; the old early return prevented the resolver from running.
                     if clicked.id.starts_with("ne:") {
                         let acc = netease_api::inspect_ne_track_access(&clicked);
                         match acc.play {
                             netease_api::NePlayAccess::Unavailable => {
+                                let fallback_enabled = crate::sources::SourceManager::global()
+                                    .and_then(|manager| manager.auto_fallback_settings())
+                                    .is_ok_and(|settings| settings.allows_backend("netease"));
+                                crate::logger::info("auto-fallback", &format!(
+                                    "click platform=netease song_id={} status=unavailable backend_allowed={fallback_enabled}", clicked.id,
+                                ));
+                                if !fallback_enabled {
+                                    self.set_banner(format!("「{}」在网易云暂无版权，无法播放", clicked.name), true);
+                                    return;
+                                }
                                 self.set_banner(
-                                    format!("「{}」在网易云暂无版权，无法播放", clicked.name),
-                                    true,
+                                    format!("「{}」在网易云暂无版权，正在检查可用播放来源", clicked.name),
+                                    false,
                                 );
-                                return;
                             }
                             netease_api::NePlayAccess::TrialOnly => {
                                 let msg = if acc.is_paid_album {
@@ -46602,6 +46612,205 @@ fn unified_playback_snapshot() -> SmtcState {
     os
 }
 
+struct FallbackPlaybackSource {
+    manager: std::sync::Arc<crate::sources::SourceManager>,
+    source_id: String,
+    quality: String,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watcher: FallbackCancellationWatch,
+    track: crate::sources::auto_fallback::FallbackTrack,
+    settings: crate::sources::auto_fallback::AutoFallbackSettings,
+    remaining_resolution_budget: std::time::Duration,
+}
+
+struct FallbackCancellationWatch {
+    task: Option<tokio::task::JoinHandle<()>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// VIP restrictions are known from catalog metadata for NetEase and QQ. When
+/// fallback is enabled for that backend, route the audio directly to a custom
+/// source instead of making an official audio URL request.
+fn should_route_vip_audio_to_custom_source(
+    platform: &str,
+    track: &AgentTrackInput,
+    settings: &crate::sources::auto_fallback::AutoFallbackSettings,
+) -> bool {
+    if !settings.allows_backend(platform) {
+        return false;
+    }
+    match platform {
+        "netease" => {
+            let access = netease_api::inspect_ne_track_access(track);
+            access.requires_vip || access.play != netease_api::NePlayAccess::Full
+        }
+        "qqmusic" => track.audio_traits.iter().any(|tag| tag == "vip"),
+        "kugou" => track.audio_traits.iter().any(|tag| matches!(tag.as_str(), "vip" | "kg:vip" | "kg:trial")),
+        _ => false,
+    }
+}
+impl Drop for FallbackCancellationWatch {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(watcher) = self.task.take() { watcher.abort(); }
+    }
+}
+
+async fn choose_native_or_fallback_stream(
+    track: &AgentTrackInput,
+    platform: &str,
+    native: crate::sources::auto_fallback::NativePlaybackResolution,
+    expected_gen: Option<u64>,
+) -> Result<(crate::backends::ResolvedAudioStream, Option<FallbackPlaybackSource>), String> {
+    use crate::sources::auto_fallback::{NativePlaybackStatus, FallbackTrack};
+    let reason = match &native.status {
+        NativePlaybackStatus::Restricted(reason) | NativePlaybackStatus::Uncertain(reason) => Some(reason.clone()),
+        NativePlaybackStatus::Complete => None,
+        NativePlaybackStatus::OtherError(reason) => return Err(reason.clone()),
+    };
+    let manager = if reason.is_some() {
+        tokio::task::spawn_blocking(crate::sources::SourceManager::global)
+            .await.map_err(|e| format!("读取自动换源设置失败：{e}"))?.ok()
+    } else { None };
+    let settings = if let Some(manager) = &manager {
+        let manager = std::sync::Arc::clone(manager);
+        tokio::task::spawn_blocking(move || manager.auto_fallback_settings())
+            .await.map_err(|e| format!("读取自动换源设置失败：{e}"))??
+    } else { crate::sources::auto_fallback::AutoFallbackSettings::default() };
+    let should_fallback = reason.is_some() && crate::sources::auto_fallback::should_attempt(&settings, platform, &native.status);
+    crate::logger::info("auto-fallback", &format!(
+        "decision platform={} song_id={} reason={} global_enabled={} backend_enabled={} restricted={} fallback={}",
+        platform, track.id,
+        reason.as_deref().map(crate::sources::auto_fallback::redact_log_urls).unwrap_or_else(|| "complete".to_string()),
+        settings.enabled, settings.enabled_backends.iter().any(|backend| backend == platform),
+        reason.is_some(), should_fallback,
+    ));
+    if !should_fallback {
+        if let Some(stream) = native.stream { return Ok((stream, None)); }
+        return Err(reason.unwrap_or_else(|| format!("{platform} 未返回可播放音频")));
+    }
+    let manager = manager.ok_or_else(|| "自动换源设置已开启，但自定义音源管理器不可用".to_string())?;
+    let fallback_track = FallbackTrack {
+        platform: platform.to_string(), title: track.name.clone(), artist: track.artist_name.clone(),
+        album: track.album_name.clone(), duration_sec: track.duration_sec, song_id: track.id.clone(),
+    };
+    let quality = settings.preferred_quality.clone();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let generation = expected_gen.unwrap_or_else(native_player::current_session_gen);
+    let watch_cancelled = std::sync::Arc::clone(&cancelled);
+    let watcher = FallbackCancellationWatch { cancelled: std::sync::Arc::clone(&cancelled), task: Some(tokio::spawn(async move {
+        loop {
+            if native_player::current_session_gen() != generation {
+                watch_cancelled.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })) };
+    let fallback_manager = std::sync::Arc::clone(&manager);
+    let fallback_settings = settings.clone();
+    let fallback_cancelled = std::sync::Arc::clone(&cancelled);
+    let requested_track = fallback_track.clone();
+    let resolution_started = std::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || crate::sources::auto_fallback::resolve_with_manager(
+        &requested_track, &fallback_settings, &fallback_manager, fallback_cancelled,
+    )).await.map_err(|e| format!("自动换源任务失败：{e}"));
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+    }
+    let mut result = result??;
+    let source = std::sync::Arc::clone(&manager);
+    let source_id = result.source_id.clone();
+    let source_name = tokio::task::spawn_blocking(move || source.get(&source_id).map(|source| source.metadata.name))
+        .await.map_err(|e| format!("读取自动换源音源信息失败：{e}"))??;
+    result.stream.quality_label = format!("来源:{source_name} · {}", result.stream.quality_label);
+    let remaining_resolution_budget = crate::sources::auto_fallback::CHAIN_BUDGET
+        .saturating_sub(resolution_started.elapsed());
+    Ok((result.stream, Some(FallbackPlaybackSource {
+        manager, source_id: result.source_id, quality, cancelled, watcher,
+        track: fallback_track, settings, remaining_resolution_budget,
+    })) )
+}
+
+async fn auto_fallback_settings_snapshot() -> Result<crate::sources::auto_fallback::AutoFallbackSettings, String> {
+    let manager = tokio::task::spawn_blocking(crate::sources::SourceManager::global)
+        .await.map_err(|e| format!("读取自动换源设置失败：{e}"))??;
+    let manager_for_settings = std::sync::Arc::clone(&manager);
+    tokio::task::spawn_blocking(move || manager_for_settings.auto_fallback_settings())
+        .await
+        .map_err(|e| format!("读取自动换源设置失败：{e}"))?
+}
+
+async fn cache_fallback_playback_stream(
+    source: FallbackPlaybackSource, stream: &crate::backends::ResolvedAudioStream,
+) -> Result<(crate::backends::ResolvedAudioStream, PathBuf), String> {
+    let FallbackPlaybackSource { manager, mut source_id, quality, cancelled, watcher,
+        track, settings, mut remaining_resolution_budget } = source;
+    let mut stream = stream.clone();
+    loop {
+        let download_manager = std::sync::Arc::clone(&manager);
+        let download_source_id = source_id.clone();
+        let download_track = track.clone();
+        let download_quality = quality.clone();
+        let download_stream = stream.clone();
+        let download_cancelled = std::sync::Arc::clone(&cancelled);
+        let result = tokio::task::spawn_blocking(move || {
+            let path = crate::sources::SourceAdapter::cache_fallback_stream_with_manager_and_cancel(
+                &download_manager, &download_source_id, &download_track.platform,
+                &download_track.song_id, &download_stream, &download_quality,
+                std::sync::Arc::clone(&download_cancelled),
+            )?;
+            if let Err(error) = crate::sources::SourceAdapter::validate_cached_fallback_path(
+                &path, download_track.duration_sec, download_cancelled,
+            ) {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+            Ok::<PathBuf, String>(path)
+        }).await.map_err(|e| format!("备用音源缓存任务失败：{e}"))?;
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+        match result {
+            Ok(path) => {
+                drop(watcher);
+                return Ok((stream, path));
+            }
+            Err(error) => {
+                let error = crate::sources::auto_fallback::redact_log_urls(&error);
+                crate::logger::warn("auto-fallback", &format!(
+                    "reject-cached platform={} song_id={} source_id={} reason={error}",
+                    track.platform, track.song_id, source_id,
+                ));
+                let retry_manager = std::sync::Arc::clone(&manager);
+                let retry_track = track.clone();
+                let retry_settings = settings.clone();
+                let rejected_source = source_id.clone();
+                let retry_cancelled = std::sync::Arc::clone(&cancelled);
+                let started = std::time::Instant::now();
+                let next = tokio::task::spawn_blocking(move || {
+                    crate::sources::auto_fallback::reject_cached_source(
+                        &retry_track, &rejected_source, &retry_manager, &retry_settings.preferred_quality,
+                    )?;
+                    let mut result = crate::sources::auto_fallback::resolve_with_manager_budget(
+                        &retry_track, &retry_settings, &retry_manager, retry_cancelled, remaining_resolution_budget,
+                    )?;
+                    let name = retry_manager.get(&result.source_id)?.metadata.name;
+                    result.stream.quality_label = format!("来源:{name} · {}", result.stream.quality_label);
+                    Ok::<_, String>(result)
+                }).await.map_err(|e| format!("自动换源重试任务失败：{e}"))?;
+                remaining_resolution_budget = remaining_resolution_budget.saturating_sub(started.elapsed());
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+                }
+                let next = next.map_err(|next_error| format!("音源完整音频校验失败：{error}；{next_error}"))?;
+                source_id = next.source_id;
+                stream = next.stream;
+            }
+        }
+    }
+}
+
 async fn resolve_and_start_native_track(
     backend_tag: &str,
     queue_replace: Option<(Vec<AgentTrackInput>, usize)>,
@@ -46807,7 +47016,8 @@ async fn resolve_and_start_native_track(
             cdn_pref: active_bili_cdn_pref(),
             prefer_dolby: active_bili_prefer_dolby(),
         };
-        let stream = bilibili_api::resolve_audio_stream_with_opts(&track.id, ck.as_deref(), opts).await?;
+        let native = bilibili_api::resolve_audio_stream_with_opts_classified(&track.id, ck.as_deref(), opts).await;
+        let (stream, _fallback_source) = choose_native_or_fallback_stream(track, "bilibili", native, expected_gen).await?;
         if let Some(eg) = expected_gen {
             if native_player::current_session_gen() != eg {
                 return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
@@ -46828,15 +47038,28 @@ async fn resolve_and_start_native_track(
 
     if backend_tag == "kugou" || track.id.starts_with("kg:") {
         let cookie = active_kugou_cookie();
-        let stream = kugou_api::resolve_song_stream(&track.id, cookie.as_deref()).await?;
+        let settings = auto_fallback_settings_snapshot().await?;
+        let native = if should_route_vip_audio_to_custom_source("kugou", track, &settings) {
+            crate::sources::auto_fallback::NativePlaybackResolution::restricted(
+                "酷狗歌曲标记为会员或试听内容，跳过官方音频解析", None,
+            )
+        } else {
+            kugou_api::resolve_song_stream_classified_with_duration(&track.id, cookie.as_deref(), track.duration_sec).await
+        };
+        let (stream, fallback_source) = choose_native_or_fallback_stream(track, "kugou", native, expected_gen).await?;
         if let Some(gen) = expected_gen {
             if native_player::current_session_gen() != gen {
                 return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
             }
         }
-        let path = native_player::download_stream_to_cache_keyed(
-            &stream, "kugou", &track.id, &stream.quality_label,
-        ).await?;
+        let (stream, path) = if let Some(source) = fallback_source {
+            cache_fallback_playback_stream(source, &stream).await?
+        } else {
+            let path = native_player::download_stream_to_cache_keyed(
+                &stream, "kugou", &track.id, &stream.quality_label,
+            ).await?;
+            (stream, path)
+        };
         return tokio::task::spawn_blocking(move || {
             native_player::start_playback_file_for_gen(
                 "kugou", queue_replace, jump_index, stream, path, expected_gen,
@@ -46845,7 +47068,17 @@ async fn resolve_and_start_native_track(
     }
 
     let is_ne = backend_tag == "netease" || track.id.starts_with("ne:");
-    let (stream, quality_tag) = if is_ne {
+    let platform = if is_ne { "netease" } else { "qqmusic" };
+    let settings = auto_fallback_settings_snapshot().await?;
+    let preempt_native = should_route_vip_audio_to_custom_source(platform, track, &settings);
+    let unavailable = is_ne && netease_api::inspect_ne_track_access(track).play
+        == netease_api::NePlayAccess::Unavailable;
+    let (native, quality_tag) = if is_ne {
+        if preempt_native || unavailable {
+            (crate::sources::auto_fallback::NativePlaybackResolution::restricted(
+                "网易云歌曲标记为 VIP、付费专辑或试听内容，跳过官方音频解析", None,
+            ), "auto-fallback".to_string())
+        } else {
         let ck = ACTIVE_NE_COOKIE
             .read()
             .ok()
@@ -46856,11 +47089,14 @@ async fn resolve_and_start_native_track(
             .map(|x| *x)
             .unwrap_or(NetEaseQuality::ExHigh);
         let q_tag = format!("{q:?}");
-        (
-            netease_api::resolve_song_stream(&track.id, q, ck.as_deref()).await?,
-            q_tag,
-        )
+        (netease_api::resolve_song_stream_classified(&track.id, q, ck.as_deref()).await, q_tag)
+        }
     } else {
+        if preempt_native {
+            (crate::sources::auto_fallback::NativePlaybackResolution::restricted(
+                "QQ 音乐歌曲标记为 VIP 内容，跳过官方音频解析", None,
+            ), "auto-fallback".to_string())
+        } else {
         let ck = ACTIVE_QQ_COOKIE
             .read()
             .ok()
@@ -46871,12 +47107,11 @@ async fn resolve_and_start_native_track(
             .map(|x| *x)
             .unwrap_or(QQQuality::Mp3_320);
         let q_tag = format!("{q:?}");
-        (
-            qq_api::resolve_song_stream(&track.id, track.catalog_id.as_deref(), q, ck.as_deref())
-                .await?,
-            q_tag,
-        )
+        (qq_api::resolve_song_stream_classified(&track.id, track.catalog_id.as_deref(), q, ck.as_deref()).await, q_tag)
+        }
     };
+    let tag_str = if is_ne { "netease" } else { "qqmusic" };
+    let (stream, fallback_source) = choose_native_or_fallback_stream(track, tag_str, native, expected_gen).await?;
 
     if let Some(eg) = expected_gen {
         if native_player::current_session_gen() != eg {
@@ -46884,10 +47119,12 @@ async fn resolve_and_start_native_track(
         }
     }
 
-    let tag_str = if is_ne { "netease" } else { "qqmusic" };
-    let local_path =
-        native_player::download_stream_to_cache_keyed(&stream, tag_str, &track.id, &quality_tag)
-            .await?;
+    let (stream, local_path) = if let Some(source) = fallback_source {
+        cache_fallback_playback_stream(source, &stream).await?
+    } else {
+        let path = native_player::download_stream_to_cache_keyed(&stream, tag_str, &track.id, &quality_tag).await?;
+        (stream, path)
+    };
     let tag_s = tag_str.to_string();
     tokio::task::spawn_blocking(move || {
         native_player::start_playback_file_for_gen(
@@ -47924,6 +48161,60 @@ fn build_bili_radio_payload(
 mod tests {
     use super::*;
 
+    fn fallback_settings_for(platform: &str) -> crate::sources::auto_fallback::AutoFallbackSettings {
+        crate::sources::auto_fallback::AutoFallbackSettings {
+            enabled: true,
+            enabled_backends: vec![platform.to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vip_metadata_routes_only_enabled_netease_and_qq_audio_to_custom_sources() {
+        let ne_settings = fallback_settings_for("netease");
+        let qq_settings = fallback_settings_for("qqmusic");
+        let ne_vip = AgentTrackInput {
+            id: "ne:vip".into(), kind: Some("ne-song".into()),
+            audio_traits: vec!["vip".into(), "ne:play-full".into()], ..Default::default()
+        };
+        let ne_trial = AgentTrackInput {
+            id: "ne:trial".into(), kind: Some("ne-song".into()),
+            audio_traits: vec!["ne:play-trial".into()], ..Default::default()
+        };
+        let ne_unavailable = AgentTrackInput {
+            id: "ne:unavailable".into(), kind: Some("ne-song".into()),
+            audio_traits: vec!["ne:play-none".into()], ..Default::default()
+        };
+        let ne_free = AgentTrackInput {
+            id: "ne:free".into(), kind: Some("ne-song".into()),
+            audio_traits: vec!["ne:play-full".into(), "ne:dl-ok".into()], ..Default::default()
+        };
+        let qq_vip = AgentTrackInput {
+            id: "qq:vip".into(), audio_traits: vec!["vip".into()], ..Default::default()
+        };
+        let qq_free = AgentTrackInput { id: "qq:free".into(), ..Default::default() };
+
+        assert!(should_route_vip_audio_to_custom_source("netease", &ne_vip, &ne_settings));
+        assert!(should_route_vip_audio_to_custom_source("netease", &ne_trial, &ne_settings));
+        assert!(should_route_vip_audio_to_custom_source("netease", &ne_unavailable, &ne_settings));
+        assert!(!should_route_vip_audio_to_custom_source("netease", &ne_free, &ne_settings));
+        assert!(should_route_vip_audio_to_custom_source("qqmusic", &qq_vip, &qq_settings));
+        assert!(!should_route_vip_audio_to_custom_source("qqmusic", &qq_free, &qq_settings));
+        assert!(!should_route_vip_audio_to_custom_source("netease", &ne_vip, &qq_settings));
+        assert!(!should_route_vip_audio_to_custom_source("qqmusic", &qq_vip, &ne_settings));
+    }
+
+    #[test]
+    fn vip_metadata_does_not_route_when_fallback_is_disabled() {
+        let track = AgentTrackInput {
+            id: "ne:vip".into(), kind: Some("ne-song".into()),
+            audio_traits: vec!["vip".into()], ..Default::default()
+        };
+        assert!(!should_route_vip_audio_to_custom_source(
+            "netease", &track, &crate::sources::auto_fallback::AutoFallbackSettings::default()
+        ));
+    }
+
     #[test]
     fn fullscreen_controls_pin_defaults_off_and_persists() {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
@@ -48364,6 +48655,21 @@ mod tests {
                         }
                     }
                 }
+                ui.scroll_y = 0.0;
+                ui.scroll_target_y = 0.0;
+                ui.scroll_vel_y = 0.0;
+                for _ in 0..4 {
+                    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+                }
+                // Source management can grow above this account card. Scroll
+                // from its login anchor before validating controls and QR pixels.
+                let login_y = ui.hit_regions.iter().find(|region|
+                    matches!(region.action, UiAction::StartQQQrLogin))
+                    .expect("QQ login anchor").rect.y;
+                ui.scroll_target_y = (login_y - renderer.logical_height() * 0.25)
+                    .clamp(0.0, ui.max_scroll_y);
+                ui.scroll_y = ui.scroll_target_y;
+                ui.scroll_vel_y = 0.0;
                 for _ in 0..4 {
                     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
                 }

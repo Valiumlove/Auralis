@@ -6,6 +6,7 @@ use crate::backends::{
     PlayRecordPeriod, PlayReportEvent, ResolvedAudioStream, ShelfMoreTarget,
 };
 use crate::lyrics::{self, ParsedLyrics};
+use crate::sources::auto_fallback::{NativePlaybackResolution, NativePlaybackStatus};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
 use qrcode::{Color as QrColor, QrCode};
@@ -5954,10 +5955,16 @@ fn classify_ne_stream_denial(
     NeStreamDenial::None
 }
 
+fn is_ne_explicit_restriction_code(code: i64) -> bool {
+    matches!(code, -110 | -105 | 404)
+}
+
 struct NeResolveBudget {
     deadline: Instant,
     consecutive_timeouts: usize,
     aborted_by_timeout: bool,
+    observed_restriction: bool,
+    request_error: Option<String>,
 }
 
 impl NeResolveBudget {
@@ -5966,6 +5973,8 @@ impl NeResolveBudget {
             deadline: Instant::now() + total,
             consecutive_timeouts: 0,
             aborted_by_timeout: false,
+            observed_restriction: false,
+            request_error: None,
         }
     }
 
@@ -5986,6 +5995,18 @@ impl NeResolveBudget {
         self.consecutive_timeouts = 0;
     }
 
+    fn record_attempt(&mut self, result: Result<Value, String>) -> Option<Value> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => { self.request_error = Some(error); None }
+        }
+    }
+
+    fn record_denial(&mut self, row: &Value, denial: NeStreamDenial) {
+        self.observed_restriction |= denial != NeStreamDenial::None
+            || row.get("freeTrialInfo").is_some_and(|value| !value.is_null());
+    }
+
     fn record_timeout(&mut self) {
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
         if self.consecutive_timeouts >= NE_STREAM_MAX_CONSECUTIVE_TIMEOUTS
@@ -6001,7 +6022,7 @@ async fn ne_eapi_post_json_budgeted(
     mut body: Value,
     eff_cookie: Option<&str>,
     budget: &mut NeResolveBudget,
-) -> Option<Value> {
+) -> Result<Value, String> {
     let header_obj = build_eapi_header_json(eff_cookie);
     if !body.is_object() {
         body = json!({});
@@ -6010,14 +6031,14 @@ async fn ne_eapi_post_json_budgeted(
         obj.insert("e_r".to_string(), Value::Bool(false));
         obj.insert("header".to_string(), header_obj);
     }
-    let payload_str = serde_json::to_string(&body).ok()?;
+    let payload_str = serde_json::to_string(&body).map_err(|_| "网易云播放请求序列化失败".to_string())?;
     let params_hex = crate::listen_together::eapi_encrypt_params(api_path, &payload_str);
     let eapi_sub = api_path
         .strip_prefix("/api/")
         .unwrap_or(api_path.trim_start_matches('/'));
     let cookie_hdr = build_cookie_header(eff_cookie);
 
-    let mut last_val: Option<Value> = None;
+    let mut last_error = "网易云播放请求预算已用尽".to_string();
     for domain in [NE_EAPI_PRIMARY, NE_EAPI_FALLBACK] {
         let Some(cap) = budget.next_attempt_timeout() else {
             break;
@@ -6030,41 +6051,55 @@ async fn ne_eapi_post_json_budgeted(
             .header("Cookie", &cookie_hdr)
             .form(&[("params", params_hex.as_str())])
             .send();
-        match tokio::time::timeout(cap, req).await {
-            Ok(Ok(resp)) => {
-                budget.record_response();
-                if resp.status().is_success() {
-                    let body_cap = budget
-                        .deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(NE_STREAM_PER_ATTEMPT_CAP);
-                    match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                        Ok(Ok(v)) => {
-                            let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
-                            if code == 200 || code == 301 || code == 502 {
-                                return Some(v);
-                            }
-                            last_val = Some(v);
-                        }
-                        Ok(Err(e)) if e.is_timeout() => budget.record_timeout(),
-                        Ok(Err(_)) => {}
-                        Err(_) => budget.record_timeout(),
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                if e.is_timeout() {
-                    budget.record_timeout();
-                } else {
-                    budget.record_response();
-                }
-            }
-            Err(_) => {
-                budget.record_timeout();
-            }
+        match ne_receive_stream_json(cap, req, budget).await {
+            Ok(value) => return Ok(value),
+            Err(error) => { budget.request_error = Some(error.clone()); last_error = error; },
         }
     }
-    last_val
+    Err(last_error)
+}
+
+fn validate_ne_stream_json(value: Value) -> Result<Value, String> {
+    let code = value.get("code").and_then(Value::as_i64)
+        .ok_or_else(|| "网易云播放响应缺少状态码".to_string())?;
+    if is_ne_explicit_restriction_code(code) { return Ok(value); }
+    if code != 200 { return Err(format!("网易云播放接口错误（code={code}），未判定为版权或会员限制")); }
+    let row = value.pointer("/data/0").filter(|row| row.is_object())
+        .ok_or_else(|| "网易云播放响应缺少歌曲数据".to_string())?;
+    if let Some(row_code) = row.get("code").and_then(Value::as_i64) {
+        if row_code != 200 && !is_ne_explicit_restriction_code(row_code) {
+            return Err(format!("网易云歌曲响应错误（code={row_code}），未判定为版权或会员限制"));
+        }
+    }
+    Ok(value)
+}
+
+async fn ne_receive_stream_json(
+    cap: Duration,
+    request: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    budget: &mut NeResolveBudget,
+) -> Result<Value, String> {
+    let response = match tokio::time::timeout(cap, request).await {
+        Ok(Ok(response)) => { budget.record_response(); response },
+        Ok(Err(error)) => {
+            if error.is_timeout() { budget.record_timeout(); } else { budget.record_response(); }
+            return Err(format!("网易云播放请求失败：{error}"));
+        }
+        Err(_) => { budget.record_timeout(); return Err("网易云播放请求超时".to_string()); }
+    };
+    if !response.status().is_success() {
+        return Err(format!("网易云播放接口 HTTP {}", response.status().as_u16()));
+    }
+    let body_cap = budget.deadline.saturating_duration_since(Instant::now()).min(NE_STREAM_PER_ATTEMPT_CAP);
+    let value = match tokio::time::timeout(body_cap, response.json::<Value>()).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            if error.is_timeout() { budget.record_timeout(); }
+            return Err(format!("网易云播放响应解析失败：{error}"));
+        }
+        Err(_) => { budget.record_timeout(); return Err("网易云播放响应读取超时".to_string()); }
+    };
+    validate_ne_stream_json(value)
 }
 
 async fn ne_post_form_json_budgeted(
@@ -6072,8 +6107,8 @@ async fn ne_post_form_json_budgeted(
     form: &[(&str, String)],
     eff_cookie: Option<&str>,
     budget: &mut NeResolveBudget,
-) -> Option<Value> {
-    let cap = budget.next_attempt_timeout()?;
+) -> Result<Value, String> {
+    let cap = budget.next_attempt_timeout().ok_or_else(|| "网易云播放请求预算已用尽".to_string())?;
     let req = NE_HTTP
         .post(url)
         .header("Referer", NE_REFERER)
@@ -6081,92 +6116,22 @@ async fn ne_post_form_json_budgeted(
         .header("Cookie", build_cookie_header(eff_cookie))
         .form(form)
         .send();
-    match tokio::time::timeout(cap, req).await {
-        Ok(Ok(resp)) => {
-            budget.record_response();
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body_cap = budget
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .min(NE_STREAM_PER_ATTEMPT_CAP);
-            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                Ok(Ok(v)) => Some(v),
-                Ok(Err(e)) if e.is_timeout() => {
-                    budget.record_timeout();
-                    None
-                }
-                Ok(Err(_)) => None,
-                Err(_) => {
-                    budget.record_timeout();
-                    None
-                }
-            }
-        }
-        Ok(Err(e)) => {
-            if e.is_timeout() {
-                budget.record_timeout();
-            } else {
-                budget.record_response();
-            }
-            None
-        }
-        Err(_) => {
-            budget.record_timeout();
-            None
-        }
-    }
+    ne_receive_stream_json(cap, req, budget).await
 }
 
 async fn ne_get_json_budgeted(
     url: &str,
     eff_cookie: Option<&str>,
     budget: &mut NeResolveBudget,
-) -> Option<Value> {
-    let cap = budget.next_attempt_timeout()?;
+) -> Result<Value, String> {
+    let cap = budget.next_attempt_timeout().ok_or_else(|| "网易云播放请求预算已用尽".to_string())?;
     let req = NE_HTTP
         .get(url)
         .header("Referer", NE_REFERER)
         .header("Origin", "https://music.163.com")
         .header("Cookie", build_cookie_header(eff_cookie))
         .send();
-    match tokio::time::timeout(cap, req).await {
-        Ok(Ok(resp)) => {
-            budget.record_response();
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body_cap = budget
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .min(NE_STREAM_PER_ATTEMPT_CAP);
-            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                Ok(Ok(v)) => Some(v),
-                Ok(Err(e)) if e.is_timeout() => {
-                    budget.record_timeout();
-                    None
-                }
-                Ok(Err(_)) => None,
-                Err(_) => {
-                    budget.record_timeout();
-                    None
-                }
-            }
-        }
-        Ok(Err(e)) => {
-            if e.is_timeout() {
-                budget.record_timeout();
-            } else {
-                budget.record_response();
-            }
-            None
-        }
-        Err(_) => {
-            budget.record_timeout();
-            None
-        }
-    }
+    ne_receive_stream_json(cap, req, budget).await
 }
 
 /// Parses a single NetEase `player/url/v1` (or legacy `player/url`) `data[0]` object into a
@@ -6322,9 +6287,24 @@ pub async fn resolve_song_stream(
     quality: NetEaseQuality,
     cookie: Option<&str>,
 ) -> Result<ResolvedAudioStream, String> {
+    let resolution = resolve_song_stream_classified(raw_song_id, quality, cookie).await;
+    match (resolution.status, resolution.stream) {
+        (NativePlaybackStatus::Complete, Some(stream))
+        | (NativePlaybackStatus::Restricted(_), Some(stream)) => Ok(stream),
+        (NativePlaybackStatus::Restricted(reason) | NativePlaybackStatus::Uncertain(reason)
+        | NativePlaybackStatus::OtherError(reason), _) => Err(reason),
+        (NativePlaybackStatus::Complete, None) => Err("网易云未返回可播放音频".to_string()),
+    }
+}
+
+pub async fn resolve_song_stream_classified(
+    raw_song_id: &str,
+    quality: NetEaseQuality,
+    cookie: Option<&str>,
+) -> NativePlaybackResolution {
     let sid = strip_ne_id(raw_song_id);
     if !is_valid_ne_numeric_id(&sid) {
-        return Err(format!("无效的网易云歌曲 ID: {raw_song_id}"));
+        return NativePlaybackResolution::other_error(format!("无效的网易云歌曲 ID: {raw_song_id}"));
     }
 
     let norm_ck = cookie
@@ -6356,23 +6336,28 @@ pub async fn resolve_song_stream(
             "level": tier.api_level(),
             "encodeType": ne_encode_type_for_quality(tier),
         });
-        if let Some(json) = ne_eapi_post_json_budgeted(
+        let response = ne_eapi_post_json_budgeted(
             "/api/song/enhance/player/url/v1",
             body,
             eff_cookie,
             &mut budget,
         )
-        .await
-        {
+        .await;
+        if let Some(json) = budget.record_attempt(response) {
             let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+            if is_ne_explicit_restriction_code(top_code) {
+                budget.observed_restriction = true;
+                stop_all = true;
+            }
             if top_code == 200 {
                 if let Some(d) = json.pointer("/data/0") {
                     let cand = parse_song_stream_candidate(d, tier, None, now_s);
                     let is_lowest = idx + 1 == chain.len() || tier == NetEaseQuality::Standard;
                     let denial = classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
+                    budget.record_denial(d, denial);
                     if let Some(stream) = cand {
                         if !stream.is_trial {
-                            return Ok(stream);
+                            return NativePlaybackResolution::complete(stream);
                         }
                         best_trial = Some(pick_preferred_stream(best_trial, stream));
                     }
@@ -6412,7 +6397,7 @@ pub async fn resolve_song_stream(
                 if budget.aborted_by_timeout || stop_all {
                     break 'plain;
                 }
-                if let Some(json) = ne_post_form_json_budgeted(
+                let response = ne_post_form_json_budgeted(
                     endpoint,
                     &[
                         ("ids", ids_json.clone()),
@@ -6422,17 +6407,22 @@ pub async fn resolve_song_stream(
                     eff_cookie,
                     &mut budget,
                 )
-                .await
-                {
+                .await;
+                if let Some(json) = budget.record_attempt(response) {
                     let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+                    if is_ne_explicit_restriction_code(top_code) {
+                        budget.observed_restriction = true;
+                        stop_all = true;
+                    }
                     if top_code == 200 {
                         if let Some(d) = json.pointer("/data/0") {
                             let cand = parse_song_stream_candidate(d, tier, None, now_s);
                             let denial =
                                 classify_ne_stream_denial(d, is_authed, is_lowest, cand.as_ref());
+                            budget.record_denial(d, denial);
                             if let Some(stream) = cand {
                                 if !stream.is_trial {
-                                    return Ok(stream);
+                                    return NativePlaybackResolution::complete(stream);
                                 }
                                 best_trial = Some(pick_preferred_stream(best_trial, stream));
                             }
@@ -6456,11 +6446,17 @@ pub async fn resolve_song_stream(
             "https://music.163.com/api/song/enhance/player/url?ids=[{sid}]&br={}",
             quality.bitrate_param()
         );
-        if let Some(json) = ne_get_json_budgeted(&legacy_url, eff_cookie, &mut budget).await {
-            if let Some(d) = json.pointer("/data/0") {
+        let response = ne_get_json_budgeted(&legacy_url, eff_cookie, &mut budget).await;
+        if let Some(json) = budget.record_attempt(response) {
+            let top_code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+            if is_ne_explicit_restriction_code(top_code) {
+                budget.observed_restriction = true;
+            } else if let Some(d) = json.pointer("/data/0") {
+                let denial = classify_ne_stream_denial(d, is_authed, true, None);
+                budget.record_denial(d, denial);
                 if let Some(stream) = parse_song_stream_candidate(d, quality, None, now_s) {
                     if !stream.is_trial {
-                        return Ok(stream);
+                        return NativePlaybackResolution::complete(stream);
                     }
                     best_trial = Some(pick_preferred_stream(best_trial, stream));
                 }
@@ -6468,15 +6464,25 @@ pub async fn resolve_song_stream(
         }
     }
 
+    finish_ne_stream_resolution(best_trial, &budget)
+}
+
+fn finish_ne_stream_resolution(best_trial: Option<ResolvedAudioStream>, budget: &NeResolveBudget) -> NativePlaybackResolution {
+    if let Some(error) = &budget.request_error {
+        return NativePlaybackResolution::other_error(error.clone());
+    }
     if let Some(trial) = best_trial {
-        return Ok(trial);
+        return NativePlaybackResolution::restricted("网易云仅返回试听片段", Some(trial));
     }
 
     if budget.aborted_by_timeout {
-        return Err("解析网易云音源超时，请检查网络连接后重试".to_string());
+        return NativePlaybackResolution::other_error("解析网易云音源超时，请检查网络连接后重试");
     }
-
-    Err("该曲目在网易云需要 VIP 或暂无版权音源（可在设置登录黑胶 VIP 账号）".to_string())
+    if budget.observed_restriction {
+        NativePlaybackResolution::restricted("该曲目在网易云需要会员或暂无完整版权音源", None)
+    } else {
+        NativePlaybackResolution::other_error("网易云请求或响应解析失败，未获取完整播放流")
+    }
 }
 
 /// Extracts NetEase inline JSON credit lines (e.g. `{"t":0,"c":[{"tx":"作词: "},{"tx":"方文山"}]}`)
@@ -7503,6 +7509,10 @@ mod tests {
     #[test]
     fn stream_denial_and_timeout_budget_short_circuit_correctly() {
         // Authoritative copyright / not-found codes stop immediately
+        assert!(is_ne_explicit_restriction_code(-110));
+        assert!(is_ne_explicit_restriction_code(-105));
+        assert!(is_ne_explicit_restriction_code(404));
+        assert!(!is_ne_explicit_restriction_code(401));
         assert_eq!(
             classify_ne_stream_denial(&json!({"code": -110, "url": null}), true, false, None),
             NeStreamDenial::StopImmediately
@@ -7563,6 +7573,33 @@ mod tests {
         budget.record_timeout();
         assert!(budget.aborted_by_timeout);
         assert!(budget.next_attempt_timeout().is_none());
+    }
+
+    #[test]
+    fn fallback_classification_preserves_errors_and_missing_url_trial_evidence() {
+        let mut budget = NeResolveBudget::new(Duration::from_secs(18));
+        let trial_without_url = json!({"code":200, "url":null, "fee":0, "freeTrialInfo":{"start":0,"end":30}});
+        budget.record_denial(&trial_without_url, NeStreamDenial::None);
+        assert!(matches!(finish_ne_stream_resolution(None, &budget).status, NativePlaybackStatus::Restricted(_)));
+
+        for reason in ["network failure", "timeout", "HTTP 401", "JSON parse failure", "login expired"] {
+            let mut mixed = NeResolveBudget::new(Duration::from_secs(18));
+            mixed.record_denial(&trial_without_url, NeStreamDenial::None);
+            assert!(mixed.record_attempt(Err(reason.to_string())).is_none());
+            let result = finish_ne_stream_resolution(Some(ResolvedAudioStream { is_trial:true, ..Default::default() }), &mixed);
+            assert_eq!(result.status, NativePlaybackStatus::OtherError(reason.to_string()));
+        }
+    }
+
+    #[test]
+    fn stream_response_login_and_malformed_payloads_are_other_errors() {
+        for value in [json!({"code":301}), json!({"code":502}), json!({"code":200,"data":[]}), json!({}),
+            json!({"code":200,"data":[{"code":401}]})] {
+            assert!(validate_ne_stream_json(value).is_err());
+        }
+        assert!(validate_ne_stream_json(json!({"code":-110})).is_ok());
+        assert!(validate_ne_stream_json(json!({"code":200,"data":[{"code":404}]})).is_ok());
+        assert!(validate_ne_stream_json(json!({"code":200,"data":[{"url":null,"freeTrialInfo":{"end":30}}]})).is_ok());
     }
 
     #[test]

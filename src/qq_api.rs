@@ -7,11 +7,14 @@ use crate::backends::{
     EDITION_TAG_OST, EDITION_TAG_SINGLE, EDITION_TAG_SOUNDTRACK,
 };
 use crate::lyrics::{self, ParsedLyrics};
+use crate::sources::auto_fallback::{NativePlaybackResolution, NativePlaybackStatus};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod qr_login;
@@ -5334,6 +5337,65 @@ pub fn parse_qq_vkey_batch_response(
     best_trial
 }
 
+fn qq_response_has_explicit_trial_restriction(json: &Value) -> bool {
+    let data = json.pointer("/req_0/data").unwrap_or(json);
+    let Some(entries) = data.get("midurlinfo").and_then(Value::as_array) else {
+        return false;
+    };
+    if entries.is_empty()
+        || !entries.iter().all(|entry| {
+            entry.is_object() && entry.get("purl").and_then(Value::as_str)
+                .is_some_and(|url| url.trim().is_empty())
+        })
+    {
+        return false;
+    }
+    entries.iter().any(|entry| {
+        let filename = entry
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let try_end = entry
+            .get("tryend")
+            .or_else(|| entry.get("try_end"))
+            .and_then(json_u64)
+            .is_some_and(|value| value > 0);
+        filename.starts_with("rs02") || try_end
+    })
+}
+
+fn classify_qq_stream_result(
+    stream: Option<ResolvedAudioStream>,
+    explicit_trial_restriction: bool,
+) -> NativePlaybackResolution {
+    match stream {
+        Some(stream) if stream.is_trial => {
+            NativePlaybackResolution::restricted("QQ 音乐仅返回试听片段", Some(stream))
+        }
+        Some(stream) => NativePlaybackResolution::complete(stream),
+        None if explicit_trial_restriction => {
+            NativePlaybackResolution::restricted("QQ 音乐返回试听标记但没有可播放完整流", None)
+        }
+        None => NativePlaybackResolution::other_error("QQ 音乐请求或解析未获得可验证的播放地址"),
+    }
+}
+
+fn validate_qq_vkey_response(json: &Value) -> Result<(), String> {
+    for (label, value) in [("接口", json), ("歌曲", json.get("req_0").unwrap_or(json))] {
+        if let Some(code) = value.get("code").and_then(Value::as_i64) {
+            if code != 0 { return Err(format!("QQ 音乐{label}响应错误（code={code}），未判定为版权或会员限制")); }
+        }
+    }
+    let entries = json.pointer("/req_0/data/midurlinfo").or_else(|| json.get("midurlinfo"))
+        .and_then(Value::as_array).ok_or_else(|| "QQ 音乐播放响应缺少 midurlinfo".to_string())?;
+    if entries.iter().any(|entry| !entry.is_object() || !entry.get("purl").is_some_and(Value::is_string)) {
+        return Err("QQ 音乐播放响应中的 purl 不是有效字符串".to_string());
+    }
+    Ok(())
+}
+
 fn pick_better_qq_trial(
     current: Option<ResolvedAudioStream>,
     candidate: ResolvedAudioStream,
@@ -5358,7 +5420,8 @@ async fn request_vkey_batch(
     chain: &[(&'static str, &'static str, &'static str, u32)],
     uin_param: &str,
     cookie: Option<&str>,
-) -> Option<ResolvedAudioStream> {
+    explicit_trial_restriction: &AtomicBool,
+) -> Result<Option<ResolvedAudioStream>, String> {
     let filenames: Vec<String> = chain
         .iter()
         .map(|&(prefix, ext, _, _)| format!("{prefix}{media_mid}.{ext}"))
@@ -5381,12 +5444,29 @@ async fn request_vkey_batch(
             }
         }
     });
-    let vj = qq_musicu(payload, cookie).await.ok()?;
+    let vj = qq_musicu(payload, cookie).await?;
+    validate_qq_vkey_response(&vj)?;
+    if qq_response_has_explicit_trial_restriction(&vj) {
+        explicit_trial_restriction.store(true, Ordering::Relaxed);
+    }
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    parse_qq_vkey_batch_response(&vj, chain, None, now_unix)
+    Ok(parse_qq_vkey_batch_response(&vj, chain, None, now_unix))
+}
+
+fn observe_qq_stream_attempt(
+    attempt: Result<Option<ResolvedAudioStream>, String>,
+    best_trial: &mut Option<ResolvedAudioStream>,
+    error: &mut Option<String>,
+) -> Option<ResolvedAudioStream> {
+    match attempt {
+        Ok(Some(stream)) if !stream.is_trial => Some(stream),
+        Ok(Some(stream)) => { *best_trial = Some(pick_better_qq_trial(best_trial.take(), stream)); None },
+        Ok(None) => None,
+        Err(reason) => { *error = Some(reason); None },
+    }
 }
 
 /// Orchestrates the 4-stage QQ stream resolution pipeline without short-circuiting on trial clips:
@@ -5399,64 +5479,52 @@ async fn resolve_qq_stream_pipeline<F1, Fut1, F2, Fut2, F3, Fut3, F4, Fut4>(
     probe_cgi_vkey: F2,
     hydrate_media_mid: F3,
     probe_default_cgi: F4,
-) -> Option<ResolvedAudioStream>
+) -> Result<Option<ResolvedAudioStream>, String>
 where
     F1: Fn(String) -> Fut1,
-    Fut1: std::future::Future<Output = Option<ResolvedAudioStream>>,
+    Fut1: std::future::Future<Output = Result<Option<ResolvedAudioStream>, String>>,
     F2: Fn(String) -> Fut2,
-    Fut2: std::future::Future<Output = Option<ResolvedAudioStream>>,
+    Fut2: std::future::Future<Output = Result<Option<ResolvedAudioStream>, String>>,
     F3: FnOnce() -> Fut3,
-    Fut3: std::future::Future<Output = Option<String>>,
+    Fut3: std::future::Future<Output = Result<Option<String>, String>>,
     F4: FnOnce() -> Fut4,
-    Fut4: std::future::Future<Output = Option<ResolvedAudioStream>>,
+    Fut4: std::future::Future<Output = Result<Option<ResolvedAudioStream>, String>>,
 {
     let mut best_trial_fallback: Option<ResolvedAudioStream> = None;
+    let mut error = None;
 
     // 1. Primary 1-RTT batched `music.vkey.GetVkey.UrlGetVkey`
-    if let Some(stream) = probe_url_vkey(initial_media_mid.to_string()).await {
-        if !stream.is_trial {
-            return Some(stream);
-        }
-        best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
+    if let Some(stream) = observe_qq_stream_attempt(probe_url_vkey(initial_media_mid.to_string()).await, &mut best_trial_fallback, &mut error) {
+        return Ok(Some(stream));
     }
 
     // 2. Fallback 1-RTT batched `vkey.GetVkeyServer.CgiGetVkey`
-    if let Some(stream) = probe_cgi_vkey(initial_media_mid.to_string()).await {
-        if !stream.is_trial {
-            return Some(stream);
-        }
-        best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
+    if let Some(stream) = observe_qq_stream_attempt(probe_cgi_vkey(initial_media_mid.to_string()).await, &mut best_trial_fallback, &mut error) {
+        return Ok(Some(stream));
     }
 
     // 3. Auto-hydrate real `file.media_mid` when caller didn't know it (or it matched `song_mid`)
     if should_hydrate_media_mid {
-        if let Some(real_media_mid) = hydrate_media_mid().await {
+        let media_mid_result = hydrate_media_mid().await;
+        if let Err(reason) = &media_mid_result { error = Some(reason.clone()); }
+        if let Ok(Some(real_media_mid)) = media_mid_result {
             if !real_media_mid.is_empty() && real_media_mid != initial_media_mid {
-                if let Some(stream) = probe_url_vkey(real_media_mid.clone()).await {
-                    if !stream.is_trial {
-                        return Some(stream);
-                    }
-                    best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
+                if let Some(stream) = observe_qq_stream_attempt(probe_url_vkey(real_media_mid.clone()).await, &mut best_trial_fallback, &mut error) {
+                    return Ok(Some(stream));
                 }
-                if let Some(stream) = probe_cgi_vkey(real_media_mid).await {
-                    if !stream.is_trial {
-                        return Some(stream);
-                    }
-                    best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
+                if let Some(stream) = observe_qq_stream_attempt(probe_cgi_vkey(real_media_mid).await, &mut best_trial_fallback, &mut error) {
+                    return Ok(Some(stream));
                 }
             }
         }
     }
 
     // 4. Final default `CgiGetVkey` without explicit filename
-    if let Some(stream) = probe_default_cgi().await {
-        if !stream.is_trial {
-            return Some(stream);
-        }
-        best_trial_fallback = Some(pick_better_qq_trial(best_trial_fallback, stream));
+    if let Some(stream) = observe_qq_stream_attempt(probe_default_cgi().await, &mut best_trial_fallback, &mut error) {
+        return Ok(Some(stream));
     }
 
-    best_trial_fallback
+    match error { Some(error) => Err(error), None => Ok(best_trial_fallback) }
 }
 
 /// Resolves a direct-playable QQ Music plaintext audio stream in **1 RTT** by batching the full
@@ -5469,9 +5537,25 @@ pub async fn resolve_song_stream(
     quality: QQQuality,
     cookie: Option<&str>,
 ) -> Result<ResolvedAudioStream, String> {
+    let resolution = resolve_song_stream_classified(raw_song_mid, media_mid_opt, quality, cookie).await;
+    match (resolution.status, resolution.stream) {
+        (NativePlaybackStatus::Complete, Some(stream))
+        | (NativePlaybackStatus::Restricted(_), Some(stream)) => Ok(stream),
+        (NativePlaybackStatus::Restricted(reason) | NativePlaybackStatus::Uncertain(reason)
+        | NativePlaybackStatus::OtherError(reason), _) => Err(reason),
+        (NativePlaybackStatus::Complete, None) => Err("QQ 音乐未返回可播放音频".to_string()),
+    }
+}
+
+pub async fn resolve_song_stream_classified(
+    raw_song_mid: &str,
+    media_mid_opt: Option<&str>,
+    quality: QQQuality,
+    cookie: Option<&str>,
+) -> NativePlaybackResolution {
     let song_mid = strip_qq_id(raw_song_mid);
     if song_mid.is_empty() {
-        return Err("无效的 QQ 音乐 songmid".to_string());
+        return NativePlaybackResolution::other_error("无效的 QQ 音乐 songmid");
     }
     let explicit_media_mid = media_mid_opt
         .map(str::trim)
@@ -5487,6 +5571,7 @@ pub async fn resolve_song_stream(
         auth.uin.clone()
     };
     let chain = quality.fallback_chain();
+    let explicit_trial_restriction = Arc::new(AtomicBool::new(false));
 
     let resolved = resolve_qq_stream_pipeline(
         should_hydrate,
@@ -5494,6 +5579,7 @@ pub async fn resolve_song_stream(
         |mm| {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let restriction_flag = Arc::clone(&explicit_trial_restriction);
             async move {
                 request_vkey_batch(
                     "music.vkey.GetVkey",
@@ -5503,6 +5589,7 @@ pub async fn resolve_song_stream(
                     chain,
                     &uin,
                     cookie,
+                    &restriction_flag,
                 )
                 .await
             }
@@ -5510,6 +5597,7 @@ pub async fn resolve_song_stream(
         |mm| {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let restriction_flag = Arc::clone(&explicit_trial_restriction);
             async move {
                 request_vkey_batch(
                     "vkey.GetVkeyServer",
@@ -5519,6 +5607,7 @@ pub async fn resolve_song_stream(
                     chain,
                     &uin,
                     cookie,
+                    &restriction_flag,
                 )
                 .await
             }
@@ -5528,14 +5617,13 @@ pub async fn resolve_song_stream(
             async move {
                 fetch_song_detail(&sm, cookie)
                     .await
-                    .ok()
-                    .map(|m| m.media_mid)
-                    .filter(|s| !s.is_empty())
+                    .map(|m| (!m.media_mid.is_empty()).then_some(m.media_mid))
             }
         },
         || {
             let sm = song_mid.clone();
             let uin = uin_param.clone();
+            let restriction_flag = Arc::clone(&explicit_trial_restriction);
             async move {
                 let fallback_payload = json!({
                     "req_0": {
@@ -5551,21 +5639,24 @@ pub async fn resolve_song_stream(
                         }
                     }
                 });
-                let vj = qq_musicu(fallback_payload, cookie).await.ok()?;
+                let vj = qq_musicu(fallback_payload, cookie).await?;
+                validate_qq_vkey_response(&vj)?;
+                if qq_response_has_explicit_trial_restriction(&vj) {
+                    restriction_flag.store(true, Ordering::Relaxed);
+                }
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                parse_qq_vkey_batch_response(&vj, &[], None, now_unix)
+                Ok(parse_qq_vkey_batch_response(&vj, &[], None, now_unix))
             }
         },
     )
     .await;
-
-    resolved.ok_or_else(|| {
-        "该曲目在 QQ 音乐需要绿钻 VIP 或受版权限制（可在设置粘贴 QQ 音乐 Cookie 解锁）"
-            .to_string()
-    })
+    match resolved {
+        Ok(stream) => classify_qq_stream_result(stream, explicit_trial_restriction.load(Ordering::Relaxed)),
+        Err(reason) => NativePlaybackResolution::other_error(reason),
+    }
 }
 
 // ============================================================================
@@ -5738,6 +5829,79 @@ pub async fn fetch_lyrics_by_mid(raw_song_mid: &str, cookie: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_auto_fallback_requires_explicit_trial_evidence() {
+        let empty_trial = json!({"req_0":{"data":{"midurlinfo":[
+            {"filename":"RS02song.mp3","purl":""},
+            {"filename":"M800song.mp3","purl":""}
+        ]}}});
+        assert!(qq_response_has_explicit_trial_restriction(&empty_trial));
+        assert!(matches!(
+            classify_qq_stream_result(None, true).status,
+            NativePlaybackStatus::Restricted(_)
+        ));
+
+        let empty_unmarked = json!({"req_0":{"data":{"midurlinfo":[
+            {"filename":"M800song.mp3","purl":""}
+        ]}}});
+        assert!(!qq_response_has_explicit_trial_restriction(&empty_unmarked));
+        assert!(matches!(
+            classify_qq_stream_result(None, false).status,
+            NativePlaybackStatus::OtherError(_)
+        ));
+
+        let complete = ResolvedAudioStream {
+            url: "https://stream.qqmusic.qq.com/song.mp3".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            classify_qq_stream_result(Some(complete), false).status,
+            NativePlaybackStatus::Complete
+        ));
+    }
+
+    #[test]
+    fn qq_vkey_login_and_malformed_responses_remain_other_errors() {
+        for value in [json!({"code":1000}), json!({"req_0":{"code":-1000}}), json!({"code":0,"req_0":{"code":0,"data":{}}})] {
+            assert!(validate_qq_vkey_response(&value).is_err());
+        }
+        assert!(validate_qq_vkey_response(&json!({"req_0":{"data":{"midurlinfo":[{"filename":"RS02song.mp3","purl":""}]}}})).is_ok());
+    }
+
+    #[test]
+    fn qq_missing_or_non_string_purl_is_not_restriction_evidence() {
+        for entry in [json!({"filename":"RS02song.mp3","purl":123}),
+            json!({"filename":"RS02song.mp3"}), json!({"filename":"RS02song.mp3","purl":null}), json!("RS02song.mp3")] {
+            let response = json!({"req_0":{"data":{"midurlinfo":[entry]}}});
+            assert!(validate_qq_vkey_response(&response).is_err());
+            assert!(!qq_response_has_explicit_trial_restriction(&response));
+        }
+        let mixed = json!({"req_0":{"data":{"midurlinfo":[
+            {"filename":"RS02song.mp3","purl":""}, {"filename":"M800song.mp3"}
+        ]}}});
+        assert!(validate_qq_vkey_response(&mixed).is_err());
+        assert!(!qq_response_has_explicit_trial_restriction(&mixed));
+    }
+
+    #[tokio::test]
+    async fn qq_pipeline_preserves_errors_even_after_a_trial_response() {
+        for reason in ["network failure", "timeout", "login expired", "response parse failure"] {
+            let result = resolve_qq_stream_pipeline(false, "mid",
+                |_| async { Ok(Some(ResolvedAudioStream { is_trial:true, ..Default::default() })) },
+                |_| async { Err(reason.to_string()) },
+                || async { Ok(None) },
+                || async { Ok(None) },
+            ).await;
+            assert_eq!(result.unwrap_err(), reason);
+        }
+        let full = resolve_qq_stream_pipeline(false, "mid",
+            |_| async { Err("primary transport error".to_string()) },
+            |_| async { Ok(Some(ResolvedAudioStream { url:"https://stream.qqmusic.qq.com/full.mp3".to_string(), ..Default::default() })) },
+            || async { Ok(None) }, || async { Ok(None) },
+        ).await.unwrap().unwrap();
+        assert!(!full.is_trial);
+    }
 
     #[test]
     fn test_qq_cookie_multi_format_and_gtk() {
@@ -6302,16 +6466,17 @@ mod tests {
                     let f = fs.clone();
                     async move {
                         if mm == "realMediaMidB" {
-                            Some(f)
+                            Ok(Some(f))
                         } else {
-                            Some(t)
+                            Ok(Some(t))
                         }
                     }
                 },
-                |_mm| async { None },
-                || async { Some("realMediaMidB".to_string()) },
-                || async { None },
+                |_mm| async { Ok(None) },
+                || async { Ok(Some("realMediaMidB".to_string())) },
+                || async { Ok(None) },
             ))
+            .expect("pipeline should not return an error")
             .expect("should resolve full stream after media_mid hydration");
         assert!(!picked.is_trial);
         assert_eq!(picked.url, full_stream.url);
@@ -6324,12 +6489,13 @@ mod tests {
                 "songMidA",
                 move |_mm| {
                     let t = ts2.clone();
-                    async move { Some(t) }
+                    async move { Ok(Some(t)) }
                 },
-                |_mm| async { None },
-                || async { None },
-                || async { None },
+                |_mm| async { Ok(None) },
+                || async { Ok(None) },
+                || async { Ok(None) },
             ))
+            .expect("pipeline should not return an error")
             .expect("should fall back to trial when no full stream exists");
         assert!(fallback.is_trial);
         assert_eq!(fallback.url, trial_stream.url);
